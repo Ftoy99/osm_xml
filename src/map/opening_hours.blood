@@ -603,6 +603,11 @@ priv fn Scan.rule(mut s: Scan, additional: bool) -> Rule fails { HoursError } {
             rule.state = .Unknown
         }
     }
+    // `1900-2200` alone is more likely a time without colons.
+    let bare = !said && rule.seasons.is_empty() && rule.weeks.is_empty() && rule.days == 0 && rule.spans.is_empty() && rule.sun.is_empty()
+    if bare && std.slice.any(rule.years, { y => y.from != y.to && y.to != 9999 }) {
+        fail refuse("years with nothing else, or times without a colon")
+    }
     if s.at == start || (always && (rule.spans.len() > 0 || rule.sun.len() > 0)) || !(s.mark(0, ';') || s.mark(0, ',') || s.list[s.at] is .End) {
         if s.mark(0, '+') {
             fail refuse("open end (+)")
@@ -615,7 +620,8 @@ priv fn Scan.rule(mut s: Scan, additional: bool) -> Rule fails { HoursError } {
     rule
 }
 
-/// Reads an `opening_hours` value. Understood: `24/7`; years (`2026`, `2026-2030/2`, `2026+`);
+/// Reads an `opening_hours` value. Understood: `24/7`; years (`2026`, `2026-2030/2`, `2026+`),
+/// but not a range of years with nothing after it, which may be a time without colons;
 /// months and dates, with or without a year; `easter`, also `easter +1 day`, up to 80 days
 /// either way; ISO week numbers (`week 1-10`, `week 2-52/2`); weekdays, `PH`, `SH`; times as
 /// `hh:mm-hh:mm`, also past midnight; `dawn`, `sunrise`, `sunset`, `dusk` and offsets such as
