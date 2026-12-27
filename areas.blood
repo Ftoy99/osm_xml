@@ -30,7 +30,9 @@ pub struct Area {
 
 /// Why something that should be an area is not one. `Open`: a ring does not close. `Crossing`:
 /// rings cross or share an edge. `Missing`: a member way or a node is deleted or not in the
-/// document. `Polar`: a ring goes round a pole. `TooComplex`: more work than real data needs.
+/// document. `Polar`: a ring goes round a pole, or the rings cover every longitude. `TooComplex`:
+/// the relations name the same ways so often that they hold more node references than 32 times
+/// the whole document plus 100,000. Only a file made to waste time does that.
 @derive(Copy, Eq, Show)
 pub enum ProblemKind { Open, Crossing, Missing, Polar, TooComplex }
 
@@ -175,6 +177,7 @@ priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut sp
     // Edges between node ids, smaller first: member order and way direction are gone here.
     let found: Vec<(i64, i64, bool)> = []
     let ids: Vec<i64> = []
+    let passes: Vec<(i64, i64, i64)> = []
     for i in 0..ways.len {
         let w = ways[i]
         let count = doc.ways[w].refs.len()
@@ -182,6 +185,15 @@ priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut sp
             fail Fault { what: .TooComplex, node: 0 }
         }
         spare -= count
+        let line = doc.ways[w].refs.clone()
+        line.dedup()
+        for k in 1..line.len() {
+            if k + 1 < line.len() {
+                passes.push((line[k - 1], line[k], line[k + 1]))
+            } else if line.len() > 2 && line[k] == line[0] {
+                passes.push((line[k - 1], line[k], line[1]))
+            }
+        }
         for k in 0..count {
             let a = doc.ways[w].refs[k]
             ids.push(a)
@@ -255,54 +267,168 @@ priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut sp
             fail Fault { what: .Open, node: ids[i] }
         }
     }
-    let rings = cycles(first, ends, pairs.len())
-    nest(rings, ids, at, pairs.len())?
+    let lons = flat(at, pairs, ids)?
+    // The two ends of each edge among `ends`.
+    let spot = Vec.filled(2 * pairs.len(), NONE)
+    for k in 0..ends.len() {
+        let e = ends[k].2
+        spot[if spot[2 * e] == NONE { 2 * e } else { 2 * e + 1 }] = k
+    }
+    let mate = Vec.filled(ends.len(), NONE)
+    for pass in passes {
+        let a = ids.binary_search(pass.0) catch { std.NotFound => 0 }
+        let node = ids.binary_search(pass.1) catch { std.NotFound => 0 }
+        let b = ids.binary_search(pass.2) catch { std.NotFound => 0 }
+        if find_end(first, ends, node, a) is .Some(j) && find_end(first, ends, node, b) is .Some(k) {
+            if j != k && mate[j] == NONE && mate[k] == NONE {
+                mate[j] = k
+                mate[k] = j
+            }
+        }
+    }
+    for i in 0..ids.len() {
+        let around: Vec<(f64, u64)> = []
+        for k in first[i]..first[i + 1] {
+            let to = ends[k].1
+            around.push((std.f64.atan2(at[to].lat - at[i].lat, lons[to] - lons[i]), k))
+        }
+        if !matched(mut around, mut mate) {
+            fail Fault { what: .Crossing, node: ids[i] }
+        }
+    }
+    let rings = cycles(first, ends, spot, mate, pairs.len())
+    nest(rings, ids, at, lons, first, ends, mate)?
 }
 
-/// Splits the edges into rings that visit no node twice, starting at the smallest ids.
-priv fn cycles(first: Vec<u64>, ends: Vec<(u64, u64, u64)>, edges: u64) -> Vec<Vec<u64>> {
-    let nodes = first.len() - 1
-    let next = first.clone()
+/// The longitude of each node in a plane: as tagged, or, if an edge goes across the 180th
+/// meridian, counted on from a longitude that no edge passes.
+priv fn flat(at: Vec<LatLon>, pairs: Vec<(i64, i64)>, ids: Vec<i64>) -> Vec<f64> fails { Fault } {
+    let lons: Vec<f64> = []
+    for p in at {
+        lons.push(p.lon)
+    }
+    let spans: Vec<(f64, f64)> = []
+    let across = false
+    let end = -1000.0
+    for pair in pairs {
+        let a = ids.binary_search(pair.0) catch { std.NotFound => 0 }
+        let b = ids.binary_search(pair.1) catch { std.NotFound => 0 }
+        let way = turn(at[b].lon - at[a].lon)
+        across = across || std.f64.abs(at[b].lon - at[a].lon) > 180.0
+        let west = turn(if way >= 0.0 { at[a].lon } else { at[b].lon })
+        spans.push((west, west + std.f64.abs(way)))
+        end = std.f64.max(end, west + std.f64.abs(way))
+    }
+    if !across {
+        return lons
+    }
+    spans.sort_by { (a: (f64, f64), b: (f64, f64)) -> Ordering =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+    let reach = end - 360.0
+    let gap = 0.0
+    let cut = 0.0
+    for span in spans {
+        if span.0 - reach > gap {
+            gap = span.0 - reach
+            cut = turn(reach + gap / 2.0)
+        }
+        reach = std.f64.max(reach, span.1)
+    }
+    if gap == 0.0 {
+        fail Fault { what: .Polar, node: ids[0] }
+    }
+    for i in 0..lons.len() {
+        let x = turn(lons[i])
+        lons[i] = if x < cut { x + 360.0 } else { x }
+    }
+    lons
+}
+
+/// The end at `node` of the edge to `to`.
+priv fn find_end(first: Vec<u64>, ends: Vec<(u64, u64, u64)>, node: u64, to: u64) -> Option<u64> {
+    let low = first[node]
+    let high = first[node + 1]
+    while low < high {
+        let middle = low + (high - low) / 2
+        if ends[middle].1 < to {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low < first[node + 1] && ends[low].1 == to { .Some(low) } else { .None }
+}
+
+/// `around` are the directions of the lines at one point, each with its number in `mate`, which
+/// says what belongs together. Joins up those that belong to nothing yet. False if that cannot
+/// be done without two lines crossing at the point.
+priv fn matched(mut around: Vec<(f64, u64)>, mut mate: Vec<u64>) -> bool {
+    around.sort_by { (a: (f64, u64), b: (f64, u64)) -> Ordering =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) }
+    }
+    let open: Vec<u64> = []
+    for item in around {
+        let k = item.1
+        let top = if open.len() > 0 { open[open.len() - 1] } else { NONE }
+        if mate[k] == NONE && top != NONE && mate[top] == NONE {
+            mate[k] = top
+            mate[top] = k
+            open.truncate(open.len() - 1)
+        } else if top != NONE && mate[k] == top {
+            open.truncate(open.len() - 1)
+        } else {
+            open.push(k)
+        }
+    }
+    open.len() == 0
+}
+
+/// Follows the edges as `mate` joins them and cuts the lines into rings that visit no node
+/// twice.
+priv fn cycles(
+    first: Vec<u64>, ends: Vec<(u64, u64, u64)>, spot: Vec<u64>, mate: Vec<u64>, edges: u64,
+) -> Vec<Vec<u64>> {
     let used = Vec.filled(edges, false)
-    let place = Vec.filled(nodes, NONE)
+    let place = Vec.filled(first.len() - 1, NONE)
     let rings: Vec<Vec<u64>> = []
     let path: Vec<u64> = []
-    for start in 0..nodes {
+    for start in 0..ends.len() {
+        if used[ends[start].2] {
+            continue
+        }
         path.clear()
-        path.push(start)
-        place[start] = 0
-        while true {
-            let top = path[path.len() - 1]
-            while next[top] < first[top + 1] && used[ends[next[top]].2] {
-                next[top] += 1
-            }
-            if next[top] == first[top + 1] {
-                break
-            }
-            let to = ends[next[top]].1
-            used[ends[next[top]].2] = true
+        path.push(ends[start].0)
+        place[ends[start].0] = 0
+        let k = start
+        while !used[ends[k].2] {
+            let e = ends[k].2
+            used[e] = true
+            let to = ends[k].1
+            let arrived = if spot[2 * e] == k { spot[2 * e + 1] } else { spot[2 * e] }
+            k = mate[arrived]
             if place[to] == NONE {
                 place[to] = path.len()
                 path.push(to)
                 continue
             }
             let ring: Vec<u64> = []
-            for k in place[to]..path.len() {
-                ring.push(path[k])
-                if k > place[to] {
-                    place[path[k]] = NONE
+            for i in place[to]..path.len() {
+                ring.push(path[i])
+                if i > place[to] {
+                    place[path[i]] = NONE
                 }
             }
             ring.push(to)
             path.truncate(place[to] + 1)
             rings.push(move ring)
         }
-        place[start] = NONE
+        place[ends[start].0] = NONE
     }
     rings
 }
 
-/// One edge in the plane, x the unwrapped longitude.
+/// One edge in the plane, from its western end (the southern one of two on a meridian).
 @derive(Copy)
 priv struct Side {
     x1: f64
@@ -312,6 +438,7 @@ priv struct Side {
     a: u64
     b: u64
     ring: u64
+    inside_above: bool
 }
 
 priv fn orient(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> i64 {
@@ -319,30 +446,197 @@ priv fn orient(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> i64 {
     if v > 0.0 { 1 } else if v < 0.0 { -1 } else { 0 }
 }
 
-/// Whether two edges cross or lie on each other. Meeting at a point is allowed.
-priv fn cross(s: Side, t: Side, shift: f64) -> bool {
-    let u1 = t.x1 - shift
-    let u2 = t.x2 - shift
-    let o1 = orient(s.x1, s.y1, s.x2, s.y2, u1, t.y1)
-    let o2 = orient(s.x1, s.y1, s.x2, s.y2, u2, t.y2)
-    if o1 == 0 && o2 == 0 {
-        // On one line: compare along the longer axis of s.
-        let flat = std.f64.abs(s.x2 - s.x1) >= std.f64.abs(s.y2 - s.y1)
-        let (p, q) = if flat { (s.x1, s.x2) } else { (s.y1, s.y2) }
-        let (r, w) = if flat { (u1, u2) } else { (t.y1, t.y2) }
-        return std.f64.min(std.f64.max(p, q), std.f64.max(r, w)) > std.f64.max(std.f64.min(p, q), std.f64.min(r, w))
-    }
-    if s.a == t.a || s.a == t.b || s.b == t.a || s.b == t.b {
-        return false
-    }
-    o1 * o2 < 0 && orient(u1, t.y1, u2, t.y2, s.x1, s.y1) * orient(u1, t.y1, u2, t.y2, s.x2, s.y2) < 0
+/// 1 if the point is above the edge, -1 below, 0 on its line.
+priv fn Side.of(s: Side, x: f64, y: f64) -> i64 {
+    orient(s.x1, s.y1, s.x2, s.y2, x, y)
 }
 
-/// Checks that the rings do not cross and sorts them into outer rings and holes.
-priv fn nest(rings: Vec<Vec<u64>>, ids: Vec<i64>, at: Vec<LatLon>, edges: u64) -> Vec<Polygon> fails { Fault } {
+/// Whether two edges cross inside both or lie on each other.
+priv fn cross(s: Side, t: Side) -> bool {
+    let o1 = s.of(t.x1, t.y1)
+    let o2 = s.of(t.x2, t.y2)
+    if o1 == 0 && o2 == 0 {
+        // On one line: compare along the longer axis of s.
+        let level = std.f64.abs(s.x2 - s.x1) >= std.f64.abs(s.y2 - s.y1)
+        let (p, q) = if level { (s.x1, s.x2) } else { (s.y1, s.y2) }
+        let (r, w) = if level { (t.x1, t.x2) } else { (t.y1, t.y2) }
+        return std.f64.min(std.f64.max(p, q), std.f64.max(r, w)) > std.f64.max(std.f64.min(p, q), std.f64.min(r, w))
+    }
+    o1 * o2 < 0 && t.of(s.x1, s.y1) * t.of(s.x2, s.y2) < 0
+}
+
+priv const BLOCK: u64 = 256
+
+/// The edges that the sweep line passes, from south to north, in short blocks so that putting
+/// one in moves few others.
+priv struct Status {
+    blocks: Vec<Vec<u64>>
+    order: Vec<u64>
+    // The block of each edge.
+    home: Vec<u64>
+}
+
+/// A place in the status: the block's position in `order` and the position in the block.
+@derive(Copy)
+priv struct Cursor {
+    block: u64
+    at: u64
+}
+
+priv fn Status.get(s: Status, c: Cursor) -> Option<u64> {
+    if c.block < s.order.len() && c.at < s.blocks[s.order[c.block]].len() {
+        .Some(s.blocks[s.order[c.block]][c.at])
+    } else {
+        .None
+    }
+}
+
+priv fn Status.after(s: Status, c: Cursor) -> Cursor {
+    if c.block + 1 < s.order.len() && c.at + 1 >= s.blocks[s.order[c.block]].len() {
+        Cursor { block: c.block + 1, at: 0 }
+    } else {
+        Cursor { block: c.block, at: c.at + 1 }
+    }
+}
+
+priv fn Status.before(s: Status, c: Cursor) -> Option<u64> {
+    if c.at > 0 {
+        .Some(s.blocks[s.order[c.block]][c.at - 1])
+    } else if c.block > 0 {
+        let b = s.order[c.block - 1]
+        .Some(s.blocks[b][s.blocks[b].len() - 1])
+    } else {
+        .None
+    }
+}
+
+priv fn Status.cursor(s: Status, edge: u64) -> Cursor {
+    let key = s.home[edge]
+    let block: u64 = 0
+    while s.order[block] != key {
+        block += 1
+    }
+    let at: u64 = 0
+    while s.blocks[key][at] != edge {
+        at += 1
+    }
+    Cursor { block, at }
+}
+
+/// The first edge that is not below the point (x, y), taking one through the point that goes
+/// on to (to_x, to_y) below it if that end is above it.
+priv fn Status.seek(s: Status, sides: Vec<Side>, x: f64, y: f64, to_x: f64, to_y: f64) -> Cursor {
+    let low: u64 = 0
+    let high = s.order.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if below(sides[s.blocks[s.order[middle]][0]], x, y, to_x, to_y) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low == 0 {
+        return Cursor { block: 0, at: 0 }
+    }
+    let block = low - 1
+    let key = s.order[block]
+    let from: u64 = 1
+    let to = s.blocks[key].len()
+    while from < to {
+        let middle = from + (to - from) / 2
+        if below(sides[s.blocks[key][middle]], x, y, to_x, to_y) {
+            from = middle + 1
+        } else {
+            to = middle
+        }
+    }
+    if from == s.blocks[key].len() && low < s.order.len() {
+        Cursor { block: low, at: 0 }
+    } else {
+        Cursor { block, at: from }
+    }
+}
+
+priv fn below(t: Side, x: f64, y: f64, to_x: f64, to_y: f64) -> bool {
+    let o = t.of(x, y)
+    o > 0 || (o == 0 && t.of(to_x, to_y) > 0)
+}
+
+priv fn put_at(mut v: Vec<u64>, at: u64, x: u64) {
+    v.push(x)
+    let i = v.len() - 1
+    while i > at {
+        v[i] = v[i - 1]
+        i -= 1
+    }
+    v[at] = x
+}
+
+priv fn Status.put(mut s: Status, c: Cursor, edge: u64) {
+    if s.order.len() == 0 {
+        s.order.push(s.blocks.len())
+        s.blocks.push([])
+    }
+    let key = s.order[c.block]
+    put_at(mut s.blocks[key], c.at, edge)
+    s.home[edge] = key
+    if s.blocks[key].len() > 2 * BLOCK {
+        let upper: Vec<u64> = []
+        for i in BLOCK..s.blocks[key].len() {
+            upper.push(s.blocks[key][i])
+            s.home[s.blocks[key][i]] = s.blocks.len()
+        }
+        s.blocks[key].truncate(BLOCK)
+        put_at(mut s.order, c.block + 1, s.blocks.len())
+        s.blocks.push(move upper)
+    }
+}
+
+/// Takes the edge out and gives the two that are neighbours now.
+priv fn Status.take(mut s: Status, edge: u64) -> (Option<u64>, Option<u64>) {
+    let c = s.cursor(edge)
+    let key = s.order[c.block]
+    for i in c.at + 1..s.blocks[key].len() {
+        s.blocks[key][i - 1] = s.blocks[key][i]
+    }
+    s.blocks[key].truncate(s.blocks[key].len() - 1)
+    let next = c
+    if s.blocks[key].len() == 0 {
+        for i in c.block + 1..s.order.len() {
+            s.order[i - 1] = s.order[i]
+        }
+        s.order.truncate(s.order.len() - 1)
+        next = Cursor { block: c.block, at: 0 }
+    } else if c.at == s.blocks[key].len() && c.block + 1 < s.order.len() {
+        next = Cursor { block: c.block + 1, at: 0 }
+    }
+    let under = if next.block < s.order.len() {
+        s.before(next)
+    } else if s.order.len() > 0 {
+        let last = s.order[s.order.len() - 1]
+        Option.Some(s.blocks[last][s.blocks[last].len() - 1])
+    } else {
+        Option<u64>.None
+    }
+    (under, s.get(next))
+}
+
+priv fn crossed(sides: Vec<Side>, a: Option<u64>, b: Option<u64>) -> bool {
+    if a is .Some(i) && b is .Some(j) {
+        return cross(sides[i], sides[j])
+    }
+    false
+}
+
+/// Checks that the rings do not cross and sorts them into outer rings and holes, with a line
+/// that sweeps from west to east.
+priv fn nest(
+    rings: Vec<Vec<u64>>, ids: Vec<i64>, at: Vec<LatLon>, lons: Vec<f64>,
+    first: Vec<u64>, ends: Vec<(u64, u64, u64)>, mate: Vec<u64>,
+) -> Vec<Polygon> fails { Fault } {
     let built: Vec<Ring> = []
     let sides: Vec<Side> = []
-    let starts: Vec<u64> = []
     for r in 0..rings.len() {
         let points: Vec<LatLon> = []
         let nodes: Vec<i64> = []
@@ -354,87 +648,148 @@ priv fn nest(rings: Vec<Vec<u64>>, ids: Vec<i64>, at: Vec<LatLon>, edges: u64) -
         if std.f64.abs(x[x.len() - 1] - x[0]) > 1.0 {
             fail Fault { what: .Polar, node: nodes[0] }
         }
-        starts.push(sides.len())
-        for k in 1..points.len() {
+        let size = 0.0
+        for k in 1..rings[r].len() {
+            let p = rings[r][k - 1]
+            let q = rings[r][k]
+            let x0 = lons[rings[r][0]]
+            size += (lons[p] - x0) * (at[q].lat - at[rings[r][0]].lat) -
+                (lons[q] - x0) * (at[p].lat - at[rings[r][0]].lat)
+        }
+        for k in 1..rings[r].len() {
+            let p = rings[r][k - 1]
+            let q = rings[r][k]
+            let east = lons[p] < lons[q] || (lons[p] == lons[q] && at[p].lat < at[q].lat)
+            let a = if east { p } else { q }
+            let b = if east { q } else { p }
             sides.push(Side {
-                x1: x[k - 1], y1: points[k - 1].lat, x2: x[k], y2: points[k].lat,
-                a: rings[r][k - 1], b: rings[r][k], ring: r,
+                x1: lons[a], y1: at[a].lat, x2: lons[b], y2: at[b].lat, a, b, ring: r,
+                inside_above: east == (size > 0.0),
             })
         }
         built.push(Ring { nodes, points })
     }
-    let boxes: Vec<Rect> = []
-    for s in sides {
-        boxes.push(Rect {
-            x1: std.f64.min(s.x1, s.x2), y1: std.f64.min(s.y1, s.y2),
-            x2: std.f64.max(s.x1, s.x2), y2: std.f64.max(s.y1, s.y2),
-        })
-    }
-    let tree = Tree.new(boxes)
-    let work: u64 = 512 * edges + 1_000_000
-    let near: Vec<u64> = []
-    let offsets = [-360.0f64, 0.0, 360.0]
-    let all = boxes[0]
-    for b in boxes {
-        all = all.join(b)
-    }
+    // (x, y, starts, edge)
+    let events: Vec<(f64, f64, bool, u64)> = []
     for i in 0..sides.len() {
-        for shift in offsets {
-            let b = boxes[i]
-            if b.x2 + shift < all.x1 || b.x1 + shift > all.x2 {
+        events.push((sides[i].x1, sides[i].y1, true, i))
+        events.push((sides[i].x2, sides[i].y2, false, i))
+    }
+    events.sort_by { (a: (f64, f64, bool, u64), b: (f64, f64, bool, u64)) -> Ordering =>
+        if a.0 < b.0 {
+            Ordering.Less
+        } else if a.0 > b.0 {
+            Ordering.Greater
+        } else if a.1 < b.1 {
+            Ordering.Less
+        } else if a.1 > b.1 {
+            Ordering.Greater
+        } else {
+            a.3.cmp(b.3)
+        }
+    }
+    let status = Status { blocks: [], order: [], home: Vec.filled(sides.len(), NONE) }
+    let parent = Vec.filled(built.len(), NONE)
+    let depth = Vec.filled(built.len(), NONE)
+    loop (from: u64 = 0) {
+        if from >= events.len() {
+            break
+        }
+        let x = events[from].0
+        let y = events[from].1
+        let to = from
+        while to < events.len() && events[to].0 == x && events[to].1 == y {
+            to += 1
+        }
+        let nodes: Vec<u64> = []
+        let starting: Vec<u64> = []
+        for i in from..to {
+            let e = events[i].3
+            if events[i].2 {
+                starting.push(e)
+                nodes.push(sides[e].a)
+            } else {
+                nodes.push(sides[e].b)
+                let (under, over) = status.take(e)
+                if crossed(sides, under, over) {
+                    fail Fault { what: .Crossing, node: ids[sides[e].b] }
+                }
+            }
+        }
+        nodes.sort()
+        nodes.dedup()
+        let here = ids[nodes[0]]
+        // Edges that pass through this point without ending here.
+        let through: Vec<u64> = []
+        let c = status.seek(sides, x, y, x, y)
+        while status.get(c) is .Some(t) && sides[t].of(x, y) == 0 {
+            through.push(t)
+            if through.len() > 1 {
+                fail Fault { what: .Crossing, node: here }
+            }
+            c = status.after(c)
+        }
+        // Nothing may cross here: not two lines through nodes, nor one through an edge.
+        let around: Vec<(f64, u64)> = []
+        let joined: Vec<u64> = []
+        for n in nodes {
+            for k in first[n]..first[n + 1] {
+                if k < mate[k] {
+                    for end in [k, mate[k]] {
+                        let p = ends[end].1
+                        around.push((std.f64.atan2(at[p].lat - y, lons[p] - x), joined.len()))
+                        joined.push(joined.len() ^ 1)
+                    }
+                }
+            }
+        }
+        for t in through {
+            for (to_x, to_y) in [(sides[t].x1, sides[t].y1), (sides[t].x2, sides[t].y2)] {
+                around.push((std.f64.atan2(to_y - y, to_x - x), joined.len()))
+                joined.push(joined.len() ^ 1)
+            }
+        }
+        if joined.len() > 2 && !matched(mut around, mut joined) {
+            fail Fault { what: .Crossing, node: here }
+        }
+        for e in starting {
+            let s = sides[e]
+            let place = status.seek(sides, x, y, s.x2, s.y2)
+            if status.get(place) is .Some(t) && sides[t].of(x, y) == 0 && sides[t].of(s.x2, s.y2) == 0 {
+                fail Fault { what: .Crossing, node: here }
+            }
+            status.put(place, e)
+            let now = status.cursor(e)
+            if crossed(sides, status.before(now), .Some(e)) || crossed(sides, .Some(e), status.get(status.after(now))) {
+                fail Fault { what: .Crossing, node: here }
+            }
+        }
+        // A ring that begins here lies in the ring of the edge just south of it, or beside it.
+        starting.sort_by { (a: u64, b: u64) -> Ordering =>
+            if sides[a].of(sides[b].x2, sides[b].y2) > 0 { Ordering.Less } else { Ordering.Greater }
+        }
+        for e in starting {
+            let r = sides[e].ring
+            if depth[r] != NONE {
                 continue
             }
-            near.clear()
-            tree.find(Rect { x1: b.x1 + shift, y1: b.y1, x2: b.x2 + shift, y2: b.y2 }, mut near, mut work)
-            if work == 0 {
-                fail Fault { what: .TooComplex, node: ids[sides[i].a] }
-            }
-            for j in near {
-                if j != i && cross(sides[i], sides[j], shift) {
-                    fail Fault { what: .Crossing, node: ids[sides[i].a] }
+            depth[r] = 0
+            if status.before(status.cursor(e)) is .Some(under) {
+                let q = sides[under].ring
+                if sides[under].inside_above {
+                    parent[r] = q
+                    depth[r] = depth[q] + 1
+                } else {
+                    parent[r] = parent[q]
+                    depth[r] = depth[q]
                 }
             }
         }
-    }
-    // The rings around each ring: a line east from the middle of one of its edges crosses
-    // each of them an odd number of times.
-    let around: Vec<Vec<u64>> = []
-    for r in 0..built.len() {
-        let s = sides[starts[r]]
-        let px = (s.x1 + s.x2) / 2.0
-        let py = (s.y1 + s.y2) / 2.0
-        let crossed: Vec<u64> = []
-        for shift in offsets {
-            near.clear()
-            tree.find(Rect { x1: px + shift, y1: py, x2: 1000.0, y2: py }, mut near, mut work)
-            if work == 0 {
-                fail Fault { what: .TooComplex, node: ids[s.a] }
-            }
-            for j in near {
-                let t = sides[j]
-                if t.ring != r && (t.y1 > py) != (t.y2 > py) &&
-                    t.x1 + (py - t.y1) / (t.y2 - t.y1) * (t.x2 - t.x1) > px + shift {
-                    crossed.push(t.ring)
-                }
-            }
-        }
-        crossed.sort()
-        let outside: Vec<u64> = []
-        let odd = false
-        for k in 0..crossed.len() {
-            odd = !odd
-            if k + 1 == crossed.len() || crossed[k + 1] != crossed[k] {
-                if odd {
-                    outside.push(crossed[k])
-                }
-                odd = false
-            }
-        }
-        around.push(move outside)
+        continue(to)
     }
     let order: Vec<(Vec<i64>, u64)> = []
     for r in 0..built.len() {
-        built[r] = turned(built[r], around[r].len() % 2 == 0)
+        built[r] = turned(built[r], depth[r] % 2 == 0)
         order.push((built[r].nodes.clone(), r))
     }
     order.sort_by { (a: (Vec<i64>, u64), b: (Vec<i64>, u64)) -> Ordering => compare_ids(a.0, b.0) }
@@ -442,21 +797,15 @@ priv fn nest(rings: Vec<Vec<u64>>, ids: Vec<i64>, at: Vec<LatLon>, edges: u64) -
     let polygon = Vec.filled(built.len(), NONE)
     for entry in order {
         let r = entry.1
-        if around[r].len() % 2 == 0 {
+        if depth[r] % 2 == 0 {
             polygon[r] = polygons.len()
             polygons.push(Polygon { outer: built[r].clone(), holes: [] })
         }
     }
     for entry in order {
         let r = entry.1
-        let depth = around[r].len()
-        if depth % 2 == 1 {
-            for parent in around[r] {
-                if around[parent].len() == depth - 1 && polygon[parent] != NONE {
-                    polygons[polygon[parent]].holes.push(built[r].clone())
-                    break
-                }
-            }
+        if depth[r] % 2 == 1 {
+            polygons[polygon[parent[r]]].holes.push(built[r].clone())
         }
     }
     polygons
@@ -591,7 +940,10 @@ pub fn Area.center(a: Area) -> LatLon {
     }
     let y = (below + above) / 2.0
     let meets: Vec<f64> = []
-    let west = unwrapped(a.polygons[largest].outer.points)[0]
+    let west = 1000.0
+    for x in unwrapped(a.polygons[largest].outer.points) {
+        west = std.f64.min(west, x)
+    }
     meet(a.polygons[largest].outer.points, west, y, mut meets)
     for h in a.polygons[largest].holes {
         meet(h.points, west, y, mut meets)
@@ -612,13 +964,19 @@ pub fn Area.center(a: Area) -> LatLon {
     best
 }
 
-/// The longitudes where a ring passes the height `y`, in the turn of the world nearest `near`.
-priv fn meet(points: Vec<LatLon>, near: f64, y: f64, mut out: Vec<f64>) {
+/// The longitudes where a ring passes the height `y`, the ring taken to begin in the turn of
+/// the world that starts at `west`.
+priv fn meet(points: Vec<LatLon>, west: f64, y: f64, mut out: Vec<f64>) {
     let x = unwrapped(points)
     if x.len() == 0 {
         return
     }
-    let shift = 360.0 * std.f64.floor((near - x[0]) / 360.0 + 0.5)
+    let least = x[0]
+    for v in x {
+        least = std.f64.min(least, v)
+    }
+    // The small allowance keeps a hole that touches the western edge from going round.
+    let shift = -360.0 * std.f64.floor((least - west + 1.0e-6) / 360.0)
     for i in 1..points.len() {
         let y1 = points[i - 1].lat
         let y2 = points[i].lat
@@ -673,100 +1031,4 @@ pub fn Area.bounds(a: Area) -> Bounds {
         }
     }
     Bounds { min_lat: south, min_lon, max_lat: north, max_lon }
-}
-
-@derive(Copy)
-priv struct Rect {
-    x1: f64
-    y1: f64
-    x2: f64
-    y2: f64
-}
-
-priv fn Rect.meets(a: Rect, b: Rect) -> bool {
-    a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2
-}
-
-priv fn Rect.join(a: Rect, b: Rect) -> Rect {
-    Rect {
-        x1: std.f64.min(a.x1, b.x1), y1: std.f64.min(a.y1, b.y1),
-        x2: std.f64.max(a.x2, b.x2), y2: std.f64.max(a.y2, b.y2),
-    }
-}
-
-priv const FAN: u64 = 16
-
-/// A packed tree of boxes, so that edges are not compared each with each.
-priv struct Tree {
-    order: Vec<u64>
-    // levels[0] holds the boxes in `order`; each next level one box for FAN of the one below.
-    levels: Vec<Vec<Rect>>
-}
-
-priv fn Tree.new(boxes: Vec<Rect>) -> Tree {
-    let keys: Vec<(f64, f64, u64)> = []
-    for i in 0..boxes.len() {
-        keys.push((boxes[i].x1 + boxes[i].x2, boxes[i].y1 + boxes[i].y2, i))
-    }
-    // Sort into upright strips, then each strip by height.
-    keys.sort_by { (a: (f64, f64, u64), b: (f64, f64, u64)) -> Ordering =>
-        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.2.cmp(b.2) }
-    }
-    let strip = std.num.max(FAN, FAN * std.f64.sqrt((boxes.len() / FAN).to_f64()).to_u64())
-    loop (from: u64 = 0) {
-        if from >= keys.len() {
-            break
-        }
-        let to = std.num.min(keys.len(), from + strip)
-        std.slice.sort_by(mut keys.items.slice_mut(from, to)) { (a: (f64, f64, u64), b: (f64, f64, u64)) -> Ordering =>
-            if a.1 < b.1 { Ordering.Less } else if a.1 > b.1 { Ordering.Greater } else { a.2.cmp(b.2) }
-        }
-        continue(to)
-    }
-    let order: Vec<u64> = []
-    let leaves: Vec<Rect> = []
-    for k in keys {
-        order.push(k.2)
-        leaves.push(boxes[k.2])
-    }
-    let levels: Vec<Vec<Rect>> = []
-    levels.push(move leaves)
-    while levels[levels.len() - 1].len() > FAN {
-        let top = levels.len() - 1
-        let up: Vec<Rect> = []
-        for i in 0..levels[top].len() {
-            if i % FAN == 0 {
-                up.push(levels[top][i])
-            } else {
-                up[i / FAN] = up[i / FAN].join(levels[top][i])
-            }
-        }
-        levels.push(move up)
-    }
-    Tree { order, levels }
-}
-
-/// Adds the numbers of the boxes that meet `q`. `work` falls by one for each box looked at;
-/// at 0 the search stops and the answer is not complete.
-priv fn Tree.find(tree: Tree, q: Rect, mut out: Vec<u64>, mut work: u64) {
-    let open: Vec<(u64, u64)> = []
-    let top = tree.levels.len() - 1
-    for i in 0..tree.levels[top].len() {
-        open.push((top, i))
-    }
-    while open.len() > 0 && work > 0 {
-        let (level, i) = open[open.len() - 1]
-        open.truncate(open.len() - 1)
-        work -= 1
-        if !tree.levels[level][i].meets(q) {
-            continue
-        }
-        if level == 0 {
-            out.push(tree.order[i])
-            continue
-        }
-        for k in i * FAN..std.num.min((i + 1) * FAN, tree.levels[level - 1].len()) {
-            open.push((level - 1, k))
-        }
-    }
 }
