@@ -13,7 +13,7 @@ Read and write map files, find places, measure areas, plan routes, check opening
 
 ## Start
 
-> This page describes the coming 0.2.0. For 0.1.0, read [its own README](https://github.com/Ftoy99/osm_xml/blob/v0.1.0/README.md).
+> This page describes the coming 0.2.0, which renames some fields. The line below installs 0.1.0: for that, read [its own README](https://github.com/Ftoy99/osm_xml/blob/v0.1.0/README.md).
 
 ```sh
 blood pkg add github:Ftoy99/osm_xml@v0.1.0
@@ -51,7 +51,14 @@ Le Palace Café: 285.0 m
 Palace: 1709.0 m, 22.0 min
 ```
 
-Without a map at hand, clone this repository and run the [example](examples/main.blood), which brings an invented one: `blood run town.main -- examples/town.osm`.
+Without a map at hand, clone this repository and run the examples, which bring an invented one:
+
+| Run | Shows |
+|---|---|
+| `blood run town.main` | [what is in a file](examples/main.blood), its streets and a walk |
+| `blood run town.places.main` | [the nearest cafés](examples/places.blood), and which are open |
+| `blood run town.route.main` | [the same trip](examples/route.blood) by car and on foot |
+| `blood run town.shapes.main` | [parks as GeoJSON](examples/shapes.blood) for a web map |
 
 ## Recipes
 
@@ -61,7 +68,7 @@ Roads for cars, with lanes, speeds, signs and turn restrictions:
 let found = doc.roads(osm_xml.RoadOptions {})?
 for road in found.roads {
     let lanes = road.forward + road.backward + road.both_ways
-    let limit = road.kmh_forward
+    let kmh = road.kmh_forward
 }
 ```
 
@@ -150,7 +157,7 @@ uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
 |---|---|
 | 0.1 | 0.0.24, 0.0.25 |
 
-Your project's Blood counts, not the one this repository uses. Every change is tested on all versions in the table, and every night on the newest Blood.
+Before its own 1.0, a new Blood may break older code. So a new Blood can need a new osm_xml, and osm_xml stays at `0.x` until then. Your project's Blood counts, not the one this repository uses. Every change is tested on all versions in the table, and every night on the newest Blood.
 
 `0.1.1` only fixes. `0.2.0` adds something or may ask you to change your code. The [changelog](CHANGELOG.md) says what. Published versions never change, so if a new one does not suit your Blood, stay on the last one that does. Fixes go into the newest version only.
 
@@ -167,7 +174,7 @@ Your project's Blood counts, not the one this repository uses. Every change is t
 
 `blood check`, `blood lint` and `blood test` must pass. How to release: [docs/RELEASING.md](docs/RELEASING.md).
 
-Found a mistake? Open an issue, best with a few lines of `.osm` that show it.
+Found a mistake, or want to help? See [CONTRIBUTING.md](CONTRIBUTING.md). How the parts fit together: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Licence
 

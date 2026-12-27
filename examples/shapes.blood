@@ -1,0 +1,17 @@
+/// Every park as GeoJSON for a web map: `blood run town.shapes.main > parks.geojson`
+namespace town.shapes
+
+fn parks(doc: osm_xml.Document) -> str {
+    let shapes: Vec<str> = []
+    for area in doc.areas().areas {
+        if osm_xml.value_of(area.tags, "leisure") == .Some("park") && area.geojson() is .Some(shape) {
+            shapes.push(shape)
+        }
+    }
+    osm_xml.feature_collection(shapes)
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, osm_xml.Error } {
+    let doc = osm_xml.parse(std.sys.Fs.read_text("examples/town.osm")?, osm_xml.Options {})?
+    std.sys.Stdio.write_out(parks(doc))?
+}

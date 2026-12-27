@@ -1,0 +1,194 @@
+/// Which areas a point is in: park, district, city, country.
+namespace osm_xml
+
+/// One entry of an interval tree: a list of these sorted by `lo`, searched by halving, covers
+/// the latitudes `lo <= y < hi`. `top` is the largest `hi` in the half that the entry is the
+/// middle of.
+@derive(Copy)
+priv struct WithinSpan {
+    lo: f64
+    hi: f64
+    top: f64
+    item: u64
+}
+
+@derive(Copy)
+priv struct WithinEdge {
+    x1: f64
+    y1: f64
+    x2: f64
+    y2: f64
+}
+
+/// A ring as `Area.contains` sees it: longitudes made continuous, running from `west` to
+/// `east`. `rank` is its area's place among the areas by size.
+priv struct WithinRing {
+    west: f64
+    east: f64
+    rank: u64
+    edges: Vec<WithinEdge>
+    spans: Vec<WithinSpan>
+}
+
+/// Areas prepared for asking which of them a point is in. A question looks only at the rings
+/// and edges at the latitude of the point, so a ring with very many corners costs little. It is
+/// a copy: later changes to the areas do not show in it. Its size is in proportion to the
+/// number of corners.
+pub struct AreaIndex {
+    priv rings: Vec<WithinRing>
+    priv spans: Vec<WithinSpan>
+    // The position in the list given to `new`, by rank.
+    priv given: Vec<u64>
+}
+
+priv fn within_top(mut spans: Vec<WithinSpan>, from: u64, to: u64) -> f64 {
+    if from >= to {
+        return -std.f64.INFINITY
+    }
+    let middle = from + (to - from) / 2
+    let left = within_top(mut spans, from, middle)
+    let right = within_top(mut spans, middle + 1, to)
+    spans[middle].top = std.f64.max(spans[middle].hi, std.f64.max(left, right))
+    spans[middle].top
+}
+
+priv fn within_tree(mut spans: Vec<WithinSpan>) {
+    spans.sort_by { (a: WithinSpan, b: WithinSpan) -> Ordering =>
+        if a.lo < b.lo { Ordering.Less } else if a.lo > b.lo { Ordering.Greater } else { a.item.cmp(b.item) }
+    }
+    let _top = within_top(mut spans, 0, spans.len())
+}
+
+/// The items of the spans from `from` to `to` that cover `y`.
+priv fn within_cover(spans: Vec<WithinSpan>, from: u64, to: u64, y: f64, mut out: Vec<u64>) {
+    if from >= to {
+        return
+    }
+    let middle = from + (to - from) / 2
+    let s = spans[middle]
+    if !(s.top > y) {
+        return
+    }
+    within_cover(spans, from, middle, y, mut out)
+    if s.lo <= y {
+        if s.hi > y {
+            out.push(s.item)
+        }
+        within_cover(spans, middle + 1, to, y, mut out)
+    }
+}
+
+/// Takes the areas you want to be told about, for example those of `Document.areas` tagged
+/// `boundary=administrative`.
+pub fn AreaIndex.new(areas: Vec<Area>) -> AreaIndex {
+    let sizes: Vec<(f64, u64)> = []
+    for i in 0..areas.len() {
+        // A NaN size, from a ring with NaN corners, counts as the largest.
+        let size = areas[i].square_metres()
+        sizes.push((if size == size { size } else { std.f64.INFINITY }, i))
+    }
+    sizes.sort_by { (a: (f64, u64), b: (f64, u64)) -> Ordering =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) }
+    }
+    let index = AreaIndex { rings: [], spans: [], given: [] }
+    for rank in 0..sizes.len() {
+        let i = sizes[rank].1
+        index.given.push(i)
+        for polygon in areas[i].polygons {
+            index.within_add(polygon.outer.points, rank)
+            for h in polygon.holes {
+                index.within_add(h.points, rank)
+            }
+        }
+    }
+    within_tree(mut index.spans)
+    index
+}
+
+priv fn AreaIndex.within_add(mut index: AreaIndex, points: Vec<LatLon>, rank: u64) {
+    // The same longitudes as `odd_east` works with, so that the answers agree to the last bit.
+    let x = unwrapped(points)
+    if x.len() == 0 {
+        return
+    }
+    let west = x[0]
+    let east = x[0]
+    for v in x {
+        west = std.f64.min(west, v)
+        east = std.f64.max(east, v)
+    }
+    let edges: Vec<WithinEdge> = []
+    let spans: Vec<WithinSpan> = []
+    let south = std.f64.INFINITY
+    let north = -std.f64.INFINITY
+    for i in 1..points.len() {
+        let y1 = points[i - 1].lat
+        let y2 = points[i].lat
+        // A level edge, or one with a NaN end, is never passed.
+        if !(y1 < y2 || y1 > y2) {
+            continue
+        }
+        let lo = std.f64.min(y1, y2)
+        let hi = std.f64.max(y1, y2)
+        south = std.f64.min(south, lo)
+        north = std.f64.max(north, hi)
+        spans.push(WithinSpan { lo, hi, top: hi, item: edges.len() })
+        edges.push(WithinEdge { x1: x[i - 1], y1, x2: x[i], y2 })
+    }
+    if edges.len() == 0 {
+        return
+    }
+    within_tree(mut spans)
+    index.spans.push(WithinSpan { lo: south, hi: north, top: north, item: index.rings.len() })
+    index.rings.push(WithinRing { west, east, rank, edges: move edges, spans: move spans })
+}
+
+/// The areas that contain the point, as positions in the list given to `AreaIndex.new`, the
+/// smallest area first: suburb, city, country. It says yes for the same areas as
+/// `Area.contains`, holes and islands included; on an edge it may be either. A NaN or infinite
+/// longitude, or a NaN latitude, is in no area. The time grows with the number of rings at the
+/// point's latitude and, for those around its longitude, with the edges that latitude passes.
+pub fn AreaIndex.at(index: AreaIndex, p: LatLon) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if p.lat != p.lat || !std.f64.is_finite(p.lon) {
+        return out
+    }
+    let near: Vec<u64> = []
+    within_cover(index.spans, 0, index.spans.len(), p.lat, mut near)
+    // The rank of each ring that holds the point; an area holds it if it has an odd number.
+    let ranks: Vec<u64> = []
+    let passed: Vec<u64> = []
+    for r in near {
+        let west = index.rings[r].west
+        let px = west + std.f64.rem_euclid(p.lon - west, 360.0)
+        // East of the ring, with room for rounding.
+        if px > index.rings[r].east + 1.0e-9 {
+            continue
+        }
+        passed.clear()
+        within_cover(index.rings[r].spans, 0, index.rings[r].spans.len(), p.lat, mut passed)
+        let inside = false
+        for k in passed {
+            let e = index.rings[r].edges[k]
+            if e.x1 + (p.lat - e.y1) / (e.y2 - e.y1) * (e.x2 - e.x1) > px {
+                inside = !inside
+            }
+        }
+        if inside {
+            ranks.push(index.rings[r].rank)
+        }
+    }
+    ranks.sort()
+    let from: u64 = 0
+    while from < ranks.len() {
+        let to = from + 1
+        while to < ranks.len() && ranks[to] == ranks[from] {
+            to += 1
+        }
+        if (to - from) % 2 == 1 {
+            out.push(index.given[ranks[from]])
+        }
+        from = to
+    }
+    out
+}
