@@ -51,7 +51,14 @@ Le Palace Café: 285.0 m
 Palace: 1709.0 m, 22.0 min
 ```
 
-Without a map at hand, clone this repository and run the [example](examples/main.blood), which brings an invented one: `blood run town.main -- examples/town.osm`.
+Without a map at hand, clone this repository and run the examples, which bring an invented one:
+
+| Run | Shows |
+|---|---|
+| `blood run town.main` | [what is in a file](examples/main.blood), its streets and a walk |
+| `blood run town.places.main` | [the nearest cafés](examples/places.blood), and which are open |
+| `blood run town.route.main` | [the same trip](examples/route.blood) by car and on foot |
+| `blood run town.shapes.main` | [parks as GeoJSON](examples/shapes.blood) for a web map |
 
 ## Recipes
 

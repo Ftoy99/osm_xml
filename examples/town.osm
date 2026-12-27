@@ -1,10 +1,19 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- An invented street corner, not OpenStreetMap data. -->
+<!-- An invented corner of a town, not OpenStreetMap data. -->
 <osm version="0.6">
   <node id="1" lat="52.5000" lon="13.4000"/>
   <node id="2" lat="52.5010" lon="13.4000"><tag k="highway" v="traffic_signals"/></node>
   <node id="3" lat="52.5010" lon="13.4030"/>
-  <node id="4" lat="52.5009" lon="13.4002"><tag k="amenity" v="cafe"/><tag k="name" v="Corner Café"/></node>
+  <node id="4" lat="52.5009" lon="13.4002"><tag k="amenity" v="cafe"/><tag k="name" v="Corner Café"/><tag k="opening_hours" v="Mo-Sa 08:00-18:00; Su 10:00-16:00"/></node>
+  <node id="5" lat="52.5011" lon="13.4028"><tag k="amenity" v="cafe"/><tag k="name" v="Station Café"/><tag k="opening_hours" v="Mo-Fr 06:00-12:00"/></node>
+  <node id="6" lat="52.5000" lon="13.4030"/>
+  <node id="7" lat="52.5002" lon="13.4005"/>
+  <node id="8" lat="52.5002" lon="13.4025"/>
+  <node id="9" lat="52.5008" lon="13.4025"/>
+  <node id="10" lat="52.5008" lon="13.4005"/>
   <way id="10"><nd ref="1"/><nd ref="2"/><tag k="highway" v="residential"/><tag k="name" v="Mill Lane"/><tag k="maxspeed" v="30"/></way>
   <way id="11"><nd ref="2"/><nd ref="3"/><tag k="highway" v="primary"/><tag k="name" v="Station Road"/><tag k="lanes" v="4"/></way>
+  <way id="12"><nd ref="3"/><nd ref="6"/><tag k="highway" v="residential"/><tag k="name" v="Park Street"/><tag k="oneway" v="yes"/></way>
+  <way id="13"><nd ref="6"/><nd ref="1"/><tag k="highway" v="residential"/><tag k="name" v="South Street"/></way>
+  <way id="14"><nd ref="7"/><nd ref="8"/><nd ref="9"/><nd ref="10"/><nd ref="7"/><tag k="leisure" v="park"/><tag k="name" v="Mill Park"/></way>
 </osm>

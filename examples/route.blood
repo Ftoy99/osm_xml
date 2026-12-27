@@ -1,0 +1,20 @@
+/// The same trip by car and on foot: `blood run town.route.main`
+namespace town.route
+
+/// The quickest way for one kind of traveller. The one-way street only binds the car.
+fn trip(doc: osm_xml.Document, mode: osm_xml.NetworkMode, name: str) -> str {
+    let from = osm_xml.LatLon { lat: 52.5001, lon: 13.4030 }
+    let to = osm_xml.LatLon { lat: 52.5009, lon: 13.4030 }
+    let net = doc.network(osm_xml.NetworkOptions { mode })
+    if net.route_between(from, to, .Time) is .Some(way) {
+        "$name: ${std.f64.round(way.metres)} m, ${std.f64.round(way.seconds)} s, along ${std.text.join(way.names, ", ")}\n"
+    } else {
+        "$name: no way\n"
+    }
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, osm_xml.Error } {
+    let doc = osm_xml.parse(std.sys.Fs.read_text("examples/town.osm")?, osm_xml.Options {})?
+    std.sys.Stdio.write_out(trip(doc, .Car, "by car"))?
+    std.sys.Stdio.write_out(trip(doc, .Foot, "on foot"))?
+}

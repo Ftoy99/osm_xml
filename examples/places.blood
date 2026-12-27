@@ -1,0 +1,31 @@
+/// The cafés nearest to a corner, and which are open: `blood run town.places.main`
+namespace town.places
+
+/// Hours that are missing or not understood are no reason to say "closed".
+fn state_at(cafe: osm_xml.Place, when: osm_xml.LocalTime) -> str {
+    let text = osm_xml.value_of(cafe.tags, "opening_hours") ?? ""
+    let hours = osm_xml.OpeningHours.parse(text) catch { osm_xml.HoursError { .. } => return "hours unknown" }
+    match hours.state(when, osm_xml.Holidays {}) {
+        .Some(.Open) => "open",
+        .Some(.Closed) => "closed",
+        _ => "hours unknown",
+    }
+}
+
+/// The cafés within 500 m of `here`, nearest first, and whether they are open at `when`.
+fn cafes(doc: osm_xml.Document, here: osm_xml.LatLon, when: osm_xml.LocalTime) -> str {
+    let index = osm_xml.PlaceIndex.new(doc.places(doc.areas(), "amenity", ["cafe"]))
+    let out = ""
+    for found in index.within(here, 500.0) {
+        out.push("${found.place.name}: ${std.f64.round(found.metres)} m, ${state_at(found.place, when)}\n")
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError, std.Malformed, osm_xml.Error } {
+    let doc = osm_xml.parse(std.sys.Fs.read_text("examples/town.osm")?, osm_xml.Options {})?
+    let corner = osm_xml.LatLon { lat: 52.5010, lon: 13.4000 }
+    // A Monday afternoon.
+    let when = osm_xml.LocalTime { year: 2027, month: 1, day: 4, hour: 14 }
+    std.sys.Stdio.write_out(cafes(doc, corner, when))?
+}

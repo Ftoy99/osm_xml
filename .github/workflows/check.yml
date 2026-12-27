@@ -31,8 +31,12 @@ jobs:
       - run: blood check
       - run: blood lint
       - run: blood test
-      - name: Run the example
-        run: blood run town.main -- examples/town.osm
+      - name: Run the examples
+        run: |
+          blood run town.main -- examples/town.osm
+          blood run town.places.main
+          blood run town.route.main
+          blood run town.shapes.main
       - name: Install into an empty project, as a user does
         if: github.event_name != 'pull_request'
         run: |
