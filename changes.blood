@@ -1,0 +1,311 @@
+/// Change files (`.osc`), and what they do to a `Document`.
+namespace osm_xml
+
+const WRITTEN_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<osm version=\"0.6\">\n"
+
+/// One `<create>`, `<modify>` or `<delete>` block: the elements between the two tags.
+priv fn block(mut out: Vec<Change>, action: Action, body: str, at: u64, options: Options) fails { Error } {
+    let reader = Reader.new(options)
+    let wrapped = "<osm>$body</osm>"
+    let step = try {
+        reader.push(wrapped)?
+        reader.finish()
+        while true {
+            let element = match reader.next()? {
+                .Node(n) => {
+                    let c = n.clone()
+                    if action is .Delete {
+                        c.deleted = true
+                        c.lat = 0.0
+                        c.lon = 0.0
+                    }
+                    Element.Node(move c)
+                },
+                .Way(w) => {
+                    let c = w.clone()
+                    if action is .Delete {
+                        c.deleted = true
+                    }
+                    Element.Way(move c)
+                },
+                .Relation(x) => {
+                    let c = x.clone()
+                    if action is .Delete {
+                        c.deleted = true
+                    }
+                    Element.Relation(move c)
+                },
+                .Bounds(_) => continue,
+                .NeedMore => continue,
+                .Eof => break,
+            }
+            out.push(Change { action, element: move element })
+        }
+    }
+    if step is .Err(e) {
+        let moved = e.clone()
+        // Back from the wrapped text to the file.
+        moved.at = if e.at > 5 { at + e.at - 5 } else { at }
+        fail move moved
+    }
+}
+
+/// Reads the text of a change file (`<osmChange>`), in file order. A deleted element is marked
+/// `deleted` and, if a node, has coordinates 0, whether the file gave them or not. The limits of
+/// `options` apply.
+pub fn parse_changes(text: str, options: Options) -> Vec<Change> fails { Error } {
+    if text.len() > options.max_bytes {
+        fail bad(.Limit, 0, "input larger than max_bytes")
+    }
+    let scanner = xml.Scanner.with_options(.{ max_token_bytes: options.max_token_bytes, max_attributes: options.max_attributes })
+    scanner.push(text)
+    scanner.finish()
+    let out: Vec<Change> = []
+    let depth: u64 = 0
+    let roots: u64 = 0
+    let elements: u64 = 0
+    let action: Action = .Create
+    let block_name = ""
+    let from: u64 = 0
+    // Of a `<delete>` block: the text so far, with `visible="false"` added where the reader
+    // would otherwise ask for coordinates.
+    let patched = ""
+    let copied: u64 = 0
+    while true {
+        let step = try { scanner.next()? } catch {
+            e => fail bad(.Syntax, 0, "$e")
+        }
+        let token = match step {
+            .Token { token } => token,
+            .NeedMore => break,
+            .Eof => break,
+        }
+        let buf = scanner.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                let name = utf8(token.qualified(buf))?
+                elements += 1
+                if elements > options.max_elements {
+                    fail bad(.Limit, 0, "more than max_elements elements")
+                }
+                if depth == 0 {
+                    if roots > 0 {
+                        fail bad(.Syntax, 0, "more than one root element")
+                    }
+                    if name != "osmChange" {
+                        fail bad(.Document, 0, "root element is not <osmChange>")
+                    }
+                    roots += 1
+                } else if depth == 1 {
+                    action = if name == "create" { .Create } else if name == "modify" { .Modify } else if name == "delete" { .Delete } else {
+                        fail bad(.Document, 0, "not a create, modify or delete block")
+                    }
+                    block_name = name.clone()
+                    from = token.end
+                    copied = token.end
+                    patched.clear()
+                } else if depth == 2 && action is .Delete && name == "node" && attribute(token, buf, "visible") is .None
+                    && (attribute(token, buf, "lat") is .None || attribute(token, buf, "lon") is .None) {
+                    let close: u64 = if token.kind is .EmptyTag { 2 } else { 1 }
+                    let split = token.end - close
+                    patched.push(text[copied..split])
+                    patched.push(" visible=\"false\"")
+                    copied = split
+                }
+                if token.kind is .StartTag {
+                    depth += 1
+                }
+            },
+            .EndTag => {
+                if depth == 0 {
+                    fail bad(.Syntax, 0, "end tag without a start tag")
+                }
+                depth -= 1
+                if depth < 2 {
+                    let name = utf8(token.qualified(buf))?
+                    let expected = if depth == 0 { "osmChange" } else { block_name }
+                    if name != expected {
+                        fail bad(.Syntax, 0, "end tag does not match")
+                    }
+                }
+                if depth == 1 {
+                    if patched.is_empty() {
+                        block(mut out, action, text[from..token.start], from, options)?
+                    } else {
+                        patched.push(text[copied..token.start])
+                        block(mut out, action, patched, from, options)?
+                    }
+                }
+            },
+            .Text | .Cdata => {
+                if depth == 0 {
+                    let outside = utf8(token.content(buf))?
+                    // A byte order mark may come before everything else.
+                    let mark: u64 = if roots == 0 && outside.starts_with("\u{FEFF}") { 3 } else { 0 }
+                    if !outside[mark..outside.len()].trim().is_empty() {
+                        fail bad(.Syntax, 0, "text outside the root element")
+                    }
+                }
+            },
+            .Comment | .Pi | .Declaration => {},
+        }
+    }
+    if depth != 0 || roots == 0 {
+        fail bad(.Syntax, 0, "file ends inside an element or has none")
+    }
+    out
+}
+
+/// The text of a change file. Neighbouring changes with the same action share a block.
+/// `parse_changes` reads it back as the same list, if every `Delete` element is marked `deleted`
+/// and no other is. A `Delete` is written without coordinates. Fails with `.BadValue` as `write`
+/// does.
+pub fn write_changes(changes: Vec<Change>) -> str fails { Error } {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<osmChange version=\"0.6\">\n"
+    let open = ""
+    for change in changes {
+        let name = match change.action {
+            .Create => "create",
+            .Modify => "modify",
+            .Delete => "delete",
+        }
+        if open != name {
+            if !open.is_empty() {
+                out.push("</$open>\n")
+            }
+            out.push("<$name>\n")
+            open = name.clone()
+        }
+        let one = Document {}
+        match change.element {
+            .Node(n) => {
+                let c = n.clone()
+                c.deleted = c.deleted || change.action is .Delete
+                one.nodes.push(move c)
+            },
+            .Way(w) => {
+                let c = w.clone()
+                c.deleted = c.deleted || change.action is .Delete
+                one.ways.push(move c)
+            },
+            .Relation(x) => {
+                let c = x.clone()
+                c.deleted = c.deleted || change.action is .Delete
+                one.relations.push(move c)
+            },
+        }
+        let text = write(one)?
+        out.push(text[WRITTEN_HEAD.len()..text.len() - "</osm>\n".len()])
+    }
+    if !open.is_empty() {
+        out.push("</$open>\n")
+    }
+    out.push("</osmChange>\n")
+    out
+}
+
+/// What `apply`, `changes_between`, `merge` and `at_time` need of an element.
+priv trait Versioned {
+    fn ident(x: Self) -> i64
+    fn version_of(x: Self) -> i64
+}
+
+impl Versioned for Node {
+    fn ident(x: Node) -> i64 { x.id }
+    fn version_of(x: Node) -> i64 { x.info.version }
+}
+
+impl Versioned for Way {
+    fn ident(x: Way) -> i64 { x.id }
+    fn version_of(x: Way) -> i64 { x.info.version }
+}
+
+impl Versioned for Relation {
+    fn ident(x: Relation) -> i64 { x.id }
+    fn version_of(x: Relation) -> i64 { x.info.version }
+}
+
+/// Puts and deletes of one kind. `edits` holds the element and whether it is deleted.
+priv fn apply_kind<T: Versioned + std.Clone>(mut list: Vec<T>, edits: Vec<(T, bool)>) {
+    if edits.is_empty() {
+        return
+    }
+    // The last edit of each id counts.
+    let order: Vec<(i64, u64)> = []
+    for i in 0..edits.len() {
+        order.push((Versioned.ident(edits[i].0), i))
+    }
+    let sorted = ids_of(move order)
+    let ids: Vec<i64> = []
+    let last: Vec<u64> = []
+    for pair in sorted.list {
+        if !ids.is_empty() && ids[ids.len() - 1] == pair.0 {
+            last[last.len() - 1] = pair.1
+        } else {
+            ids.push(pair.0)
+            last.push(pair.1)
+        }
+    }
+    let done = Vec.filled(ids.len(), false)
+    let out: Vec<T> = Vec.with_capacity(list.len())
+    for x in list {
+        match position_of(ids, Versioned.ident(x)) {
+            .None => out.push(x.clone()),
+            .Some(k) => {
+                if !done[k] && !edits[last[k]].1 {
+                    out.push(edits[last[k]].0.clone())
+                }
+                done[k] = true
+            },
+        }
+    }
+    let added: Vec<u64> = []
+    for k in 0..ids.len() {
+        if !done[k] && !edits[last[k]].1 {
+            added.push(last[k])
+        }
+    }
+    added.sort()
+    for i in added {
+        out.push(edits[i].0.clone())
+    }
+    list = move out
+}
+
+/// Where `id` is in the ascending `ids`.
+priv fn position_of(ids: Vec<i64>, id: i64) -> Option<u64> {
+    let low: u64 = 0
+    let high = ids.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if ids[middle] < id {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low < ids.len() && ids[low] == id { .Some(low) } else { .None }
+}
+
+/// Applies `changes` to `doc` in list order. The rules:
+/// an element is known by its kind and id. `Create` and `Modify` both put the element in: it
+/// replaces the one with that id, or is added at the end of its list if there is none. `Delete`
+/// takes it out; deleting what is not there does nothing. Where changes repeat an id, the last
+/// one wins. Versions are not compared: the list is taken as it is. A changed id is left at most
+/// once in the document; ids no change names are not touched, repeats included. `bounds` stays.
+pub fn Document.apply(mut doc: Document, changes: Vec<Change>) {
+    let nodes: Vec<(Node, bool)> = []
+    let ways: Vec<(Way, bool)> = []
+    let relations: Vec<(Relation, bool)> = []
+    for change in changes {
+        let gone = change.action is .Delete
+        match change.element {
+            .Node(n) => nodes.push((n.clone(), gone)),
+            .Way(w) => ways.push((w.clone(), gone)),
+            .Relation(x) => relations.push((x.clone(), gone)),
+        }
+    }
+    apply_kind(mut doc.nodes, nodes)
+    apply_kind(mut doc.ways, ways)
+    apply_kind(mut doc.relations, relations)
+}
