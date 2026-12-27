@@ -12,7 +12,9 @@ pub enum NetworkMode { Car, Bicycle, Foot }
 /// The speed of one `highway` value in km/h, instead of the built-in one.
 @derive(Eq, Show)
 pub struct ClassSpeed {
+    /// The `highway` value.
     pub class: str
+    /// Above 0, else ignored.
     pub kmh: f64
 }
 
@@ -32,6 +34,7 @@ pub struct NetworkOptions {
 pub struct NetworkNode {
     /// The id of the OpenStreetMap node.
     pub id: i64
+    /// Where it is.
     pub place: LatLon
 }
 
@@ -40,11 +43,13 @@ pub struct NetworkNode {
 pub struct NetworkEdge {
     /// Positions in `Network.nodes`.
     pub from: u64
+    /// Where the edge ends.
     pub to: u64
     /// Metres.
     pub length: f64
     /// Seconds.
     pub time: f64
+    /// The id of the OpenStreetMap way.
     pub way: i64
     /// The `name` tag, or `ref`, or empty.
     pub name: str
@@ -56,6 +61,7 @@ pub struct NetworkEdge {
 pub struct Network {
     /// Ascending by OpenStreetMap id.
     pub nodes: Vec<NetworkNode>
+    /// Each direction of travel on its own.
     pub edges: Vec<NetworkEdge>
     /// References of used ways to nodes that are deleted, not there or not on the Earth. The
     /// way is cut there.
@@ -89,11 +95,13 @@ priv struct Point3 { x: f64, y: f64, z: f64 }
 /// Averages of nothing are 0.
 @derive(Copy, Eq, Show)
 pub struct NetworkStats {
+    /// Junctions and ends.
     pub nodes: u64
     /// Directed.
     pub edges: u64
     /// Metres of street.
     pub length: f64
+    /// Pieces of street, two-way ones once.
     pub streets: u64
     /// Metres.
     pub street_length: f64

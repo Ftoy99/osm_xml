@@ -19,6 +19,7 @@ pub struct Route {
     /// Positions in `Network.edges`. Between two coordinates the first and last are travelled
     /// in part.
     pub edges: Vec<u64>
+    /// The shape, from start to end.
     pub points: Vec<LatLon>
     /// Street names in order, without empty ones and immediate repeats.
     pub names: Vec<str>
@@ -27,17 +28,22 @@ pub struct Route {
 /// A node within the limit of `Network.reachable`, by its best way there.
 @derive(Copy, Eq, Show)
 pub struct Reach {
+    /// Position in `Network.nodes`.
     pub node: u64
+    /// Metres.
     pub length: f64
+    /// Seconds.
     pub time: f64
 }
 
 /// The point of the network nearest to a coordinate.
 @derive(Copy, Eq, Show)
 pub struct Snap {
+    /// Position in `Network.edges`.
     pub edge: u64
     /// Of the edge's length, from its `from`.
     pub fraction: f64
+    /// The point on the edge.
     pub place: LatLon
     /// Metres from the coordinate asked about.
     pub distance: f64
