@@ -1,0 +1,384 @@
+/// OPL, the one line per element text format of osmium: see the "OPL File Format" manual on
+/// osmcode.org.
+namespace osm_xml
+
+/// Where the reader is, for the limits and for errors.
+priv struct OplPlace {
+    opts: Options
+    elements: u64
+    /// Bytes read up to the end of the line in hand.
+    at: u64
+    id: i64
+}
+
+priv fn OplPlace.error(p: OplPlace, kind: ErrorKind, what: str) -> Error {
+    Error { kind, id: p.id, at: p.at, what: what.clone() }
+}
+
+/// One more element, tag, node reference or member.
+priv fn OplPlace.count(mut p: OplPlace) fails { Error } {
+    if p.elements >= p.opts.max_elements {
+        fail p.error(.Limit, "more than max_elements elements")
+    }
+    p.elements += 1
+}
+
+/// Reads the text of an `.opl` file. Empty lines, `#` comments and changesets are passed over.
+/// Fields may come in any order and all but the first may be left out, except `x` and `y` of a
+/// node that is not deleted. User names and ids are not kept, nor are positions written on the
+/// nodes of a way. A version or changeset that cannot be read is 0, and the timestamp is taken
+/// as it is written. There is no `bounds` in this format.
+///
+/// The last line of an element must end with a line break, so that a file cut off inside a
+/// line fails; one cut off between two lines cannot be told from a whole one. `Error.at` is
+/// the byte place of the end of the line at fault. Of `options`, `max_bytes` limits the text,
+/// `max_elements` the elements, tags, node references and members together, `max_tags` the
+/// tags of one element and `max_token_bytes` one key, value, role or timestamp as written.
+pub fn parse_opl(text: str, options: Options) -> Document fails { Error } {
+    let place = OplPlace { opts: options, elements: 0, at: 0, id: 0 }
+    if text.len() > options.max_bytes {
+        fail place.error(.Limit, "input larger than max_bytes")
+    }
+    let doc = Document {}
+    // A byte order mark may come before everything else.
+    let from: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    while from < text.len() {
+        let end = try { text.find_from("\n", from)? } catch { std.NotFound { .. } => text.len() }
+        let stop = if end > from && text.byte(end - 1) == '\r' { end - 1 } else { end }
+        place.at = end
+        place.id = 0
+        opl_line(mut place, mut doc, text[from..stop].clone(), end < text.len())?
+        from = end + 1
+    }
+    doc
+}
+
+/// Where the next `a` or `b` is from `from` on, or the length of `s`.
+priv fn opl_end(s: str, from: u64, a: u8, b: u8) -> u64 {
+    let i = from
+    while i < s.len() && s.byte(i) != a && s.byte(i) != b {
+        i += 1
+    }
+    i
+}
+
+priv fn opl_line(mut p: OplPlace, mut doc: Document, line: str, ended: bool) fails { Error } {
+    let at: u64 = 0
+    while at < line.len() && (line.byte(at) == ' ' || line.byte(at) == '\t') {
+        at += 1
+    }
+    if at == line.len() || line.byte(at) == '#' || line.byte(at) == 'c' {
+        return
+    }
+    let kind = line.byte(at)
+    if kind != 'n' && kind != 'w' && kind != 'r' {
+        fail p.error(.Syntax, "a line that is no node, way, relation or changeset")
+    }
+    if !ended {
+        fail p.error(.Syntax, "file ends inside a line")
+    }
+    p.count()?
+    let end = opl_end(line, at, ' ', '\t')
+    p.id = opl_integer(p, line[at + 1..end])?
+    let deleted = false
+    let info = Info {}
+    let tags: Vec<Tag> = []
+    let refs: Vec<i64> = []
+    let members: Vec<Member> = []
+    let lon = ""
+    let lat = ""
+    while end < line.len() {
+        at = end + 1
+        end = opl_end(line, at, ' ', '\t')
+        if at >= end {
+            continue
+        }
+        let field = line.byte(at)
+        let known = field == 'v' || field == 'd' || field == 'c' || field == 't' || field == 'i' ||
+            field == 'u' || field == 'T' || (kind == 'n' && (field == 'x' || field == 'y')) ||
+            (kind == 'w' && field == 'N') || (kind == 'r' && field == 'M')
+        // Checked first: a field letter is one byte, so the rest can be cut off after it.
+        if !known {
+            fail p.error(.Syntax, "a field that this element cannot have")
+        }
+        let rest = line[at + 1..end]
+        if field == 'v' {
+            info.version = try { std.num.parse_i64(rest)? } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+        } else if field == 'c' {
+            info.changeset = try { std.num.parse_i64(rest)? } catch {
+                std.Malformed { .. } => 0,
+                std.Overflow { .. } => 0,
+            }
+        } else if field == 't' {
+            opl_length(p, rest)?
+            info.timestamp = rest.clone()
+        } else if field == 'd' {
+            if rest != "V" && rest != "D" {
+                fail p.error(.Syntax, "d is followed by neither V nor D")
+            }
+            deleted = rest == "D"
+        } else if field == 'x' {
+            lon = rest.clone()
+        } else if field == 'y' {
+            lat = rest.clone()
+        } else if field == 'T' {
+            tags = opl_tags(mut p, rest)?
+        } else if field == 'N' {
+            refs = opl_refs(mut p, rest)?
+        } else if field == 'M' {
+            members = opl_members(mut p, rest)?
+        }
+    }
+    if kind == 'w' {
+        doc.ways.push(Way { id: p.id, refs: move refs, deleted, tags: move tags, info: move info })
+    } else if kind == 'r' {
+        doc.relations.push(Relation { id: p.id, members: move members, deleted, tags: move tags, info: move info })
+    } else {
+        let node = Node { id: p.id, lat: 0.0, lon: 0.0, deleted, tags: move tags, info: move info }
+        if !deleted {
+            node.lon = opl_degrees(p, lon, 180.0)?
+            node.lat = opl_degrees(p, lat, 90.0)?
+        }
+        doc.nodes.push(move node)
+    }
+}
+
+priv fn opl_integer(p: OplPlace, s: str) -> i64 fails { Error } {
+    try { std.num.parse_i64(s)? } catch {
+        _ => fail p.error(.BadValue, "an id is not an integer")
+    }
+}
+
+priv fn opl_degrees(p: OplPlace, s: str, limit: f64) -> f64 fails { Error } {
+    if s.is_empty() {
+        fail p.error(.Missing, "a position without x or y")
+    }
+    let x = try { std.num.parse_f64(s)? } catch {
+        _ => fail p.error(.BadValue, "a coordinate is not a number")
+    }
+    // Written so that NaN fails too.
+    if !(std.f64.abs(x) <= limit) {
+        fail p.error(.BadValue, "a coordinate is out of range")
+    }
+    x
+}
+
+priv fn opl_length(p: OplPlace, s: str) fails { Error } {
+    if s.len() > p.opts.max_token_bytes {
+        fail p.error(.Limit, "a string longer than max_token_bytes")
+    }
+}
+
+/// A key, value or role with its `%hex%` escapes read.
+priv fn opl_text(p: OplPlace, s: str) -> str fails { Error } {
+    opl_length(p, s)?
+    let out = ""
+    let done: u64 = 0
+    let i: u64 = 0
+    while i < s.len() {
+        if s.byte(i) != '%' {
+            i += 1
+            continue
+        }
+        out.push(s[done..i])
+        let code: u32 = 0
+        let digits: u64 = 0
+        i += 1
+        while i < s.len() && s.byte(i) != '%' {
+            let b = s.byte(i)
+            let digit: u8 = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else if b >= 'A' && b <= 'F' { b - 'A' + 10 } else { 16 }
+            if digit > 15 || digits == 6 {
+                fail p.error(.Syntax, "a % that does not start an escape")
+            }
+            code = code * 16 + digit.to_u32()
+            digits += 1
+            i += 1
+        }
+        if i == s.len() || digits == 0 {
+            fail p.error(.Syntax, "a % that does not start an escape")
+        }
+        if code > 0x10FFFF || (code >= 0xD800 && code <= 0xDFFF) {
+            fail p.error(.BadValue, "an escape for no Unicode character")
+        }
+        std.text.push_scalar(mut out, code)
+        i += 1
+        done = i
+    }
+    out.push(s[done..s.len()])
+    out
+}
+
+priv fn opl_tags(mut p: OplPlace, list: str) -> Vec<Tag> fails { Error } {
+    let out: Vec<Tag> = []
+    let at: u64 = 0
+    while !list.is_empty() && at <= list.len() {
+        let end = opl_end(list, at, ',', ',')
+        let equals = opl_end(list, at, '=', ',')
+        if equals >= end || opl_end(list, equals + 1, '=', ',') != end {
+            fail p.error(.Syntax, "a tag is not one key=value")
+        }
+        if out.len() >= p.opts.max_tags {
+            fail p.error(.Limit, "more than max_tags tags")
+        }
+        p.count()?
+        out.push(Tag { key: opl_text(p, list[at..equals])?, value: opl_text(p, list[equals + 1..end])? })
+        at = end + 1
+    }
+    out
+}
+
+priv fn opl_refs(mut p: OplPlace, list: str) -> Vec<i64> fails { Error } {
+    let out: Vec<i64> = []
+    let at: u64 = 0
+    while !list.is_empty() && at <= list.len() {
+        let end = opl_end(list, at, ',', ',')
+        let item = list[at..end]
+        if !item.starts_with("n") {
+            fail p.error(.Syntax, "a node of a way does not start with n")
+        }
+        let x = opl_end(item, 1, 'x', 'x')
+        out.push(opl_integer(p, item[1..x])?)
+        p.count()?
+        if x < item.len() {
+            let y = opl_end(item, x + 1, 'y', 'y')
+            if y == item.len() {
+                fail p.error(.Syntax, "a node of a way has x without y")
+            }
+            // Not kept, but damage is still damage. Both empty means not known.
+            if y > x + 1 || item.len() > y + 1 {
+                let _ = opl_degrees(p, item[x + 1..y], 180.0)?
+                let _ = opl_degrees(p, item[y + 1..item.len()], 90.0)?
+            }
+        }
+        at = end + 1
+    }
+    out
+}
+
+priv fn opl_members(mut p: OplPlace, list: str) -> Vec<Member> fails { Error } {
+    let out: Vec<Member> = []
+    let at: u64 = 0
+    while !list.is_empty() && at <= list.len() {
+        let end = opl_end(list, at, ',', ',')
+        let sign = opl_end(list, at, '@', ',')
+        let first: u8 = if at < end { list.byte(at) } else { ' ' }
+        if sign >= end || (first != 'n' && first != 'w' && first != 'r') {
+            fail p.error(.Syntax, "a member is not n, w or r, an id, @ and a role")
+        }
+        let kind: MemberKind = if first == 'n' { .Node } else if first == 'w' { .Way } else { .Relation }
+        p.count()?
+        out.push(Member { role: opl_text(p, list[sign + 1..end])?, kind, id: opl_integer(p, list[at + 1..sign])? })
+        at = end + 1
+    }
+    out
+}
+
+/// Escapes what has a meaning in OPL, controls, and spaces and marks that cannot be seen.
+priv fn opl_escape(mut out: std.bytes.Bytes, s: str) {
+    let plain = ""
+    for c in s.chars() {
+        let hidden = c <= 32 || c == '%' || c == ',' || c == '=' || c == '@' ||
+            (c >= 0x7F && c <= 0xA0) || c == 0xAD || c == 0x1680 || (c >= 0x2000 && c <= 0x200F) ||
+            (c >= 0x2028 && c <= 0x202F) || (c >= 0x205F && c <= 0x206F) || c == 0x3000 || c == 0xFEFF
+        if !hidden {
+            std.text.push_scalar(mut plain, c)
+            continue
+        }
+        out.push_str(plain)
+        plain.clear()
+        // Two hex digits below 256, at least four above, as osmium writes them.
+        let width: u32 = if c < 256 { 2 } else { 4 }
+        while width < 6 && (c >> (4 * width)) != 0 {
+            width += 1
+        }
+        out.push_byte('%')
+        for i in 0..width {
+            let digit = (c >> (4 * (width - 1 - i))) & 15
+            out.push_byte("0123456789abcdef".byte(digit.to_u64()))
+        }
+        out.push_byte('%')
+    }
+    out.push_str(plain)
+}
+
+/// The fields every element has, up to and with its tags.
+priv fn opl_start_out(mut out: std.bytes.Bytes, kind: str, id: i64, deleted: bool, info: Info, tags: Vec<Tag>) fails { Error } {
+    for c in info.timestamp.chars() {
+        if c <= 32 {
+            fail Error { kind: .BadValue, id, at: 0, what: "a timestamp with a space or control character" }
+        }
+    }
+    let seen = if deleted { "D" } else { "V" }
+    out.push_str("$kind$id v${info.version} d$seen c${info.changeset} t${info.timestamp} i0 u T")
+    for i in 0..tags.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        opl_escape(mut out, tags[i].key)
+        out.push_byte('=')
+        opl_escape(mut out, tags[i].value)
+    }
+}
+
+priv fn opl_degrees_out(mut out: std.bytes.Bytes, x: f64, limit: f64, id: i64) fails { Error } {
+    if !(std.f64.abs(x) <= limit) {
+        fail Error { kind: .BadValue, id, at: 0, what: "a coordinate is out of range" }
+    }
+    out.push_str("$x")
+}
+
+/// The text of an `.opl` file: nodes, ways, relations, one line each, with all the fields
+/// osmium writes; user name and id are empty. `bounds` has no place in this format and is left
+/// out. Fails with `.BadValue` on a coordinate out of range, a member of kind `Other`, or a
+/// timestamp with a space or control character. `parse_opl` reads the text back as the same
+/// document, apart from `bounds` and the coordinates of deleted nodes, which are not written,
+/// if the `Options` given to it are wide enough: `write_opl` does not check them.
+pub fn write_opl(doc: Document) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    for n in doc.nodes {
+        opl_start_out(mut out, "n", n.id, n.deleted, n.info, n.tags)?
+        out.push_str(" x")
+        if !n.deleted {
+            opl_degrees_out(mut out, n.lon, 180.0, n.id)?
+        }
+        out.push_str(" y")
+        if !n.deleted {
+            opl_degrees_out(mut out, n.lat, 90.0, n.id)?
+        }
+        out.push_byte('\n')
+    }
+    for w in doc.ways {
+        opl_start_out(mut out, "w", w.id, w.deleted, w.info, w.tags)?
+        out.push_str(" N")
+        for i in 0..w.refs.len() {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            out.push_str("n${w.refs[i]}")
+        }
+        out.push_byte('\n')
+    }
+    for x in doc.relations {
+        opl_start_out(mut out, "r", x.id, x.deleted, x.info, x.tags)?
+        out.push_str(" M")
+        for i in 0..x.members.len() {
+            if i > 0 {
+                out.push_byte(',')
+            }
+            let m = x.members[i].clone()
+            let letter = match m.kind {
+                .Node => "n",
+                .Way => "w",
+                .Relation => "r",
+                .Other => fail Error { kind: .BadValue, id: x.id, at: 0, what: "a member that is no node, way or relation" },
+            }
+            out.push_str("$letter${m.id}@")
+            opl_escape(mut out, m.role)
+        }
+        out.push_byte('\n')
+    }
+    utf8(out.view_of())?
+}
