@@ -7,7 +7,7 @@ fn trip(doc: osm_xml.Document, mode: osm_xml.NetworkMode, name: str) -> str {
     let to = osm_xml.LatLon { lat: 52.5009, lon: 13.4030 }
     let net = doc.network(osm_xml.NetworkOptions { mode })
     if net.route_between(from, to, .Time) is .Some(way) {
-        "$name: ${std.f64.round(way.metres)} m, ${std.f64.round(way.seconds)} s, ${way.names.len()} streets, starting with ${if way.names.is_empty() { "one without a name" } else { way.names[0].clone() }}\n"
+        "$name: ${std.f64.round(way.metres)} m, ${std.f64.round(way.seconds)} s, along ${std.text.join(way.names, ", ")}\n"
     } else {
         "$name: no way\n"
     }
