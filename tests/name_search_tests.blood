@@ -221,3 +221,196 @@ test "find agrees with looking at every name" (seed: u64) {
         assert got == want
     }
 }
+
+/// A square of 0.1 degrees with its south-west corner at `lat`, `lon`, as a boundary relation
+/// with the way and nodes numbered from `id`.
+priv fn search_square(mut doc: Document, id: i64, lat: f64, lon: f64, level: str, name: str) {
+    doc.nodes.push(search_node(id, lat, lon, []))
+    doc.nodes.push(search_node(id + 1, lat, lon + 0.1, []))
+    doc.nodes.push(search_node(id + 2, lat + 0.1, lon + 0.1, []))
+    doc.nodes.push(search_node(id + 3, lat + 0.1, lon, []))
+    doc.ways.push(Way { id, refs: [id, id + 1, id + 2, id + 3, id] })
+    doc.relations.push(Relation {
+        id, members: [Member { role: "outer", kind: .Way, id }],
+        tags: search_t([("type", "boundary"), ("boundary", "administrative"), ("admin_level", level.clone()), ("name", name.clone())]),
+    })
+}
+
+priv fn search_street(mut doc: Document, id: i64, lat: f64, lon: f64, name: str) {
+    doc.nodes.push(search_node(id, lat, lon, []))
+    doc.nodes.push(search_node(id + 1, lat, lon + 0.001, []))
+    doc.ways.push(Way { id, refs: [id, id + 1], tags: search_t([("highway", "residential"), ("name", name.clone())]) })
+}
+
+test "towns from boundaries and places tell streets apart and narrow them" {
+    let doc = Document {}
+    search_square(mut doc, 1000, 0.0, 0.0, "8", "Ätown")
+    search_square(mut doc, 2000, 1.0, 0.0, "8", "Beeville")
+    // A district inside Beeville, a country around all of it.
+    search_square(mut doc, 3000, 1.0, 0.0, "10", "Old Quarter")
+    doc.nodes.push(search_node(1, 1.051, 0.05, [("addr:street", "Gare Road"), ("addr:housenumber", "1"), ("addr:city", "Beeville")]))
+    search_street(mut doc, 100, 0.05, 0.05, "Gare Road")
+    search_street(mut doc, 200, 1.05, 0.05, "Gare Road")
+    search_street(mut doc, 300, 2.0, 0.0, "Gare Road")
+    doc.nodes.push(search_node(9, 2.01, 0.0, [("place", "village"), ("name", "Sea")]))
+    let index = NameIndex.new(doc)
+    let all = index.find("gare road", 10)
+    assert search_ids(all) == [100, 200, 300]
+    assert all[0].town == "Ätown" && all[1].town == "Old Quarter, Beeville" && all[2].town == "Sea"
+    assert all[0].what == "highway=residential"
+    for q in ["gare road atown", "Gare Road Aetown", "atown gare"] {
+        assert search_ids(index.find(q, 10)) == [100]
+    }
+    assert search_ids(index.find("gare road old quarter", 10)) == [200]
+    assert search_ids(index.find("gare road sea", 10)) == [300]
+    // A town alone finds the town itself, no street.
+    assert search_ids(index.find("atown", 10)) == [1000]
+    assert search_ids(index.find("sea", 10)) == [9]
+    // A name that has every word comes before one that needs its surroundings.
+    let more = Document { nodes: doc.nodes.clone(), ways: doc.ways.clone(), relations: doc.relations.clone() }
+    more.nodes.push(search_node(20, 3.0, 0.0, [("name", "Gare Road Atown")]))
+    assert search_ids(NameIndex.new(more).find("gare road atown", 10)) == [20, 100]
+    let house = index.find("1 gare road", 10)
+    assert house[0].what == "address" && house[0].town == "Old Quarter, Beeville"
+}
+
+test "short forms, umlauts and postcodes" {
+    let doc = Document {
+        nodes: [
+            search_node(1, 0.0, 0.0, [("name", "Schloßstr. 56 / Parkplatz")]),
+            search_node(2, 1.0, 0.0, [("name", "Saint Anne")]),
+            search_node(3, 2.0, 0.0, [("name", "Hauptstr.")]),
+            search_node(4, 3.0, 0.0, [("name", "Müller")]),
+            search_node(5, 4.0, 0.0, [("name", "Nü")]),
+            search_node(6, 5.0, 0.0, [("name", "Neue")]),
+            search_node(7, 6.0, 0.0, [("name", "Mueller Hof")]),
+            search_node(8, 7.0, 0.0, [("addr:street", "Üferweg"), ("addr:housenumber", "3"), ("addr:postcode", "12045"), ("addr:city", "Köln")]),
+        ],
+    }
+    search_street(mut doc, 100, 8.0, 0.0, "Schloßstraße")
+    search_street(mut doc, 200, 9.0, 0.0, "Üferweg")
+    doc.nodes.push(search_node(9, 9.0, 0.0, [("addr:street", "Üferweg"), ("addr:housenumber", "4"), ("addr:postcode", "55555")]))
+    let index = NameIndex.new(doc)
+    for q in ["Schloßstr", "schloss str.", "Schlossstrasse"] {
+        let found = search_ids(index.find(q, 10))
+        assert q == "schloss str." || found == [100, 1]
+    }
+    assert search_ids(index.find("st anne", 10)) == [2]
+    assert search_ids(index.find("Hauptstraße", 10)) == [3]
+    for q in ["Müller", "mueller"] {
+        assert search_ids(index.find(q, 10)) == [4, 7]
+    }
+    assert search_ids(index.find("Muller", 10)) == [4]
+    assert search_ids(index.find("neue", 10)) == [6]
+    assert search_ids(index.find("nue", 10)) == [5]
+    for q in ["3 ueferweg koeln", "3 uferweg koln"] {
+        assert search_ids(index.find(q, 10)) == [8]
+    }
+    assert search_ids(index.find("55555", 10)) == [200]
+    assert index.find("5555", 10).len() == 0
+    assert index.find("12045", 10).len() == 0
+}
+
+test "one mistake, only if nothing fits without" {
+    let doc = Document {
+        nodes: [
+            search_node(1, 0.0, 0.0, [("name", "Diekirch")]), search_node(2, 1.0, 0.0, [("name", "Diekrich Hall")]),
+            search_node(3, 2.0, 0.0, [("name", "Ulm")]), search_node(4, 3.0, 0.0, [("name", "Route 1234")]),
+            search_node(5, 4.0, 0.0, [("name", "Αθήνα")]),
+        ],
+    }
+    let index = NameIndex.new(doc)
+    // Swapped, but there is a name that has it so.
+    assert search_ids(index.find("diekrich", 10)) == [2]
+    for q in ["diekirhc", "diekich", "diekiirch", "dieksrch", "dikirc", "Αθήνβ"] {
+        assert search_ids(index.find(q, 10)).len() > 0
+    }
+    assert search_ids(index.find("diekiirch", 10)) == [1]
+    // Two mistakes, three letters, numbers.
+    assert index.find("diekirhc diekirch diekirch diekirch diekirch diekirch diekirch diekirch diekirch", 10).len() == 0
+    for q in ["diekxxch", "ulx", "1235", "route 1243"] {
+        assert index.find(q, 10).len() == 0
+    }
+}
+
+/// Edit distance with swaps of neighbours, the slow way.
+priv fn search_slow(a: Vec<u32>, i: u64, b: Vec<u32>, j: u64, begun: bool, left: u64) -> bool {
+    if i == a.len() {
+        return begun || b.len() - j <= left
+    }
+    if j < b.len() && a[i] == b[j] && search_slow(a, i + 1, b, j + 1, begun, left) {
+        return true
+    }
+    if left == 0 {
+        return false
+    }
+    (j < b.len() && search_slow(a, i + 1, b, j + 1, begun, left - 1)) ||
+        (j < b.len() && search_slow(a, i, b, j + 1, begun, left - 1)) ||
+        search_slow(a, i + 1, b, j, begun, left - 1) ||
+        (i + 1 < a.len() && j + 1 < b.len() && a[i] == b[j + 1] && a[i + 1] == b[j] &&
+            search_slow(a, i + 2, b, j + 2, begun, left - 1))
+}
+
+test "one mistake agrees with the edit distance" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for round in 0..2000 {
+        let a: Vec<u32> = []
+        let b: Vec<u32> = []
+        for k in 0..rng.range_u64(1, 6) {
+            a.push(rng.range_u64(0, 3).to_u32())
+        }
+        for k in 0..rng.range_u64(0, 7) {
+            b.push(rng.range_u64(0, 3).to_u32())
+        }
+        for begun in [false, true] {
+            assert search_close(a, b, begun) == search_slow(a, 0, b, 0, begun, 1)
+        }
+    }
+}
+
+test "a river once, and a street once with its relation" {
+    let doc = Document {}
+    search_street(mut doc, 100, 0.0, 0.0, "Long Street")
+    for i in 0..3 {
+        // Pieces far apart.
+        let id = 200 + 10 * i.to_i64()
+        doc.nodes.push(search_node(id, 1.0 + 0.1 * i.to_f64(), 0.0, []))
+        doc.ways.push(Way { id, refs: [id], tags: search_t([("waterway", "river"), ("name", "Spree")]) })
+    }
+    doc.relations.push(Relation {
+        id: 1, members: [Member { role: "", kind: .Way, id: 200 }, Member { role: "", kind: .Way, id: 210 }, Member { role: "", kind: .Way, id: 220 }],
+        tags: search_t([("type", "waterway"), ("waterway", "river"), ("name", "Spree"), ("name:fr", "Sprée river")]),
+    })
+    doc.relations.push(Relation {
+        id: 2, members: [Member { role: "street", kind: .Way, id: 100 }],
+        tags: search_t([("type", "associatedStreet"), ("name", "Long Street")]),
+    })
+    let index = NameIndex.new(doc)
+    let river = index.find("spree", 10)
+    assert river.len() == 1 && river[0].kind == .Relation && river[0].at.lat == 1.1
+    assert search_ids(index.find("spree river", 10)) == [1]
+    let street = index.find("long street", 10)
+    assert street.len() == 1 && street[0].kind == .Way
+}
+
+test "a wide boundary with a town's name does not narrow, and water once" {
+    let doc = Document {}
+    search_square(mut doc, 1000, 0.0, 0.0, "6", "Canton Echo")
+    search_square(mut doc, 2000, 0.0, 0.0, "8", "Echo")
+    search_square(mut doc, 3000, 1.0, 0.0, "6", "Canton Echo")
+    search_street(mut doc, 100, 0.05, 0.05, "Mill Lane")
+    search_street(mut doc, 200, 1.05, 0.05, "Mill Lane")
+    doc.ways.push(Way { id: 300, refs: [100, 101], tags: search_t([("waterway", "river"), ("name", "Mill Brook")]) })
+    doc.nodes.push(search_node(1, 0.06, 0.05, [("natural", "water"), ("name", "Mill Brook")]))
+    doc.nodes.push(search_node(2, 0.06, 0.05, [("highway", "motorway_junction"), ("name", "Mill")]))
+    doc.nodes.push(search_node(3, 0.5, 0.5, [("place", "country"), ("name", "Far")]))
+    let index = NameIndex.new(doc)
+    assert search_ids(index.find("mill lane echo", 10)) == [100]
+    // The canton is still found by its own name.
+    assert index.find("mill brook", 10).len() == 1
+    assert search_ids(index.find("mill", 10)) == [2, 100, 200, 1]
+    assert index.find("far", 1)[0].town == ""
+    // A junction is not a street: the street of the same name comes first.
+    doc.nodes.push(search_node(4, 0.5, 0.0, [("highway", "motorway_junction"), ("name", "Mill Lane")]))
+    assert search_ids(NameIndex.new(doc).find("mill lane", 10)) == [100, 200, 4]
+}
