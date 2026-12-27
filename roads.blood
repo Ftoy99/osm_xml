@@ -294,8 +294,9 @@ priv fn read_restriction(id: i64, tags: Vec<Tag>, members: Vec<Member>, mut out:
     if (value_of(tags, "type") ?? "") != "restriction" {
         return
     }
-    let kind = value_of(tags, "restriction") ?? (value_of(tags, "restriction:motorcar")
-        ?? (value_of(tags, "restriction:motor_vehicle") ?? (value_of(tags, "restriction:vehicle") ?? "")))
+    // The most specific key wins.
+    let kind = value_of(tags, "restriction:motorcar") ?? (value_of(tags, "restriction:motor_vehicle")
+        ?? (value_of(tags, "restriction:vehicle") ?? (value_of(tags, "restriction") ?? "")))
     if kind == "" {
         count(mut out.skipped, "restriction with a condition or for other vehicles")
         return

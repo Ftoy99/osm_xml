@@ -231,3 +231,9 @@ test "the kinds of skipped things are bounded" {
     let out = read_roads(file, RoadOptions {})?
     assert out.skipped.len() == 100 && out.skipped[99] == Skipped { what: "other", count: 51 }
 }
+
+test "the more specific restriction key wins" {
+    let text = "<osm><relation id=\"5\"><member type=\"way\" ref=\"1\" role=\"from\"/><member type=\"node\" ref=\"2\" role=\"via\"/><member type=\"way\" ref=\"3\" role=\"to\"/><tag k=\"type\" v=\"restriction\"/><tag k=\"restriction\" v=\"no_left_turn\"/><tag k=\"restriction:motorcar\" v=\"only_left_turn\"/></relation></osm>"
+    let found = read_roads(text, RoadOptions {})?
+    assert found.restrictions.len() == 1 && found.restrictions[0].only
+}
