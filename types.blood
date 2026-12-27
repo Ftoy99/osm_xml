@@ -115,7 +115,8 @@ pub enum Step {
 /// those that have a meaning there.
 @derive(Copy, Eq, Show)
 pub struct Options {
-    /// All bytes pushed into one reader.
+    /// All bytes pushed into one reader. A `.pbf` reader also stops once its blocks unpack to
+    /// more than four times this.
     pub max_bytes: u64 = 268_435_456
     /// Markup elements of every kind, each tag and node reference included.
     pub max_elements: u64 = 10_000_000

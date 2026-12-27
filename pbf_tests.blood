@@ -267,3 +267,65 @@ test "damaged files give an error, never a trap" {
         true
     }
 }
+
+/// A file whose one block holds one group.
+priv fn pbf_test_one(field: u32, body: [u8]) -> Vec<u8> {
+    let group = proto.Writer.new()
+    if field == 2 { group.message(2, body) } else { group.message(3, body) }
+    let block = proto.Writer.new()
+    block.message(2, group.view_of())
+    pbf_test_two(block.view_of())
+}
+
+test "counts dense nodes before decoding them" {
+    // Six ids and no coordinates: the count is refused before the columns are compared.
+    let dense = proto.Writer.new()
+    dense.packed_sint64(1, [1i64; 6])
+    pbf_test_fails(pbf_test_one(2, dense.view_of()), Options { max_elements: 5 }, .Limit, "max_elements")
+}
+
+test "counts node references before decoding them" {
+    // The last number is cut short, which decoding would report.
+    let bytes: Vec<u8> = Vec.filled(100, 2u8)
+    bytes.push(128)
+    let way = proto.Writer.new()
+    way.int64(1, 5)
+    way.bytes(8, bytes)
+    pbf_test_fails(pbf_test_one(3, way.view_of()), Options { max_elements: 5 }, .Limit, "max_elements")
+    let long = proto.Writer.new()
+    long.int64(1, 5)
+    long.bytes(8, Vec.filled(1_048_577, 2u8))
+    pbf_test_fails(pbf_test_one(3, long.view_of()), Options {}, .Limit, "1048576")
+}
+
+test "stops when the blocks unpack to too much" {
+    let block = proto.Writer.new()
+    block.bytes(99, Vec.filled(10_000, 7u8))
+    let file = pbf_test_blob("OSMHeader", pbf_test_header("DenseNodes"), true)
+    for _ in 0..5 {
+        for b in pbf_test_blob("OSMData", block.view_of(), true) {
+            file.push(b)
+        }
+    }
+    assert parse_pbf(file, Options {})?.nodes.is_empty()
+    pbf_test_fails(file, Options { max_bytes: 2000 }, .Limit, "unpack")
+}
+
+test "reads a column that is split in two" {
+    let dense = proto.Writer.new()
+    dense.packed_sint64(1, [1i64])
+    dense.packed_sint64(8, [100i64, 100])
+    dense.packed_sint64(9, [100i64, 100])
+    dense.packed_sint64(1, [1i64])
+    let doc = parse_pbf(pbf_test_one(2, dense.view_of()), Options {})?
+    assert doc.nodes.len() == 2 && doc.nodes[1].id == 2
+}
+
+test "reads more dense nodes than one batch" {
+    let dense = proto.Writer.new()
+    dense.packed_sint64(1, [1i64; 200])
+    dense.packed_sint64(8, [1i64; 200])
+    dense.packed_sint64(9, [1i64; 200])
+    let doc = parse_pbf(pbf_test_one(2, dense.view_of()), Options {})?
+    assert doc.nodes.len() == 200 && doc.nodes[199].id == 200
+}
