@@ -1,0 +1,18 @@
+namespace osm_xml
+
+// The example of README.md, kept working. A user writes `osm_xml.` before each name.
+test "the example of the README" {
+    let text = "<osm version=\"0.6\"><node id=\"1\" lat=\"52.5\" lon=\"13.4\"/><node id=\"2\" lat=\"52.501\" lon=\"13.4\"><tag k=\"amenity\" v=\"cafe\"/><tag k=\"name\" v=\"Corner\"/></node><way id=\"7\"><nd ref=\"1\"/><nd ref=\"2\"/><tag k=\"highway\" v=\"residential\"/><tag k=\"maxspeed\" v=\"30\"/></way></osm>"
+    let doc = parse(text, Options {})?
+    for cafe in doc.select("amenity", .Some("cafe")).nodes {
+        assert (value_of(cafe.tags, "name") ?? "") == "Corner"
+    }
+    let index = doc.index()
+    if doc.coordinates(index, doc.ways[0]) is .Some(line) {
+        assert std.f64.abs(length_metres(line) - 111.2) < 0.1
+    }
+    let found = read_roads(text, RoadOptions {})?
+    assert found.roads[0].class_name == "residential" && found.roads[0].forward == 1 && found.roads[0].backward == 1
+    assert std.f64.abs(found.roads[0].speed_forward - 30.0 / 3.6) < 1.0e-9
+    assert parse(write(doc)?, Options {})? == doc
+}
