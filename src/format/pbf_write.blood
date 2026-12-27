@@ -14,45 +14,77 @@ priv const PBF_WRITE_BYTES: u64 = 8_388_608
 /// `.Limit` on one element too large for a block.
 pub fn write_pbf(doc: Document) -> Vec<u8> fails { Error } {
     let out = std.bytes.Bytes.new()
-    pbf_put(mut out, "OSMHeader", pbf_write_header(doc)?)?
-
-    let from: u64 = 0
-    while from < doc.nodes.len() {
-        let to = from
-        let size: u64 = 0
-        while to < doc.nodes.len() && to - from < PBF_WRITE_ELEMENTS && size < PBF_WRITE_BYTES {
-            size += 64 + pbf_tag_bytes(doc.nodes[to].tags)
-            to += 1
-        }
-        pbf_put(mut out, "OSMData", pbf_write_nodes(doc.nodes.view_of()[from..to])?)?
-        from = to
-    }
-    from = 0
-    while from < doc.ways.len() {
-        let to = from
-        let size: u64 = 0
-        while to < doc.ways.len() && to - from < PBF_WRITE_ELEMENTS && size < PBF_WRITE_BYTES {
-            size += 64 + pbf_tag_bytes(doc.ways[to].tags) + 10 * doc.ways[to].refs.len()
-            to += 1
-        }
-        pbf_put(mut out, "OSMData", pbf_write_ways(doc.ways.view_of()[from..to])?)?
-        from = to
-    }
-    from = 0
-    while from < doc.relations.len() {
-        let to = from
-        let size: u64 = 0
-        while to < doc.relations.len() && to - from < PBF_WRITE_ELEMENTS && size < PBF_WRITE_BYTES {
-            size += 64 + pbf_tag_bytes(doc.relations[to].tags)
-            for m in doc.relations[to].members {
-                size += 24 + m.role.len()
-            }
-            to += 1
-        }
-        pbf_put(mut out, "OSMData", pbf_write_relations(doc.relations.view_of()[from..to])?)?
-        from = to
+    out.push_bytes(pbf_blob("OSMHeader", pbf_write_header(doc)?)?)
+    for part in pbf_parts(doc) {
+        out.push_bytes(pbf_write_part(doc, part)?)
     }
     out.into_vec()
+}
+
+/// `write_pbf` on as many cores as the caller provides, with the same bytes:
+/// `provide { std.tasks.PoolTasks } { write_pbf_parallel(doc)? }`.
+pub fn write_pbf_parallel(doc: Document) -> Vec<u8> needs { std.tasks.Tasks } fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(pbf_blob("OSMHeader", pbf_write_header(doc)?)?)
+    for blob in std.tasks.par_map_dynamic(pbf_parts(doc), 1, { part => try pbf_write_part(doc, part) }) {
+        match blob {
+            .Ok(bytes) => out.push_bytes(bytes),
+            .Err(e) => fail e.clone(),
+        }
+    }
+    out.into_vec()
+}
+
+/// The elements of one block: those of one kind, `from` up to `to`.
+@derive(Copy)
+priv struct PbfPart { kind: MemberKind, from: u64, to: u64 }
+
+/// The blocks to write, in order.
+priv fn pbf_parts(doc: Document) -> Vec<PbfPart> {
+    let sizes: Vec<u64> = []
+    for n in doc.nodes {
+        sizes.push(64 + pbf_tag_bytes(n.tags))
+    }
+    let parts = pbf_split(.Node, sizes)
+    sizes.clear()
+    for w in doc.ways {
+        sizes.push(64 + pbf_tag_bytes(w.tags) + 10 * w.refs.len())
+    }
+    parts.append_move(pbf_split(.Way, sizes))
+    sizes.clear()
+    for x in doc.relations {
+        let size = 64 + pbf_tag_bytes(x.tags)
+        for m in x.members {
+            size += 24 + m.role.len()
+        }
+        sizes.push(size)
+    }
+    parts.append_move(pbf_split(.Relation, sizes))
+    parts
+}
+
+/// Cuts a list of elements of these sizes into blocks.
+priv fn pbf_split(kind: MemberKind, sizes: Vec<u64>) -> Vec<PbfPart> {
+    let parts: Vec<PbfPart> = []
+    let from: u64 = 0
+    let size: u64 = 0
+    for i in 0..sizes.len() {
+        size += sizes[i]
+        if i + 1 == sizes.len() || i + 1 - from == PBF_WRITE_ELEMENTS || size >= PBF_WRITE_BYTES {
+            parts.push(PbfPart { kind, from, to: i + 1 })
+            from = i + 1
+            size = 0
+        }
+    }
+    parts
+}
+
+priv fn pbf_write_part(doc: Document, part: PbfPart) -> Vec<u8> fails { Error } {
+    pbf_blob("OSMData", match part.kind {
+        .Node => pbf_write_nodes(doc.nodes.view_of()[part.from..part.to])?,
+        .Way => pbf_write_ways(doc.ways.view_of()[part.from..part.to])?,
+        .Relation | .Other => pbf_write_relations(doc.relations.view_of()[part.from..part.to])?,
+    })?
 }
 
 priv fn pbf_tag_bytes(tags: Vec<Tag>) -> u64 {
@@ -63,8 +95,8 @@ priv fn pbf_tag_bytes(tags: Vec<Tag>) -> u64 {
     n
 }
 
-/// Appends one zlib blob with its header.
-priv fn pbf_put(mut out: std.bytes.Bytes, kind: str, body: Vec<u8>) fails { Error } {
+/// One zlib blob with its header.
+priv fn pbf_blob(kind: str, body: Vec<u8>) -> Vec<u8> fails { Error } {
     if body.len() > PBF_BLOB_MAX {
         fail pbf_bad(.Limit, 0, "one element is too large for a block")
     }
@@ -74,9 +106,11 @@ priv fn pbf_put(mut out: std.bytes.Bytes, kind: str, body: Vec<u8>) fails { Erro
     let head = proto.Writer.new()
     head.string(1, kind)
     head.present_int64(3, blob.len().to_i64())
+    let out = std.bytes.Bytes.new()
     out.push_u32_be(head.len().to_u32())
     out.push_bytes(head.view_of())
     out.push_bytes(blob.view_of())
+    out.into_vec()
 }
 
 /// Ids ascending, none twice.
