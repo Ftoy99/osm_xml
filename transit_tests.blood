@@ -72,6 +72,14 @@ test "stops of both schemes, stop areas and route masters" {
     assert stops[3].id == 77 && stops[3].at.is_none()
 }
 
+test "an unnamed platform beside its stop is the same stop" {
+    let doc = bus_doc([], [node_member(1, "stop"), node_member(2, "platform"), node_member(3, "stop"), node_member(8, "platform")])
+    doc.nodes[0].tags.push(Tag { key: "name", value: "Quay" })
+    doc.nodes[1].lon = 0.0011
+    let stops = doc.transit()[0].routes[0].stops.clone()
+    assert stops.len() == 3 && stops[0].id == 1 && stops[0].name == "Quay"
+}
+
 test "other routes and deleted ones are no lines" {
     let doc = bus_doc([], [])
     doc.relations[0].tags[1].value = "hiking"

@@ -204,6 +204,14 @@ priv fn extend(mut pieces: Vec<Vec<i64>>, mut single: bool, refs: Vec<i64>, afte
     single = true
 }
 
+/// Within 30 m of each other.
+priv fn near(a: Option<LatLon>, b: Option<LatLon>) -> bool {
+    if a is .Some(p) && b is .Some(q) {
+        return length_metres([p, q]) < 30.0
+    }
+    false
+}
+
 priv fn route_of(doc: Document, index: Index, areas: Vec<(u64, i64, u64)>, r: u64, mut spare: u64) -> TransitRoute {
     let stops: Vec<TransitStop> = []
     let ways: Vec<u64> = []
@@ -216,10 +224,18 @@ priv fn route_of(doc: Document, index: Index, areas: Vec<(u64, i64, u64)>, r: u6
             if stops.len() > 0 {
                 let last = stops.len() - 1
                 let same = (stop.area != 0 && stop.area == stops[last].area) ||
-                    (stop.name != "" && stop.name == stops[last].name)
+                    (stop.name != "" && stop.name == stops[last].name) ||
+                    ((stop.name == "" || stops[last].name == "") && near(stop.at, stops[last].at))
                 // A stop position and its platform are one stop; keep the position.
                 if same && stop.platform != stops[last].platform {
-                    if !stop.platform {
+                    if stop.platform {
+                        if stops[last].name == "" {
+                            stops[last].name = stop.name.clone()
+                        }
+                    } else {
+                        if stop.name == "" {
+                            stop.name = stops[last].name.clone()
+                        }
                         stops[last] = move stop
                     }
                     continue

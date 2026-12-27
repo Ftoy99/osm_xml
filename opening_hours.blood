@@ -185,7 +185,8 @@ priv fn month_length(month: u64) -> u64 {
 
 /// A day of the month after a month name, if one is there: a number that is not a time.
 priv fn Scan.date(mut s: Scan, month: u64) -> Option<u64> fails { HoursError } {
-    if s.number(0) is .Some(n) && !(s.mark(1, ':') && s.number(2).is_some()) {
+    // `31: 10:00` is a day and a time; `10:00` is a time.
+    if s.number(0) is .Some(n) && !(s.mark(1, ':') && s.number(2).is_some() && !s.mark(3, ':')) {
         if n.1 > 2 || n.0 == 0 || n.0 > month_length(month) {
             fail refuse("a year or a day that no month has")
         }
@@ -262,6 +263,9 @@ priv fn Scan.weekdays(mut s: Scan) -> u64 fails { HoursError } {
 }
 
 priv fn Scan.clock(mut s: Scan) -> u64 fails { HoursError } {
+    if s.number(0) is .Some(y) && y.1 == 4 {
+        fail refuse("a year")
+    }
     if s.number(0) is .Some(h) && s.mark(1, ':') && s.number(2) is .Some(m) {
         if h.1 <= 2 && m.1 == 2 && m.0 < 60 && h.0 * 60 + m.0 <= 2880 {
             s.at += 3
@@ -328,7 +332,7 @@ priv fn Scan.rule(mut s: Scan, additional: bool) -> Rule fails { HoursError } {
             fail refuse("easter")
         }
         if s.number(0).is_some() {
-            fail refuse("a year, or a number where none belongs")
+            fail refuse("a number where none belongs")
         }
         fail refuse("a word or sign where none belongs")
     }

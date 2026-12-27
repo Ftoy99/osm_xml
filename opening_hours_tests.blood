@@ -49,6 +49,7 @@ test "months, dates and comments" {
     assert hours_at(pool, jan(2, 13, 0)) == .Open
     assert hours_at(pool, jan(8, 13, 0)) == .Closed
     assert hours_at(pool, LocalTime { year: 2024, month: 7, day: 1, hour: 19 }) == .Open
+    assert hours_at("Dec 01-Jan 31: 10:00-12:00", jan(1, 11, 0)) == .Open
     assert hours_at("Mo-Su 10:00-12:00; Jan 01 off", jan(1, 11, 0)) == .Closed
     assert hours_at("Mo-Fr 10:00-12:00 \"ring first\"", jan(1, 11, 0)) == .Unknown
     assert hours_at("\"see the door\"", jan(1, 11, 0)) == .Unknown
