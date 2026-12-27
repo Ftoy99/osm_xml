@@ -24,7 +24,7 @@ No dates. What is there today is in the [README](../README.md). The names in bra
 - The outline of what can be reached in 10 minutes (Valhalla, GraphHopper).
 - Several nodes of one big junction as one (OSMnx, osm2streets).
 - Heights and slopes from heights you hand in (OSMnx, Valhalla).
-- Turn restrictions with conditions, such as only at certain hours (GraphHopper).
+- Turn restrictions with conditions, such as only at certain hours (Valhalla).
 - The best order for several stops (OSRM, Valhalla).
 - Much faster routes on a whole country, with work done ahead (OSRM).
 - Lanes and junctions as shapes, not only as numbers (osm2streets).
