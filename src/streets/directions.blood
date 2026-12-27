@@ -25,6 +25,9 @@ pub enum Maneuver {
     SlightRight,
     Right,
     SharpRight,
+    /// Join a road from a link road: it goes on under 45 degrees off, and another road that
+    /// is no link arrives there.
+    Merge,
     /// Turn back: along the same way, at 170 degrees or more onto a street of the same name,
     /// or onto the other carriageway by two turns to the same side.
     UTurn,
@@ -188,7 +191,7 @@ priv fn Network.step_mark(net: Network, edge: u64) -> EdgeMark {
     if edge < net.marks.len() {
         net.marks[edge]
     } else {
-        EdgeMark { round: false, minor: false, link: false, named: false, ref_a: 0, ref_b: 0 }
+        EdgeMark { round: false, minor: false, link: false, named: false, joined: false, ref_a: 0, ref_b: 0 }
     }
 }
 
@@ -238,6 +241,9 @@ priv fn Network.step_turn(net: Network, a: u64, b: u64, current: str) -> Option<
     let renamed = !net.edges[b].name.is_empty() && net.edges[b].name != current && !(same_ref && !(here.named && next.named))
     // Leaving the road for a link, whatever it is called.
     let off = next.link && !here.link
+    if here.link && !next.link && next.joined && size < 45.0 {
+        return .Some(.Merge)
+    }
     // Sharply back onto another street is no U-turn.
     if back == .Some(b) || (size >= 170.0 && net.edges[a].name == net.edges[b].name) {
         return .Some(.UTurn)

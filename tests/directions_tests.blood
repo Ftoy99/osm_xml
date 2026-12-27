@@ -403,3 +403,17 @@ test "a service road is no exit of a roundabout unless it is the one taken" {
     assert step_told(net, step_route(net, [11, 1, 2, 3, 13]))[1] == (.Roundabout { exit: .Some(1) }, "North")
     assert step_told(net, step_route(net, [11, 1, 2, 12]))[1] == (.Roundabout { exit: .Some(1) }, "Yard")
 }
+
+test "a ramp that joins a road is a merge" {
+    let nodes: Vec<(i64, f64, f64)> = [(1, 0.0, 0.0), (2, -100.0, 0.0), (3, 100.0, 0.0), (4, -100.0, -30.0)]
+    let net = step_map(nodes, [(21, [2, 1], "highway=motorway ref=A1"), (13, [1, 3], "highway=motorway ref=A1"), (41, [4, 1], "highway=motorway_link oneway=yes")])
+    assert step_told(net, step_route(net, [4, 1, 3])) == [(.Depart, ""), (.Merge, "A1"), (.Arrive, "A1")]
+    // Staying on the road is nothing to tell.
+    assert step_told(net, step_route(net, [2, 1, 3])) == [(.Depart, "A1"), (.Arrive, "A1")]
+    // A ramp that only turns into the road joins nothing.
+    let alone = step_map(nodes, [(13, [1, 3], "highway=motorway ref=A1"), (41, [4, 1], "highway=motorway_link oneway=yes")])
+    assert step_told(alone, step_route(alone, [4, 1, 3]))[1].0 != .Merge
+    // Nor does the other direction of the same two-way street.
+    let both = step_map(nodes, [(13, [1, 3], "highway=primary name=B"), (41, [4, 1], "highway=primary_link")])
+    assert step_told(both, step_route(both, [4, 1, 3]))[1].0 != .Merge
+}

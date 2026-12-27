@@ -98,6 +98,8 @@ priv struct EdgeMark {
     link: bool
     /// Has a `name` of its own, so the edge's name is not its `ref`.
     named: bool
+    /// A road that is not a link arrives where the edge starts, other than from where it goes.
+    joined: bool
     /// Hashes of the first two values of `ref`, 0 for none.
     ref_a: u32
     ref_b: u32
@@ -125,6 +127,7 @@ priv fn net_mark(way: Way, mode: NetworkMode) -> EdgeMark {
         minor: mode == .Car && (highway == "service" || highway == "track"),
         link: highway.ends_with("_link"),
         named: value_of(way.tags, "name").is_some(),
+        joined: false,
         ref_a: hashes[0],
         ref_b: hashes[1],
     }
@@ -489,6 +492,18 @@ priv fn net_finish(move nodes: Vec<NetworkNode>, move edges: Vec<NetworkEdge>, m
     }
     for n in 0..nodes.len() {
         first[n + 1] += first[n]
+    }
+    // Roads that are no link, per node they arrive at.
+    let arriving: Vec<u64> = Vec.filled(nodes.len(), 0)
+    for i in 0..edges.len() {
+        if !marks[i].link {
+            arriving[edges[i].to] += 1
+        }
+    }
+    for i in 0..edges.len() {
+        // The other direction of the same piece does not join it.
+        let own: u64 = if twin[i] is .Some(t) && !marks[t].link { 1 } else { 0 }
+        marks[i].joined = arriving[edges[i].from] > own
     }
     let next = first.clone()
     let out: Vec<Arc> = Vec.filled(edges.len(), Arc { edge: 0, to: 0, length: 0.0, time: 0.0 })
