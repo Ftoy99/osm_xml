@@ -1,0 +1,212 @@
+namespace osm_xml
+
+priv const SAMPLE: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<osm version="0.6">
+  <bounds minlat="10.0" minlon="20.0" maxlat="10.5" maxlon="20.5"/>
+  <node id="1" lat="10.1" lon="20.1" version="3" changeset="77" timestamp="2020-01-31T12:00:00Z" user="someone" uid="5"><tag k="name" v="Fish &amp; Chips"/><tag k="amenity" v="fast_food"/></node>
+  <node id="-2" lat="-90" lon="180" version="x"/>
+  <node id="3" visible="false"/>
+  <way id="10" action="delete"><nd ref="1"/><nd ref="1"/><nd ref="-2"/><tag k="a" v="b"/></way>
+  <relation id="20">
+    <member type="node" ref="1" role="stop"/>
+    <member type="way" ref="10"/>
+    <member type="relation" ref="20" role=""/>
+    <member type="area" ref="4"/>
+    <tag k="type" v="route"/>
+  </relation>
+  <bounds minlat="x"/>
+  <note>ignored<node id="99"/></note>
+</osm>
+"""
+
+test "reads every kind of element" {
+    let doc = parse(SAMPLE, Options {})?
+    assert doc.bounds is .Some(b) && b == Bounds { min_lat: 10.0, min_lon: 20.0, max_lat: 10.5, max_lon: 20.5 }
+    assert doc.nodes.len() == 3 && doc.ways.len() == 1 && doc.relations.len() == 1
+    assert doc.nodes[0] == Node {
+        id: 1, lat: 10.1, lon: 20.1,
+        tags: [Tag { key: "name", value: "Fish & Chips" }, Tag { key: "amenity", value: "fast_food" }],
+        info: Info { version: 3, changeset: 77, timestamp: "2020-01-31T12:00:00Z" },
+    }
+    assert doc.nodes[1] == Node { id: -2, lat: -90.0, lon: 180.0 }
+    assert doc.nodes[2].deleted && doc.nodes[2].lat == 0.0
+    assert doc.ways[0] == Way { id: 10, refs: [1, 1, -2], deleted: true, tags: [Tag { key: "a", value: "b" }] }
+    let x = doc.relations[0].clone()
+    assert x.id == 20 && !x.deleted && x.tags.len() == 1
+    assert x.members == [
+        Member { role: "stop", kind: .Node, id: 1 }, Member { role: "", kind: .Way, id: 10 },
+        Member { role: "", kind: .Relation, id: 20 }, Member { role: "", kind: .Other, id: 4 },
+    ]
+}
+
+/// The elements of `text` pushed in chunks of `size` bytes, as one line of text.
+priv fn walk(text: str, size: u64) -> str fails { Error } {
+    let reader = Reader.new(Options {})
+    let bytes: [u8] = text
+    let sent: u64 = 0
+    let seen = ""
+    while true {
+        let step = reader.next()?
+        if step is .NeedMore {
+            if sent == bytes.len {
+                reader.finish()
+            } else {
+                let end = if bytes.len - sent > size { sent + size } else { bytes.len }
+                reader.push(bytes[sent..end])?
+                sent = end
+            }
+        } else if step is .Eof {
+            break
+        } else {
+            seen.push("$step\n")
+        }
+    }
+    seen
+}
+
+test "the chunk size and a byte order mark do not matter" {
+    let marked = "\u{FEFF}$SAMPLE"
+    let whole = walk(marked, 1000000)?
+    assert whole == walk(SAMPLE, 1000000)? && whole.contains("Fish & Chips")
+    assert walk(marked, 1)? == whole
+    assert walk(marked, 7)? == whole
+    assert parse("\u{FEFF}<osm/>", Options {})?.nodes.len() == 0
+}
+
+/// The kind and id `text` fails with, or "read" where it does not fail.
+priv fn outcome(text: str, options: Options) -> str {
+    try {
+        let _ = parse(text, options)?
+        "read"
+    } catch {
+        Error { kind, id, .. } => "$kind $id".replace("ErrorKind.", ""),
+    }
+}
+
+priv fn expect(text: str, want: str) needs { std.test.Asserts } {
+    let got = outcome(text, Options {})
+    if got != want {
+        std.test.fail_msg("$text gave $got, wanted $want")
+    }
+}
+
+test "bad input is an error" {
+    expect("", "Syntax 0")
+    expect("   ", "Syntax 0")
+    expect("<osm>", "Syntax 0")
+    expect("<osm><node id=\"1\" lat=\"0\" lo", "Syntax 0")
+    expect("<osm></way></osm>", "Syntax 0")
+    expect("<osm/></osm>", "Syntax 0")
+    expect("<osm/><osm/>", "Syntax 0")
+    expect("<osm/>x", "Syntax 0")
+    expect("x<osm/>", "Syntax 0")
+    expect("<osm a=\"1\" a=\"2\"/>", "Syntax 0")
+    expect("<gpx/>", "Document 0")
+    expect("<osm><node lat=\"0\" lon=\"0\"/></osm>", "Missing 0")
+    expect("<osm><node id=\"x\" lat=\"0\" lon=\"0\"/></osm>", "BadValue 0")
+    expect("<osm><node id=\"99999999999999999999\" lat=\"0\" lon=\"0\"/></osm>", "BadValue 0")
+    expect("<osm><node id=\"5\" lon=\"0\"/></osm>", "Missing 5")
+    expect("<osm><node id=\"5\" lat=\"NaN\" lon=\"0\"/></osm>", "BadValue 5")
+    expect("<osm><node id=\"5\" lat=\"inf\" lon=\"0\"/></osm>", "BadValue 5")
+    expect("<osm><node id=\"5\" lat=\"90.1\" lon=\"0\"/></osm>", "BadValue 5")
+    expect("<osm><node id=\"5\" lat=\"0\" lon=\"-180.1\"/></osm>", "BadValue 5")
+    expect("<osm><node id=\"5\" lat=\"\" lon=\"0\"/></osm>", "BadValue 5")
+    expect("<osm><way id=\"6\"><nd/></way></osm>", "Missing 6")
+    expect("<osm><way id=\"6\"><tag k=\"a\"/></way></osm>", "Missing 6")
+    expect("<osm><way id=\"6\"><tag v=\"a\"/></way></osm>", "Missing 6")
+    expect("<osm><relation id=\"7\"><member type=\"way\"/></relation></osm>", "Missing 7")
+    expect("<osm><a><b><c><d><e><f><g><h/></g></f></e></d></c></b></a></osm>", "Limit 0")
+}
+
+test "bytes that are not UTF-8 are an error" {
+    for place in ["<osm><node id=\"1\" lat=\"0\" lon=\"0\"><tag k=\"n\" v=\"#\"/></node></osm>", "<osm>#</osm>", "<osm><#/></osm>", "#<osm/>"] {
+        let parts = place.split("#")
+        let bytes: Vec<u8> = []
+        for b in std.bytes.of_str(parts[0]) {
+            bytes.push(b)
+        }
+        bytes.push(0xFF)
+        for b in std.bytes.of_str(parts[1]) {
+            bytes.push(b)
+        }
+        let reader = Reader.new(Options {})
+        reader.push(bytes.view_of())?
+        reader.finish()
+        let got = try {
+            while !(reader.next()? is .Eof) {}
+            "read"
+        } catch {
+            Error { kind, .. } => "$kind".replace("ErrorKind.", ""),
+        }
+        if got != "Syntax" {
+            std.test.fail_msg("$place gave $got")
+        }
+    }
+}
+
+test "limits" {
+    let file = "<osm><way id=\"6\"><tag k=\"a\" v=\"b\"/><tag k=\"c\" v=\"d\"/></way></osm>"
+    assert outcome(file, Options {}) == "read"
+    assert outcome(file, Options { max_bytes: file.len() }) == "read"
+    assert outcome(file, Options { max_bytes: file.len() - 1 }) == "Limit 0"
+    assert outcome(file, Options { max_elements: 4 }) == "read"
+    assert outcome(file, Options { max_elements: 3 }) == "Limit 0"
+    assert outcome(file, Options { max_depth: 3 }) == "read"
+    assert outcome(file, Options { max_depth: 2 }) == "Limit 0"
+    assert outcome(file, Options { max_tags: 2 }) == "read"
+    assert outcome(file, Options { max_tags: 1 }) == "Limit 6"
+    assert outcome(file, Options { max_attributes: 1 }) == "Syntax 0"
+    assert outcome(file, Options { max_token_bytes: 8 }) == "Syntax 0"
+}
+
+test "an error stays and says where" {
+    let reader = Reader.new(Options {})
+    let file = "<osm><node id=\"1\" lat=\"0\" lon=\"0\"/><node id=\"2\"/><node id=\"3\" lat=\"0\" lon=\"0\"/></osm>"
+    reader.push(file)?
+    reader.finish()
+    assert reader.next()? is .Node(n) && n.id == 1
+    let first = match try reader.next() {
+        .Ok(_) => Error { kind: .Syntax, id: 0, at: 0, what: "" },
+        .Err(e) => e.clone(),
+    }
+    assert first.kind == .Missing && first.id == 2 && first.at > 30 && first.at < file.len()
+    let again = match try reader.next() {
+        .Ok(_) => Error { kind: .Syntax, id: 0, at: 0, what: "" },
+        .Err(e) => e.clone(),
+    }
+    assert again == first
+}
+
+/// Cut, overwritten and spliced copies of the sample are read or give an error, never a trap.
+test "damaged input does not trap" {
+    verify.property(seed: 1, trials: 300) { mut t =>
+        let source: [u8] = SAMPLE
+        let cut = t.pick(source.len + 1)
+        let bytes: Vec<u8> = []
+        for i in 0..cut {
+            bytes.push(source[i])
+        }
+        let hits = t.pick(4)
+        for _ in 0..hits {
+            if !bytes.is_empty() {
+                let at = t.pick(bytes.len())
+                let byte = if t.pick(2) == 0 { t.pick(256).to_u8() } else { source[t.pick(source.len)] }
+                bytes[at] = byte
+            }
+        }
+        let from = t.pick(source.len)
+        for i in from..source.len {
+            bytes.push(source[i])
+        }
+        let reader = Reader.new(Options {})
+        try {
+            reader.push(bytes.view_of())?
+            reader.finish()
+            while !(reader.next()? is .Eof) {}
+            true
+        } catch {
+            Error { at, .. } => at <= bytes.len(),
+        }
+    }
+}

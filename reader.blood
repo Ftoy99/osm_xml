@@ -1,0 +1,321 @@
+/// Reads OpenStreetMap XML, one node, way or relation at a time.
+namespace osm_xml
+
+/// The level 1 element being read.
+@derive(Copy)
+priv enum Open { Node, Way, Relation, Bounds, Other }
+
+/// A pull reader over chunks of a file. It keeps one element and the bytes not yet read.
+pub struct Reader {
+    priv opts: Options
+    priv scanner: xml.Scanner
+    priv pushed: u64
+    priv elements: u64
+    priv open: Vec<str>
+    priv failed: Option<Error>
+    priv current: Open
+    priv id: i64
+    priv lat: f64
+    priv lon: f64
+    priv info: Info
+    priv bounds: Bounds
+    priv deleted: bool
+    priv tags: Vec<Tag>
+    priv refs: Vec<i64>
+    priv members: Vec<Member>
+}
+
+pub fn Reader.new(options: Options) -> Reader {
+    Reader {
+        opts: options,
+        scanner: xml.Scanner.with_options(.{ max_token_bytes: options.max_token_bytes, max_attributes: options.max_attributes }),
+        pushed: 0,
+        elements: 0,
+        open: [],
+        failed: .None,
+        current: .Other,
+        id: 0,
+        lat: 0.0,
+        lon: 0.0,
+        info: Info {},
+        bounds: Bounds { min_lat: 0.0, min_lon: 0.0, max_lat: 0.0, max_lon: 0.0 },
+        deleted: false,
+        tags: [],
+        refs: [],
+        members: [],
+    }
+}
+
+/// Adds the next bytes of the file, in chunks of any size. Call `next` until `.NeedMore`
+/// before pushing again, or the unread bytes pile up. Not to be called after `finish`.
+pub fn Reader.push(mut r: Reader, chunk: [u8]) fails { Error } {
+    if chunk.len > r.opts.max_bytes - r.pushed {
+        fail Error { kind: .Limit, id: 0, at: r.pushed, what: "input larger than max_bytes" }
+    }
+    r.pushed += chunk.len
+    r.scanner.push(chunk)
+}
+
+/// Says that the whole file has been pushed.
+pub fn Reader.finish(mut r: Reader) {
+    r.scanner.finish()
+}
+
+/// The next element in file order. After an error every later call fails with it again.
+pub fn Reader.next(mut r: Reader) -> Step fails { Error } {
+    if r.failed is .Some(e) {
+        fail e.clone()
+    }
+    match try Reader.pull(mut r) {
+        .Ok(step) => step,
+        .Err(e) => {
+            let out = e.clone()
+            out.at = r.scanner.offset()
+            r.failed = .Some(out.clone())
+            fail out
+        },
+    }
+}
+
+/// `next` over a text that is already in memory: feeds it as it is needed.
+priv fn Reader.next_from(mut r: Reader, bytes: [u8], mut sent: u64) -> Step fails { Error } {
+    while true {
+        let step = r.next()?
+        if !(step is .NeedMore) {
+            return step
+        }
+        if sent == bytes.len {
+            r.finish()
+        } else {
+            let end = if bytes.len - sent > 65536 { sent + 65536 } else { bytes.len }
+            r.push(bytes[sent..end])?
+            sent = end
+        }
+    }
+    .Eof
+}
+
+/// Reads the text of a `.osm` file.
+pub fn parse(text: str, options: Options) -> Document fails { Error } {
+    let reader = Reader.new(options)
+    let doc = Document {}
+    let sent: u64 = 0
+    while true {
+        match Reader.next_from(mut reader, text, mut sent)? {
+            .Node(n) => doc.nodes.push(n.clone()),
+            .Way(w) => doc.ways.push(w.clone()),
+            .Relation(x) => doc.relations.push(x.clone()),
+            .Bounds(b) => doc.bounds = .Some(b),
+            .NeedMore => {},
+            .Eof => break,
+        }
+    }
+    doc
+}
+
+priv fn Reader.pull(mut r: Reader) -> Step fails { Error } {
+    while true {
+        let step = try { r.scanner.next()? } catch {
+            e => fail bad(.Syntax, 0, "$e")
+        }
+        let token = match step {
+            .Token { token } => token,
+            .NeedMore => return .NeedMore,
+            .Eof => break,
+        }
+        let buf = r.scanner.buffer()
+        let closed = false
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                let name = utf8(token.qualified(buf))?
+                let level = r.open.len()
+                if r.elements >= r.opts.max_elements {
+                    fail bad(.Limit, 0, "more than max_elements elements")
+                }
+                if level >= r.opts.max_depth {
+                    fail bad(.Limit, 0, "nested deeper than max_depth")
+                }
+                if level == 0 {
+                    if r.elements > 0 {
+                        fail bad(.Syntax, 0, "more than one root element")
+                    }
+                    if name != "osm" {
+                        fail bad(.Document, 0, "root element is not <osm>")
+                    }
+                } else if level == 1 {
+                    Reader.begin(mut r, token, name)?
+                } else if level == 2 {
+                    Reader.part(mut r, token, name)?
+                }
+                r.elements += 1
+                if token.kind is .StartTag {
+                    r.open.push(name)
+                } else {
+                    closed = level == 1
+                }
+            },
+            .EndTag => {
+                let top = try { r.open.pop()? } catch {
+                    _ => fail bad(.Syntax, 0, "end tag without a start tag")
+                }
+                if top != utf8(token.qualified(buf))? {
+                    fail bad(.Syntax, 0, "end tag does not match")
+                }
+                closed = r.open.len() == 1
+            },
+            .Text | .Cdata => {
+                if r.open.is_empty() {
+                    let text = utf8(token.content(buf))?
+                    // A byte order mark may come before everything else.
+                    let mark: u64 = if r.elements == 0 && text.starts_with("\u{FEFF}") { 3 } else { 0 }
+                    if !text[mark..text.len()].trim().is_empty() {
+                        fail bad(.Syntax, 0, "text outside the root element")
+                    }
+                }
+            },
+            .Comment | .Pi | .Declaration => {},
+        }
+        if closed && !(r.current is .Other) {
+            return Reader.take(mut r)
+        }
+    }
+    if !r.open.is_empty() || r.elements == 0 {
+        fail bad(.Syntax, 0, "file ends inside an element or has none")
+    }
+    .Eof
+}
+
+priv fn Reader.begin(mut r: Reader, token: xml.Token, name: str) fails { Error } {
+    r.current = if name == "node" { .Node } else if name == "way" { .Way } else if name == "relation" { .Relation } else if name == "bounds" { .Bounds } else { .Other }
+    let buf = r.scanner.buffer()
+    match r.current {
+        .Other => return,
+        .Bounds => {
+            // Only a hint of the file, so a broken one is passed over.
+            let min_lat = number(token, buf, "minlat", 90.0)
+            let min_lon = number(token, buf, "minlon", 180.0)
+            let max_lat = number(token, buf, "maxlat", 90.0)
+            let max_lon = number(token, buf, "maxlon", 180.0)
+            if min_lat is .Some(a) && min_lon is .Some(b) && max_lat is .Some(c) && max_lon is .Some(d) {
+                r.bounds = Bounds { min_lat: a, min_lon: b, max_lat: c, max_lon: d }
+            } else {
+                r.current = .Other
+            }
+            return
+        },
+        .Node | .Way | .Relation => {},
+    }
+    r.id = integer(token, buf, "id", 0)?
+    r.deleted = (attribute(token, buf, "visible") ?? "true") == "false"
+        || (attribute(token, buf, "action") ?? "") == "delete"
+    r.info = Info {
+        version: optional(token, buf, "version"),
+        changeset: optional(token, buf, "changeset"),
+        timestamp: attribute(token, buf, "timestamp") ?? "",
+    }
+    r.tags.clear()
+    r.refs.clear()
+    r.members.clear()
+    r.lat = 0.0
+    r.lon = 0.0
+    if r.current is .Node && !r.deleted {
+        r.lat = degrees(token, buf, "lat", r.id, 90.0)?
+        r.lon = degrees(token, buf, "lon", r.id, 180.0)?
+    }
+}
+
+/// A child of a node, way or relation. Unknown ones are passed over.
+priv fn Reader.part(mut r: Reader, token: xml.Token, name: str) fails { Error } {
+    if r.current is .Other || r.current is .Bounds {
+        return
+    }
+    let buf = r.scanner.buffer()
+    if name == "tag" {
+        if r.tags.len() >= r.opts.max_tags {
+            fail bad(.Limit, r.id, "more than max_tags tags")
+        }
+        r.tags.push(Tag { key: required(token, buf, "k", r.id)?, value: required(token, buf, "v", r.id)? })
+    } else if name == "nd" && r.current is .Way {
+        r.refs.push(integer(token, buf, "ref", r.id)?)
+    } else if name == "member" && r.current is .Relation {
+        let written = attribute(token, buf, "type") ?? ""
+        let kind: MemberKind = if written == "node" { .Node } else if written == "way" { .Way } else if written == "relation" { .Relation } else { .Other }
+        r.members.push(Member { role: attribute(token, buf, "role") ?? "", kind, id: integer(token, buf, "ref", r.id)? })
+    }
+}
+
+priv fn Reader.take(mut r: Reader) -> Step {
+    let current = r.current
+    r.current = .Other
+    match current {
+        .Node => .Node(Node { id: r.id, lat: r.lat, lon: r.lon, deleted: r.deleted, tags: r.tags.clone(), info: r.info.clone() }),
+        .Way => .Way(Way { id: r.id, refs: r.refs.clone(), deleted: r.deleted, tags: r.tags.clone(), info: r.info.clone() }),
+        .Relation => .Relation(Relation { id: r.id, members: r.members.clone(), deleted: r.deleted, tags: r.tags.clone(), info: r.info.clone() }),
+        .Bounds | .Other => .Bounds(r.bounds),
+    }
+}
+
+priv fn bad(kind: ErrorKind, id: i64, what: str) -> Error {
+    Error { kind, id, at: 0, what: what.clone() }
+}
+
+priv fn utf8(bytes: [u8]) -> str fails { Error } {
+    try { std.text.from_utf8_slice(bytes)? } catch {
+        _ => fail bad(.Syntax, 0, "invalid UTF-8")
+    }
+}
+
+priv fn attribute(token: xml.Token, buf: [u8], name: str) -> Option<str> {
+    match token.attr_qualified(buf, name) {
+        .Some(a) => .Some(a.value(buf)),
+        .None => .None,
+    }
+}
+
+priv fn required(token: xml.Token, buf: [u8], name: str, id: i64) -> str fails { Error } {
+    let .Some(v) = attribute(token, buf, name) else {
+        fail bad(.Missing, id, "an element has no $name")
+    }
+    v.clone()
+}
+
+priv fn integer(token: xml.Token, buf: [u8], name: str, id: i64) -> i64 fails { Error } {
+    let v = required(token, buf, name, id)?
+    try { std.num.parse_i64(v)? } catch {
+        _ => fail bad(.BadValue, id, "$name is not an integer")
+    }
+}
+
+/// An integer of the edit history: 0 if absent or unreadable.
+priv fn optional(token: xml.Token, buf: [u8], name: str) -> i64 {
+    let .Some(v) = attribute(token, buf, name) else {
+        return 0
+    }
+    try { std.num.parse_i64(v)? } catch {
+        std.Malformed { .. } => 0,
+        std.Overflow { .. } => 0,
+    }
+}
+
+/// A number no further from 0 than `limit`, or nothing.
+priv fn number(token: xml.Token, buf: [u8], name: str, limit: f64) -> Option<f64> {
+    let .Some(v) = attribute(token, buf, name) else {
+        return .None
+    }
+    let x = try { std.num.parse_f64(v)? } catch {
+        std.Malformed { .. } => return .None
+    }
+    // Written so that NaN fails too.
+    if !(std.f64.abs(x) <= limit) {
+        return .None
+    }
+    .Some(x)
+}
+
+priv fn degrees(token: xml.Token, buf: [u8], name: str, id: i64, limit: f64) -> f64 fails { Error } {
+    let _ = required(token, buf, name, id)?
+    let .Some(x) = number(token, buf, name, limit) else {
+        fail bad(.BadValue, id, "$name is not a number in range")
+    }
+    x
+}
