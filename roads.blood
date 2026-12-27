@@ -1,0 +1,694 @@
+/// Roads for cars, read from the tags. Real tags are full of typos, so a tag value that cannot
+/// be read is counted and replaced by the default of the road class, never an error.
+namespace osm_xml
+
+/// Lanes of one way in one direction; a tag asking for more is ignored.
+pub const MAX_WAY_LANES: u64 = 12
+/// Lanes narrower or wider than this are taken for a mistake in the file.
+const MIN_LANE_WIDTH: f64 = 2.5
+const MAX_LANE_WIDTH: f64 = 8.0
+/// Kinds of `Skipped`; file text is in them, so their number is bounded.
+const MAX_KINDS: u64 = 100
+
+/// One value of `highway` and what is assumed where the tags of a way say nothing.
+@derive(Eq, Show)
+pub struct RoadClass {
+    pub name: str
+    /// Order of importance, higher is more important.
+    pub rank: u64
+    /// Lanes of a one-way road. Two-way roads have one each way.
+    pub lanes: u64
+    /// Of one lane, in metres.
+    pub width: f64
+    /// km/h.
+    pub speed: f64
+}
+
+priv fn class_of(name: str, rank: u64, lanes: u64, width: f64, speed: f64) -> RoadClass {
+    RoadClass { name: name.clone(), rank, lanes, width, speed }
+}
+
+/// The classes used where `RoadOptions.classes` is empty. Lane counts, widths and speeds are
+/// common European values, not measured ones.
+pub fn default_road_classes() -> Vec<RoadClass> {
+    [
+        class_of("motorway", 9, 2, 3.75, 130.0),
+        class_of("motorway_link", 7, 1, 3.75, 80.0),
+        class_of("trunk", 8, 2, 3.5, 100.0),
+        class_of("trunk_link", 6, 1, 3.5, 60.0),
+        class_of("primary", 7, 1, 3.5, 50.0),
+        class_of("primary_link", 5, 1, 3.5, 50.0),
+        class_of("secondary", 6, 1, 3.5, 50.0),
+        class_of("secondary_link", 4, 1, 3.5, 50.0),
+        class_of("tertiary", 5, 1, 3.25, 50.0),
+        class_of("tertiary_link", 3, 1, 3.25, 50.0),
+        class_of("unclassified", 3, 1, 3.25, 50.0),
+        class_of("residential", 2, 1, 3.25, 50.0),
+        class_of("road", 2, 1, 3.25, 50.0),
+        class_of("living_street", 1, 1, 3.0, 20.0),
+        class_of("service", 0, 1, 3.0, 20.0),
+    ]
+}
+
+pub struct RoadOptions {
+    pub read: Options = Options {}
+    /// Traffic keeps left. The file does not say. It only decides on which side a plain
+    /// `cycleway` of a one-way road lies.
+    pub left_hand: bool = false
+    /// Nodes further from the equator are a `BadValue` error. Lower it if you project the
+    /// coordinates onto a plane.
+    pub max_lat: f64 = 90.0
+    /// The `highway` values that are roads for cars. Empty means `default_road_classes()`.
+    pub classes: Vec<RoadClass> = []
+}
+
+/// A node with its place.
+@derive(Copy, Eq, Show)
+pub struct Position {
+    pub id: i64
+    pub lat: f64
+    pub lon: f64
+}
+
+@derive(Copy, Eq, Show)
+pub enum MarkKind { TrafficSignals, Stop, GiveWay, Crossing }
+
+/// A node that is a signal, sign or crossing.
+@derive(Eq, Show)
+pub struct Mark {
+    pub node: i64
+    pub kind: MarkKind
+    /// The `crossing` tag of a crossing or signal, the `stop` tag of a stop sign. May be empty.
+    pub value: str
+    /// As tagged: `forward` or `backward` along the way the node is on, `both` for crossings,
+    /// empty or other text where the file says nothing usable.
+    pub direction: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum SideKind { Sidewalk, Cycleway }
+
+/// A sidewalk or cycleway. `left` is seen in the road's forward driving direction.
+@derive(Eq, Show)
+pub struct RoadSide {
+    pub kind: SideKind
+    pub left: bool
+    /// The tag's value, `yes` where the tag only names the side.
+    pub value: str
+}
+
+/// A way cars may drive on. Forward is the driving direction of a one-way road and the
+/// direction of the way otherwise; it runs against `refs` where `reversed`.
+@derive(Eq, Show)
+pub struct Road {
+    pub way: i64
+    /// Node ids in file order, without immediate repeats.
+    pub refs: Vec<i64>
+    pub tags: Vec<Tag>
+    /// Index into the road classes, and the name there: the `highway` value.
+    pub class: u64
+    pub class_name: str
+    /// Lanes in each direction, and between the two for both.
+    pub forward: u64
+    pub backward: u64
+    pub both_ways: u64
+    /// Of one lane, in metres.
+    pub width: f64
+    pub default_width: bool
+    /// m/s.
+    pub speed_forward: f64
+    pub speed_backward: f64
+    /// A direction with lanes has the speed of the road class.
+    pub default_speed: bool
+    /// 0 is the ground: `layer`, or 1 for a bridge and -1 for a tunnel.
+    pub level: i64
+    pub roundabout: bool
+    pub oneway: bool
+    /// `oneway=-1`.
+    pub reversed: bool
+    /// Per lane from the driver's left to right, the turns its arrows show as angles in radians,
+    /// left positive. Empty without arrows.
+    pub turns_forward: Vec<Vec<f64>>
+    pub turns_backward: Vec<Vec<f64>>
+    /// Sidewalks first, left before right.
+    pub sides: Vec<RoadSide>
+}
+
+/// A turn restriction for cars. `only` for the `only_...` kinds, which forbid every other way
+/// on. There is one of `via_node` and `via_way`.
+@derive(Copy, Eq, Show)
+pub struct Restriction {
+    pub id: i64
+    pub only: bool
+    pub from: i64
+    pub to: i64
+    pub via_node: Option<i64>
+    pub via_way: Option<i64>
+}
+
+/// Something in the file that was not used or not understood.
+@derive(Eq, Show)
+pub struct Skipped {
+    pub what: str
+    pub count: u64
+}
+
+pub struct Roads {
+    /// Every node of the file that is not deleted, ascending by id, without repeats.
+    pub nodes: Vec<Position>
+    pub roads: Vec<Road>
+    pub marks: Vec<Mark>
+    /// Nodes tagged as the place to turn around at the end of a road.
+    pub turning_circles: Vec<i64>
+    pub restrictions: Vec<Restriction>
+    /// Building outlines as node ids, the first node again at the end.
+    pub buildings: Vec<Vec<i64>>
+    /// In order of first appearance.
+    pub skipped: Vec<Skipped>
+}
+
+priv fn count(mut list: Vec<Skipped>, what: str) {
+    for s in mut list {
+        if s.what == what {
+            s.count += 1
+            return
+        }
+    }
+    if list.len() < MAX_KINDS {
+        list.push(Skipped { what: what.clone(), count: 1 })
+    } else {
+        list[MAX_KINDS - 1].what = "other"
+        list[MAX_KINDS - 1].count += 1
+    }
+}
+
+/// Reads the roads for cars of a `.osm` file and what stands along them.
+pub fn read_roads(text: str, options: RoadOptions) -> Roads fails { Error } {
+    let classes: Vec<RoadClass> = if options.classes.is_empty() { default_road_classes() } else { options.classes.clone() }
+    let reader = Reader.new(options.read)
+    let out = Roads { nodes: [], roads: [], marks: [], turning_circles: [], restrictions: [], buildings: [], skipped: [] }
+    // Roads are read after all nodes, so that the counts of their tags come last.
+    let ways: Vec<(u64, Way)> = []
+    let sent: u64 = 0
+    while true {
+        match next_from(mut reader, text, mut sent)? {
+            .Node(n) => {
+                if !n.deleted {
+                    if !(std.f64.abs(n.lat) <= options.max_lat) {
+                        fail Error { kind: .BadValue, id: n.id, at: reader.scanner.offset(), what: "lat is out of range" }
+                    }
+                    out.nodes.push(Position { id: n.id, lat: n.lat, lon: n.lon })
+                    read_mark(n.id, n.tags, mut out)
+                }
+            },
+            .Way(w) => {
+                if !w.deleted {
+                    let way = w.clone()
+                    way.refs.clear()
+                    for r in w.refs {
+                        if way.refs.is_empty() || way.refs[way.refs.len() - 1] != r {
+                            way.refs.push(r)
+                        }
+                    }
+                    let highway = value_of(way.tags, "highway") ?? ""
+                    if highway.is_empty() {
+                        if (value_of(way.tags, "building") ?? "no") != "no" {
+                            if way.refs.len() >= 4 && way.refs[0] == way.refs[way.refs.len() - 1] {
+                                out.buildings.push(way.refs.clone())
+                            } else {
+                                count(mut out.skipped, "building without a closed outline")
+                            }
+                        }
+                    } else if road_class(classes, way.tags, highway, mut out.skipped) is .Some(class) {
+                        for t in way.tags {
+                            if t.key.starts_with("parking:") && t.value != "no" && t.value != "none" && !t.value.starts_with("no_") {
+                                count(mut out.skipped, "parking along a road")
+                                break
+                            }
+                        }
+                        ways.push((class, way.clone()))
+                    }
+                }
+            },
+            .Relation(x) => {
+                if !x.deleted {
+                    if (value_of(x.tags, "building") ?? "no") != "no" {
+                        count(mut out.skipped, "building made of several outlines")
+                    }
+                    read_restriction(x.id, x.tags, x.members, mut out)
+                }
+            },
+            .Bounds(_) | .NeedMore => {},
+            .Eof => break,
+        }
+    }
+    // Sorted and without repeats, so that callers can search them by id. The sort need not be
+    // stable, so repeats of an id are ordered by position.
+    out.nodes.sort_by { (a: Position, b: Position) -> Ordering =>
+        if a.id != b.id { a.id.cmp(b.id) } else if a.lat != b.lat { (if a.lat < b.lat { .Less } else { .Greater }) } else if a.lon < b.lon { .Less } else if a.lon > b.lon { .Greater } else { .Equal }
+    }
+    let nodes: Vec<Position> = Vec.with_capacity(out.nodes.len())
+    for n in out.nodes {
+        if nodes.is_empty() || nodes[nodes.len() - 1].id != n.id {
+            nodes.push(n)
+        } else {
+            count(mut out.skipped, "node given twice")
+        }
+    }
+    out.nodes = nodes
+    for w in ways {
+        out.roads.push(read_road(w.1, w.0, classes[w.0], options.left_hand, mut out.skipped))
+    }
+    out
+}
+
+priv fn read_mark(id: i64, tags: Vec<Tag>, mut out: Roads) {
+    let highway = value_of(tags, "highway") ?? ""
+    let direction = value_of(tags, "direction") ?? ""
+    if highway == "traffic_signals" {
+        let along = value_of(tags, "traffic_signals:direction") ?? direction
+        out.marks.push(Mark { node: id, kind: .TrafficSignals, value: value_of(tags, "crossing") ?? "", direction: along })
+    } else if highway == "stop" {
+        out.marks.push(Mark { node: id, kind: .Stop, value: value_of(tags, "stop") ?? "", direction })
+    } else if highway == "give_way" {
+        out.marks.push(Mark { node: id, kind: .GiveWay, value: "", direction })
+    } else if highway == "crossing" {
+        let value = value_of(tags, "crossing") ?? ""
+        if (value_of(tags, "crossing:signals") ?? "no") != "no" {
+            // The newer way to write it.
+            value = "traffic_signals"
+        }
+        if value == "unmarked" || value == "no" || (value != "traffic_signals" && (value_of(tags, "crossing:markings") ?? "") == "no") {
+            count(mut out.skipped, "crossing without markings")
+        } else {
+            out.marks.push(Mark { node: id, kind: .Crossing, value, direction: "both" })
+        }
+    } else if highway == "turning_circle" || highway == "turning_loop" {
+        out.turning_circles.push(id)
+    } else if highway == "mini_roundabout" {
+        count(mut out.skipped, "mini roundabout, treated as a plain junction")
+    }
+}
+
+priv fn read_restriction(id: i64, tags: Vec<Tag>, members: Vec<Member>, mut out: Roads) {
+    if (value_of(tags, "type") ?? "") != "restriction" {
+        return
+    }
+    let kind = value_of(tags, "restriction") ?? (value_of(tags, "restriction:motorcar") ?? "")
+    if kind == "" {
+        count(mut out.skipped, "restriction with a condition or for other vehicles")
+        return
+    }
+    if (value_of(tags, "except") ?? "").contains("motorcar") {
+        return
+    }
+    let only = kind.starts_with("only_")
+    let from: Vec<i64> = []
+    let to: Vec<i64> = []
+    let via_nodes: Vec<i64> = []
+    let via_ways: Vec<i64> = []
+    for m in members {
+        if m.role == "from" && m.kind == .Way {
+            from.push(m.id)
+        } else if m.role == "to" && m.kind == .Way {
+            to.push(m.id)
+        } else if m.role == "via" && m.kind == .Node {
+            via_nodes.push(m.id)
+        } else if m.role == "via" && m.kind == .Way {
+            via_ways.push(m.id)
+        }
+    }
+    let by_node = via_nodes.len() == 1 && via_ways.is_empty()
+    let by_way = via_nodes.is_empty() && via_ways.len() == 1 && !only
+    // no_entry may have several `from`, no_exit several `to`; one of the two is always single.
+    let shape = from.len() == 1 && !to.is_empty() || to.len() == 1 && !from.is_empty()
+    if !(only || kind.starts_with("no_")) || !shape || !(by_node || by_way) || (only && to.len() != 1) {
+        count(mut out.skipped, "restriction of an unsupported shape")
+        return
+    }
+    for f in from {
+        for t in to {
+            out.restrictions.push(Restriction {
+                id, only, from: f, to: t,
+                via_node: if by_node { .Some(via_nodes[0]) } else { .None },
+                via_way: if by_way { .Some(via_ways[0]) } else { .None },
+            })
+        }
+    }
+}
+
+/// The class of a way cars may use, or nothing, counted.
+priv fn road_class(classes: Vec<RoadClass>, tags: Vec<Tag>, highway: str, mut skipped: Vec<Skipped>) -> Option<u64> {
+    let class: Option<u64> = for i in 0..classes.len() {
+        if classes[i].name == highway {
+            break .Some(i)
+        }
+    } else {
+        .None
+    }
+    if class.is_none() {
+        count(mut skipped, if highway.len() <= 24 { "highway:$highway" } else { "highway:other" })
+        return .None
+    }
+    if (value_of(tags, "area") ?? "") == "yes" {
+        count(mut skipped, "road drawn as an area")
+        return .None
+    }
+    // The most specific key wins.
+    let access = value_of(tags, "motorcar") ?? (value_of(tags, "motor_vehicle") ?? (value_of(tags, "vehicle") ?? (value_of(tags, "access") ?? "yes")))
+    if access == "no" || access == "private" || access == "agricultural" || access == "forestry" || access == "delivery" || access == "emergency" {
+        count(mut skipped, "road closed to cars")
+        return .None
+    }
+    let service = value_of(tags, "service") ?? ""
+    if service == "driveway" || service == "parking_aisle" || service == "drive-through" || service == "emergency_access" {
+        count(mut skipped, "service:$service")
+        return .None
+    }
+    class
+}
+
+/// The number at the start of `v` and what follows it.
+priv fn leading_number(v: str) -> Option<(f64, str)> {
+    let text = v.trim()
+    let n: u64 = 0
+    while n < text.len() && (text.byte(n) >= '0' && text.byte(n) <= '9' || text.byte(n) == '.') {
+        n += 1
+    }
+    if n == 0 || n > 12 {
+        return .None
+    }
+    let x = try { std.num.parse_f64(text[0..n])? } catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some((x, text[n..text.len()].trim()))
+}
+
+/// A `maxspeed` value in m/s.
+priv fn speed_value(v: str) -> Option<f64> {
+    let kmh: f64 = 1.0 / 3.6
+    if leading_number(v) is .Some(n) {
+        let factor: f64 = if n.1 == "" || n.1 == "km/h" || n.1 == "kmh" || n.1 == "kph" {
+            kmh
+        } else if n.1 == "mph" {
+            0.44704
+        } else {
+            return .None
+        }
+        let speed = n.0 * factor
+        return if speed >= 1.0 && speed <= 100.0 { .Some(speed) } else { .None }
+    }
+    if v == "walk" {
+        return .Some(7.0 * kmh)
+    }
+    if v == "none" {
+        return .Some(130.0 * kmh)
+    }
+    // Country and place, such as DE:urban or GB:nsl_single.
+    let colon = v.find(":") catch { NotFound { .. } => return .None }
+    let country = v[0..colon]
+    let place = v[colon + 1..v.len()].clone()
+    // DE:30, DE:zone30, DE:zone:30.
+    let digits = place.replace("zone", "").replace(":", "")
+    if leading_number(digits) is .Some(n) {
+        return if n.1 == "" && n.0 >= 5.0 && n.0 <= 130.0 { .Some(n.0 * kmh) } else { .None }
+    }
+    let speed: f64 = if country == "GB" || country == "UK" {
+        if place == "nsl_single" { 60.0 * 1.609344 } else if place == "nsl_dual" || place == "motorway" { 70.0 * 1.609344 } else if place == "nsl_restricted" || place == "urban" { 30.0 * 1.609344 } else { return .None }
+    } else if place == "urban" {
+        50.0
+    } else if place == "rural" {
+        if country == "DE" || country == "AT" { 100.0 } else if country == "FR" || country == "NL" || country == "ES" { 80.0 } else { 90.0 }
+    } else if place == "trunk" {
+        100.0
+    } else if place == "motorway" {
+        if country == "NL" { 100.0 } else if country == "BE" || country == "ES" || country == "CH" { 120.0 } else { 130.0 }
+    } else if place == "living_street" {
+        if country == "DE" { 7.0 } else { 20.0 }
+    } else {
+        return .None
+    }
+    .Some(speed * kmh)
+}
+
+/// Counts a tag whose value makes no sense.
+priv fn unreadable(mut skipped: Vec<Skipped>, key: str) {
+    count(mut skipped, "unreadable tag:$key")
+}
+
+priv fn speed_tag(tags: Vec<Tag>, key: str, mut skipped: Vec<Skipped>) -> Option<f64> {
+    let .Some(v) = value_of(tags, key) else {
+        return .None
+    }
+    let speed = speed_value(v)
+    if speed.is_none() {
+        unreadable(mut skipped, key)
+    }
+    speed
+}
+
+priv fn lane_tag(tags: Vec<Tag>, key: str, mut skipped: Vec<Skipped>) -> Option<u64> {
+    let .Some(v) = value_of(tags, key) else {
+        return .None
+    }
+    let n = try { std.num.parse_u64(v.trim())? } catch {
+        std.Malformed { .. } => std.u64.MAX,
+        std.Overflow { .. } => std.u64.MAX,
+    }
+    if n > MAX_WAY_LANES {
+        unreadable(mut skipped, key)
+        return .None
+    }
+    .Some(n)
+}
+
+/// `width` in metres: `7`, `7.5 m` or `24'` and `24'6"`.
+priv fn metres(v: str) -> Option<f64> {
+    let .Some(n) = leading_number(v) else {
+        return .None
+    }
+    if n.1 == "" || n.1 == "m" {
+        return .Some(n.0)
+    }
+    if n.1.starts_with("'") {
+        let rest = n.1[1..n.1.len()]
+        let inches: f64 = if leading_number(rest) is .Some(i) { i.0 } else { 0.0 }
+        return .Some(0.3048 * n.0 + 0.0254 * inches)
+    }
+    .None
+}
+
+/// `turn:lanes`, from left to right.
+priv fn arrows(v: str) -> Vec<Vec<f64>> {
+    let out: Vec<Vec<f64>> = []
+    let degree = std.f64.PI / 180.0
+    let parts = v.split("|")
+    if parts.len() > MAX_WAY_LANES {
+        return out
+    }
+    for i in 0..parts.len() {
+        let lane: Vec<f64> = []
+        for arrow in parts[i].split(";") {
+            let a = arrow.trim()
+            let angle: f64 = if a == "left" {
+                90.0
+            } else if a == "slight_left" {
+                40.0
+            } else if a == "sharp_left" {
+                135.0
+            } else if a == "right" {
+                -90.0
+            } else if a == "slight_right" {
+                -40.0
+            } else if a == "sharp_right" {
+                -135.0
+            } else if a == "through" || a == "merge_to_left" || a == "merge_to_right" {
+                0.0
+            } else if a == "reverse" {
+                180.0
+            } else {
+                continue
+            }
+            lane.push(angle * degree)
+        }
+        out.push(lane)
+    }
+    out
+}
+
+priv fn add_side(mut sides: Vec<RoadSide>, kind: SideKind, left: bool, value: str) {
+    if value != "no" && value != "none" && value.len() <= 24 {
+        sides.push(RoadSide { kind, left, value: value.clone() })
+    }
+}
+
+/// Sidewalks and cycleways, seen along the road's forward direction.
+priv fn read_sides(tags: Vec<Tag>, two_way: bool, reversed: bool, left_hand: bool) -> Vec<RoadSide> {
+    // `left` is along the way until the end.
+    let sides: Vec<RoadSide> = []
+    let keys: [(str, SideKind); 2] = [("sidewalk", .Sidewalk), ("cycleway", .Cycleway)]
+    for k in keys {
+        let (key, kind) = k
+        if value_of(tags, key) is .Some(v) {
+            if v == "left" || v == "right" {
+                add_side(mut sides, kind, v == "left", "yes")
+            } else {
+                let value = if v == "both" { "yes" } else { v }
+                // A plain cycleway=lane on a one-way road lies on the side people drive on.
+                let left_only = left_hand != reversed
+                if key == "sidewalk" || two_way || left_only {
+                    add_side(mut sides, kind, true, value)
+                }
+                if key == "sidewalk" || two_way || !left_only {
+                    add_side(mut sides, kind, false, value)
+                }
+            }
+        }
+        if value_of(tags, "$key:both") is .Some(v) {
+            add_side(mut sides, kind, true, v)
+            add_side(mut sides, kind, false, v)
+        }
+        if value_of(tags, "$key:left") is .Some(v) {
+            add_side(mut sides, kind, true, v)
+        }
+        if value_of(tags, "$key:right") is .Some(v) {
+            add_side(mut sides, kind, false, v)
+        }
+    }
+    for t in mut sides {
+        t.left = t.left != reversed
+    }
+    sides.sort_by { (a: RoadSide, b: RoadSide) -> Ordering =>
+        if a.kind != b.kind {
+            if a.kind == .Sidewalk { .Less } else { .Greater }
+        } else if a.left != b.left {
+            if a.left { .Less } else { .Greater }
+        } else {
+            a.value.cmp(b.value)
+        }
+    }
+    sides
+}
+
+priv fn read_road(w: Way, class: u64, row: RoadClass, left_hand: bool, mut skipped: Vec<Skipped>) -> Road {
+    let junction = value_of(w.tags, "junction") ?? ""
+    let ring = junction == "roundabout" || junction == "circular"
+    let oneway = value_of(w.tags, "oneway") ?? (if ring || row.name == "motorway" || row.name == "motorway_link" { "yes" } else { "no" })
+    let reversed = oneway == "-1" || oneway == "reverse"
+    let one = reversed || oneway == "yes" || oneway == "true" || oneway == "1"
+    if !one && oneway != "no" && oneway != "false" && oneway != "0" {
+        // Such as `reversible`: the direction depends on the time of day.
+        unreadable(mut skipped, "oneway")
+    }
+    let along = if reversed { "backward" } else { "forward" }
+    let against = if reversed { "forward" } else { "backward" }
+
+    let turns_forward = value_of(w.tags, "turn:lanes:$along") ?? (if one { value_of(w.tags, "turn:lanes") ?? "" } else { "" })
+    let turns_backward = if one { "" } else { value_of(w.tags, "turn:lanes:backward") ?? "" }
+    let arrows_forward: Vec<Vec<f64>> = if turns_forward == "" { [] } else { arrows(turns_forward) }
+    let arrows_backward: Vec<Vec<f64>> = if turns_backward == "" { [] } else { arrows(turns_backward) }
+
+    let total = lane_tag(w.tags, "lanes", mut skipped)
+    let f = lane_tag(w.tags, "lanes:$along", mut skipped)
+    let b = lane_tag(w.tags, "lanes:$against", mut skipped)
+    let middle: u64 = if one { 0 } else { std.num.min(lane_tag(w.tags, "lanes:both_ways", mut skipped) ?? 0, 1) }
+    let forward: u64 = 1
+    let backward: u64 = 0
+    if one {
+        let tagged = if arrows_forward.is_empty() { row.lanes } else { arrows_forward.len() }
+        forward = f ?? (total ?? tagged)
+    } else {
+        // What the total leaves after the lanes that are named.
+        let left = (total ?? 0).to_i64() - middle.to_i64()
+        let named_f = if f.is_none() && !arrows_forward.is_empty() { Option.Some(arrows_forward.len()) } else { f }
+        let named_b = if b.is_none() && !arrows_backward.is_empty() { Option.Some(arrows_backward.len()) } else { b }
+        if total == .Some(1) {
+            count(mut skipped, "two-way road with one lane, given two")
+        }
+        if named_f is .Some(n) {
+            forward = n
+            backward = named_b ?? std.num.max(left - n.to_i64(), 1).to_u64()
+        } else if named_b is .Some(n) {
+            backward = n
+            forward = std.num.max(left - n.to_i64(), 1).to_u64()
+        } else {
+            if left > 1 && left % 2 == 1 {
+                count(mut skipped, "odd number of lanes, the extra one given to the forward direction")
+            }
+            forward = std.num.max((left + 1) / 2, 1).to_u64()
+            backward = std.num.max(left / 2, 1).to_u64()
+        }
+    }
+    if forward + backward == 0 {
+        unreadable(mut skipped, "lanes")
+        forward = 1
+    }
+    if !arrows_forward.is_empty() && arrows_forward.len() != forward {
+        unreadable(mut skipped, "turn:lanes")
+        arrows_forward = []
+    }
+    if !arrows_backward.is_empty() && arrows_backward.len() != backward {
+        unreadable(mut skipped, "turn:lanes")
+        arrows_backward = []
+    }
+
+    // A car needs more than its lane in a turn, and here there is no other lane to borrow from.
+    let single: f64 = if ring { 4.5 } else { 3.5 }
+    let width = if forward + backward + middle == 1 { std.f64.max(row.width, single) } else { row.width }
+    let default_width = true
+    if value_of(w.tags, "width") is .Some(v) {
+        let each = (metres(v) ?? 0.0) / (forward + backward + middle).to_f64()
+        if each >= MIN_LANE_WIDTH && each <= MAX_LANE_WIDTH {
+            width = each
+            default_width = false
+        } else if metres(v).is_some() {
+            count(mut skipped, "width that gives lanes under 2.5 or over 8 m")
+        } else {
+            unreadable(mut skipped, "width")
+        }
+    }
+
+    let general = speed_tag(w.tags, "maxspeed", mut skipped)
+    if value_of(w.tags, "maxspeed").is_none() {
+        let keys: [str; 3] = ["maxspeed:type", "source:maxspeed", "zone:maxspeed"]
+        for key in keys {
+            // These also hold words like `sign`, which is not a mistake.
+            if general.is_none() && value_of(w.tags, key) is .Some(v) {
+                general = speed_value(v)
+            }
+        }
+    }
+    let speed_f = speed_tag(w.tags, "maxspeed:$along", mut skipped)
+    let speed_b = speed_tag(w.tags, "maxspeed:$against", mut skipped)
+    if speed_f.is_none() {
+        speed_f = general
+    }
+    if speed_b.is_none() {
+        speed_b = general
+    }
+
+    let bridge = value_of(w.tags, "bridge") ?? "no"
+    let tunnel = value_of(w.tags, "tunnel") ?? "no"
+    let level: i64 = if bridge != "no" { 1 } else if tunnel != "no" && tunnel != "building_passage" { -1 } else { 0 }
+    if value_of(w.tags, "layer") is .Some(v) {
+        let n = try { std.num.parse_i64(v.trim())? } catch {
+            std.Malformed { .. } => 1000,
+            std.Overflow { .. } => 1000,
+        }
+        if n >= -20 && n <= 20 {
+            level = n
+        } else {
+            unreadable(mut skipped, "layer")
+        }
+    }
+    Road {
+        way: w.id, refs: w.refs.clone(), tags: w.tags.clone(), class, class_name: row.name.clone(),
+        forward, backward, both_ways: middle, width, default_width,
+        speed_forward: speed_f ?? row.speed / 3.6,
+        speed_backward: speed_b ?? row.speed / 3.6,
+        default_speed: (forward > 0 && speed_f.is_none()) || (backward > 0 && speed_b.is_none()),
+        level, roundabout: ring, oneway: one, reversed,
+        turns_forward: arrows_forward, turns_backward: arrows_backward,
+        sides: read_sides(w.tags, !one, reversed, left_hand),
+    }
+}

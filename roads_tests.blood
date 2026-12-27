@@ -1,0 +1,180 @@
+namespace osm_xml
+
+priv fn close_to(a: f64, b: f64) -> bool {
+    std.f64.abs(a - b) <= 1.0e-6
+}
+
+priv fn skips(list: Vec<Skipped>) -> str {
+    let out = ""
+    for s in list {
+        out.push("${s.what}=${s.count};")
+    }
+    out
+}
+
+/// The road of one way with `tags`, written `k=v k=v`, and what was counted.
+priv fn road_of(tags: str, left_hand: bool) -> (Road, Vec<Skipped>) fails { Error } {
+    let file = "<osm><way id=\"1\">"
+    for t in tags.split(" ") {
+        let parts = t.split("=")
+        file.push("<tag k=\"${parts[0]}\" v=\"${parts[1]}\"/>")
+    }
+    file.push("</way></osm>")
+    let out = read_roads(file, RoadOptions { left_hand })?
+    (out.roads[0].clone(), out.skipped.clone())
+}
+
+test "speed limits, widths and arrows are read, nonsense is not" {
+    let speeds: [(str, f64); 14] = [
+        ("50", 50.0 / 3.6), ("30 mph", 13.4112), ("30mph", 13.4112), ("walk", 7.0 / 3.6), ("none", 130.0 / 3.6),
+        ("DE:urban", 50.0 / 3.6), ("DE:rural", 100.0 / 3.6), ("FR:rural", 80.0 / 3.6), ("GB:nsl_dual", 31.2928),
+        ("DE:zone:30", 30.0 / 3.6), ("DE:zone30", 30.0 / 3.6), ("NL:motorway", 100.0 / 3.6), ("RO:urban", 50.0 / 3.6), ("20 km/h", 20.0 / 3.6),
+    ]
+    for s in speeds {
+        if !close_to(speed_value(s.0) ?? 0.0, s.1) {
+            std.test.fail_msg("${s.0}: ${speed_value(s.0) ?? 0.0}")
+        }
+    }
+    let nonsense: [str; 11] = ["", "fast", "50;30", "0", "-30", "999999999999999999", "signals", "DE:", ":", "1.2.3", "30 knots"]
+    for v in nonsense {
+        assert speed_value(v).is_none()
+    }
+    assert metres("7") == .Some(7.0) && metres("7.5 m") == .Some(7.5) && metres("wide").is_none() && metres("7 yd").is_none()
+    assert close_to(metres("10'6\"") ?? 0.0, 3.2004)
+    let right = arrows("left|through;right|")
+    assert right.len() == 3 && right[0].len() == 1 && right[1].len() == 2 && right[2].is_empty()
+    assert right[0][0] > 1.5 && right[1][0] == 0.0 && right[1][1] < -1.5
+}
+
+test "lane counts from every combination of tags" {
+    // Tags, lanes forward, backward, in the middle, and kinds of things counted.
+    let cases: [(str, u64, u64, u64, u64); 16] = [
+        ("highway=residential", 1, 1, 0, 0),
+        ("highway=residential oneway=yes", 1, 0, 0, 0),
+        ("highway=motorway", 2, 0, 0, 0),
+        ("highway=primary lanes=4", 2, 2, 0, 0),
+        ("highway=primary lanes=3", 2, 1, 0, 1),
+        ("highway=primary lanes=5 lanes:both_ways=1", 2, 2, 1, 0),
+        ("highway=primary lanes=3 lanes:backward=2", 1, 2, 0, 0),
+        ("highway=primary lanes:forward=3", 3, 1, 0, 0),
+        ("highway=primary lanes=1", 1, 1, 0, 1),
+        ("highway=primary oneway=yes lanes=3", 3, 0, 0, 0),
+        ("highway=primary oneway=yes turn:lanes=left|through|right", 3, 0, 0, 0),
+        ("highway=primary oneway=yes lanes=2 turn:lanes=left|through|right", 2, 0, 0, 1),
+        ("highway=primary lanes=2;3", 1, 1, 0, 1),
+        ("highway=primary lanes=99999999999999999999999", 1, 1, 0, 1),
+        ("highway=primary oneway=yes lanes=0", 1, 0, 0, 1),
+        ("highway=tertiary junction=roundabout", 1, 0, 0, 0),
+    ]
+    for c in cases {
+        let (s, t) = road_of(c.0, false)?
+        if s.forward != c.1 || s.backward != c.2 || s.both_ways != c.3 || t.len() != c.4 {
+            std.test.fail_msg("${c.0}: ${s.forward} ${s.backward} ${s.both_ways} ${t.len()}")
+        }
+    }
+    assert road_of("highway=residential width=8", false)?.0.width == 4.0
+    let (narrow, counted) = road_of("highway=residential width=2", false)?
+    assert narrow.width == 3.25 && narrow.default_width && counted.len() == 1
+    assert road_of("highway=residential bridge=yes", false)?.0.level == 1 && road_of("highway=residential tunnel=yes", false)?.0.level == -1
+    assert road_of("highway=residential bridge=yes layer=2", false)?.0.level == 2
+    assert road_of("highway=residential tunnel=building_passage", false)?.0.level == 0
+    let (back, _) = road_of("highway=primary oneway=-1 maxspeed:backward=30", false)?
+    assert back.reversed && back.oneway && back.forward == 1 && close_to(back.speed_forward, 30.0 / 3.6) && !back.default_speed
+}
+
+test "sidewalks and cycleways, both sides of the road" {
+    for left_hand in [false, true] {
+        // A plain cycleway on a one-way road lies on the side people drive on, also when
+        // the way is drawn against the traffic.
+        for oneway in ["yes", "-1"] {
+            let (road, _) = road_of("highway=primary oneway=$oneway cycleway=lane", left_hand)?
+            assert road.sides == [RoadSide { kind: .Cycleway, left: left_hand, value: "lane" }]
+        }
+        let (both, _) = road_of("highway=primary cycleway:right=track sidewalk=left", left_hand)?
+        assert both.sides == [RoadSide { kind: .Sidewalk, left: true, value: "yes" }, RoadSide { kind: .Cycleway, left: false, value: "track" }]
+        let (back, _) = road_of("highway=primary oneway=-1 sidewalk=left", left_hand)?
+        assert back.sides == [RoadSide { kind: .Sidewalk, left: false, value: "yes" }]
+    }
+}
+
+priv const TOWN: str = """
+<osm>
+  <node id="3" lat="0" lon="0.001"/>
+  <node id="1" lat="0" lon="0"><tag k="highway" v="traffic_signals"/><tag k="traffic_signals:direction" v="forward"/></node>
+  <node id="2" lat="0.001" lon="0"><tag k="highway" v="stop"/><tag k="stop" v="all"/><tag k="direction" v="backward"/></node>
+  <node id="4" lat="0.001" lon="0.001"><tag k="highway" v="give_way"/></node>
+  <node id="5" lat="0.002" lon="0"><tag k="highway" v="crossing"/><tag k="crossing" v="zebra"/></node>
+  <node id="6" lat="0.002" lon="0.001"><tag k="highway" v="crossing"/><tag k="crossing" v="unmarked"/></node>
+  <node id="7" lat="0.003" lon="0"><tag k="highway" v="turning_circle"/></node>
+  <node id="7" lat="0.003" lon="0"/>
+  <node id="8" visible="false"/>
+  <way id="10"><nd ref="1"/><nd ref="1"/><nd ref="2"/><tag k="highway" v="residential"/><tag k="maxspeed" v="fast"/><tag k="parking:right" v="lane"/></way>
+  <way id="11"><nd ref="2"/><nd ref="3"/><tag k="highway" v="footway"/></way>
+  <way id="12"><nd ref="2"/><nd ref="3"/><tag k="highway" v="service"/><tag k="service" v="driveway"/></way>
+  <way id="13"><nd ref="2"/><nd ref="3"/><tag k="highway" v="primary"/><tag k="access" v="no"/></way>
+  <way id="14"><nd ref="2"/><nd ref="3"/><tag k="highway" v="primary"/><tag k="area" v="yes"/></way>
+  <way id="15"><nd ref="1"/><nd ref="2"/><nd ref="3"/><nd ref="1"/><tag k="building" v="yes"/></way>
+  <way id="16"><nd ref="1"/><nd ref="2"/><tag k="building" v="yes"/></way>
+  <way id="17" action="delete"><nd ref="1"/><tag k="highway" v="primary"/></way>
+  <relation id="20">
+    <member type="way" ref="10" role="from"/><member type="node" ref="2" role="via"/><member type="way" ref="12" role="to"/>
+    <tag k="type" v="restriction"/><tag k="restriction" v="only_left_turn"/>
+  </relation>
+  <relation id="21"><tag k="type" v="restriction"/></relation>
+  <relation id="22"><tag k="building" v="yes"/></relation>
+</osm>
+"""
+
+test "one call gives the roads and what stands along them" {
+    let out = read_roads(TOWN, RoadOptions {})?
+    assert out.nodes.len() == 7 && out.nodes[0].id == 1 && out.nodes[6] == Position { id: 7, lat: 0.003, lon: 0.0 }
+    assert out.roads.len() == 1
+    let road = out.roads[0].clone()
+    assert road.way == 10 && road.class_name == "residential" && road.class == 11 && road.refs == [1, 2]
+    assert road.default_speed && road.default_width && !road.oneway && road.sides.is_empty() && road.turns_forward.is_empty()
+    assert out.marks == [
+        Mark { node: 1, kind: .TrafficSignals, value: "", direction: "forward" },
+        Mark { node: 2, kind: .Stop, value: "all", direction: "backward" },
+        Mark { node: 4, kind: .GiveWay, value: "", direction: "" },
+        Mark { node: 5, kind: .Crossing, value: "zebra", direction: "both" },
+    ]
+    assert out.turning_circles == [7] && out.buildings == [[1, 2, 3, 1]]
+    assert out.restrictions == [Restriction { id: 20, only: true, from: 10, to: 12, via_node: .Some(2), via_way: .None }]
+    // Reading counts first, then repeated nodes, then the tags of the roads.
+    assert skips(out.skipped) == "crossing without markings=1;parking along a road=1;highway:footway=1;service:driveway=1;road closed to cars=1;road drawn as an area=1;building without a closed outline=1;restriction with a condition or for other vehicles=1;building made of several outlines=1;node given twice=1;unreadable tag:maxspeed=1;"
+}
+
+/// The kind and id `read_roads` fails with, or "read".
+priv fn roads_outcome(text: str, max_lat: f64) -> str {
+    try {
+        let _ = read_roads(text, RoadOptions { max_lat })?
+        "read"
+    } catch {
+        Error { kind, id, .. } => "$kind $id".replace("ErrorKind.", ""),
+    }
+}
+
+test "latitude limit, caller's classes and bad files" {
+    let north = "<osm><node id=\"4\" lat=\"-89\" lon=\"1\"/></osm>"
+    assert roads_outcome(north, 90.0) == "read" && roads_outcome(north, 85.0) == "BadValue 4"
+    assert roads_outcome("<osm><node id=\"4\" visible=\"false\"/></osm>", 85.0) == "read"
+    assert roads_outcome("<osm><way id=\"9\"><nd ref=\"x\"/></way></osm>", 90.0) == "BadValue 9"
+    assert roads_outcome("<gpx/>", 90.0) == "Document 0"
+    assert roads_outcome("<osm>", 90.0) == "Syntax 0"
+
+    let file = "<osm><way id=\"1\"><tag k=\"highway\" v=\"track\"/></way><way id=\"2\"><tag k=\"highway\" v=\"primary\"/></way></osm>"
+    let own: Vec<RoadClass> = [RoadClass { name: "track", rank: 0, lanes: 1, width: 4.0, speed: 36.0 }]
+    let out = read_roads(file, RoadOptions { classes: own })?
+    assert out.roads.len() == 1 && out.roads[0].way == 1 && out.roads[0].width == 4.0 && close_to(out.roads[0].speed_forward, 10.0)
+    assert skips(out.skipped) == "highway:primary=1;"
+}
+
+test "the kinds of skipped things are bounded" {
+    let file = "<osm>"
+    for i in 0..150 {
+        file.push("<way id=\"$i\"><tag k=\"highway\" v=\"x$i\"/></way>")
+    }
+    file.push("</osm>")
+    let out = read_roads(file, RoadOptions {})?
+    assert out.skipped.len() == 100 && out.skipped[99] == Skipped { what: "other", count: 51 }
+}
