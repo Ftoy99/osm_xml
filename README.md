@@ -45,7 +45,7 @@ let out = osm_xml.write(doc)?
 | `parse_pbf`, `PbfReader` | the same two for `.osm.pbf`, with raw or zlib blocks |
 | `Document.index`, `select`, `value_of` | elements by id, elements by tag, the value of a tag |
 | `Document.coordinates`, `bounding_box`, `length_metres`, `Way.is_closed` | geometry |
-| `read_roads` | roads with lanes, widths, speeds, turn arrows, bridges, sidewalks and cycleways; signals, signs, crossings, turning circles; turn restrictions; building outlines; and a count of what was not understood |
+| `read_roads`, `Document.roads` | roads with lanes, widths, speeds, turn arrows, bridges, sidewalks and cycleways; signals, signs, crossings, turning circles; turn restrictions; building outlines; and a count of what was not understood |
 | `write` | the text of a `.osm` file |
 
 A complete program is in [`examples/`](examples/main.blood): `blood run town.main -- examples/town.osm`.
