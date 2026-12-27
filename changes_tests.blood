@@ -80,6 +80,7 @@ test "apply: order, repeats, and deleting what is not there" {
 
 test "a Delete is written without coordinates, marked or not" {
     let text = write_changes([Change { action: .Delete, element: .Node(point(1, 7.0)) }])?
+    assert !text.contains("lat=") && text.contains("visible=\"false\"")
     assert parse_changes(text, Options {})? == [Change { action: .Delete, element: .Node(Node { id: 1, lat: 0.0, lon: 0.0, deleted: true }) }]
 }
 

@@ -1,0 +1,152 @@
+/// GeoJSON (RFC 7946) from a `Document`, or from rings. Positions are longitude first.
+namespace osm_xml
+
+/// A node as a `Point`, a way as a `LineString`, each with the id `node/1` or `way/1` and its
+/// tags as `properties`; of a repeated key the first value counts. `keep` is asked for every
+/// node and way that is not deleted. A way is left out if it has fewer than two nodes or one of
+/// them is not in the document (`Document.coordinates`); a number that is not finite leaves its
+/// feature out. Relations are not written. A line across the 180th meridian is not cut.
+pub fn to_geojson(doc: Document, keep: (MemberKind, i64, Vec<Tag>) -> bool) -> str {
+    let features: Vec<str> = []
+    for n in doc.nodes {
+        if !n.deleted && keep(.Node, n.id, n.tags) && finite(n.lon, n.lat) {
+            features.push(feature("node/${n.id}", n.tags, "{\"type\":\"Point\",\"coordinates\":[${n.lon},${n.lat}]}"))
+        }
+    }
+    let index = doc.index()
+    for w in doc.ways {
+        if w.deleted || !keep(.Way, w.id, w.tags) {
+            continue
+        }
+        if doc.coordinates(index, w) is .Some(line) && line.len() > 1 && all_finite(line) {
+            let geometry = "{\"type\":\"LineString\",\"coordinates\":"
+            positions_out(mut geometry, line)
+            geometry.push("}")
+            features.push(feature("way/${w.id}", w.tags, geometry))
+        }
+    }
+    feature_collection(features)
+}
+
+/// A `FeatureCollection` of features made by `polygon_feature`.
+pub fn feature_collection(features: Vec<str>) -> str {
+    let out = "{\"type\":\"FeatureCollection\",\"features\":["
+    for i in 0..features.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(features[i])
+    }
+    out.push("]}")
+    out
+}
+
+/// One `Polygon` feature. The first ring is the outside, the others are holes. A ring is closed
+/// and turned as the RFC asks (outside anticlockwise, holes clockwise), so give it either way.
+/// A hole with fewer than three corners, no area or a number that is not finite is left out;
+/// with such an outside there is nothing. Whether holes lie inside, and rings cross, is not
+/// checked. A ring across the 180th meridian is not supported.
+pub fn polygon_feature(id: str, tags: Vec<Tag>, rings: Vec<Vec<LatLon>>) -> Option<str> {
+    let geometry = "{\"type\":\"Polygon\",\"coordinates\":["
+    let written: u64 = 0
+    for i in 0..rings.len() {
+        if turned(rings[i], i == 0) is .Some(ring) {
+            if written > 0 {
+                geometry.push(",")
+            }
+            positions_out(mut geometry, ring)
+            written += 1
+        } else if i == 0 {
+            return .None
+        }
+    }
+    if written == 0 {
+        return .None
+    }
+    geometry.push("]}")
+    .Some(feature(id, tags, geometry))
+}
+
+/// `ring` closed, anticlockwise or not as asked.
+priv fn turned(ring: Vec<LatLon>, anticlockwise: bool) -> Option<Vec<LatLon>> {
+    if ring.is_empty() || !all_finite(ring) {
+        return .None
+    }
+    let closed = ring.clone()
+    if closed[closed.len() - 1] != closed[0] {
+        closed.push(closed[0])
+    }
+    if closed.len() < 4 {
+        return .None
+    }
+    // Twice the area, with sign; taken from the first corner to keep the digits.
+    let origin = closed[0]
+    let area = 0.0
+    for i in 1..closed.len() {
+        let a = closed[i - 1]
+        let b = closed[i]
+        area += (a.lon - origin.lon) * (b.lat - origin.lat) - (b.lon - origin.lon) * (a.lat - origin.lat)
+    }
+    if !(area > 0.0 || area < 0.0) {
+        return .None
+    }
+    if (area > 0.0) == anticlockwise {
+        return .Some(move closed)
+    }
+    let back: Vec<LatLon> = Vec.with_capacity(closed.len())
+    for i in 0..closed.len() {
+        back.push(closed[closed.len() - 1 - i])
+    }
+    .Some(move back)
+}
+
+priv fn finite(lon: f64, lat: f64) -> bool {
+    // NaN and both infinities fail.
+    std.f64.abs(lon) <= std.f64.MAX && std.f64.abs(lat) <= std.f64.MAX
+}
+
+priv fn all_finite(line: Vec<LatLon>) -> bool {
+    for p in line {
+        if !finite(p.lon, p.lat) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn positions_out(mut out: str, line: Vec<LatLon>) {
+    out.push("[")
+    for i in 0..line.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push("[${line[i].lon},${line[i].lat}]")
+    }
+    out.push("]")
+}
+
+priv fn feature(id: str, tags: Vec<Tag>, geometry: str) -> str {
+    let order: Vec<(str, u64)> = []
+    for i in 0..tags.len() {
+        order.push((tags[i].key.clone(), i))
+    }
+    order.sort_by { (a: (str, u64), b: (str, u64)) -> Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    }
+    let first = Vec.filled(tags.len(), false)
+    for k in 0..order.len() {
+        if k == 0 || order[k - 1].0 != order[k].0 {
+            first[order[k].1] = true
+        }
+    }
+    let properties = ""
+    for i in 0..tags.len() {
+        if first[i] {
+            if !properties.is_empty() {
+                properties.push(",")
+            }
+            properties.push("${std.json.encode(tags[i].key)}:${std.json.encode(tags[i].value)}")
+        }
+    }
+    "{\"type\":\"Feature\",\"id\":${std.json.encode(id)},\"properties\":{$properties},\"geometry\":$geometry}"
+}
