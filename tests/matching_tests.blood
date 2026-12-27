@@ -411,3 +411,28 @@ test "a restriction over a via way holds across the points on it" {
     assert net.ignored_restrictions == 0
     assert net.match_track(track, .{ radius_metres: 25.0 }).parts.len() == 2
 }
+
+test "each part is one unbroken way, as long as its shape" (seed: u64) {
+    let net = map_random(seed, 6).network(.{})
+    let rng = std.rand.seeded(seed)
+    let checked: u64 = 0
+    for _ in 0..20 {
+        let from: LatLon = LatLon { lat: rng.unit() * 0.05, lon: rng.unit() * 0.05 }
+        let to: LatLon = LatLon { lat: rng.unit() * 0.05, lon: rng.unit() * 0.05 }
+        let .Some(route) = net.route_between(from, to, .Length) else {
+            continue
+        }
+        let track: Vec<LatLon> = []
+        for p in route.points {
+            track.push(LatLon { lat: p.lat + (rng.unit() - 0.5) * 0.0002, lon: p.lon + (rng.unit() - 0.5) * 0.0002 })
+        }
+        for part in net.match_track(track, .{}).parts {
+            assert std.f64.abs(length_metres(part.points) - part.metres) < 0.5
+            for i in 1..part.edges.len() {
+                assert net.edges[part.edges[i - 1]].to == net.edges[part.edges[i]].from
+            }
+            checked += 1
+        }
+    }
+    assert checked > 5
+}
