@@ -110,8 +110,8 @@ uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
 | `src/format/` | `.osm`, `.osm.pbf`, `.osc`, GeoJSON |
 | `src/map/` | areas, places, map tools, opening hours, public transport |
 | `src/streets/` | roads, networks, routes |
-| `tests/` | one file for each file in `src/`, and one for this page |
-| `examples/`, `benchmark/` | programs of their own, not installed with the package |
+| `tests/` | named after the file they test; `readme_tests` runs the code on this page |
+| `examples/`, `benchmark/` | programs of their own, not part of the package |
 
 `blood check`, `blood lint` and `blood test` must pass; GitHub runs them on every push.
 
