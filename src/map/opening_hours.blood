@@ -953,7 +953,7 @@ priv fn state_of(x: u64) -> OpenState {
 /// it, days whose rules use them are `Unknown`.
 ///
 /// The times are civil dawn and dusk (sun 6 degrees under the horizon) and the sunrise and
-/// sunset of a flat horizon: within about 2 minutes up to 60 degrees of latitude, much less
+/// sunset of a flat horizon: within about 3 minutes up to 60 degrees of latitude, much less
 /// exact near the polar circles. A day whose rule needs a time that does not happen (midnight
 /// sun, polar night) or that starts on another day is `Unknown`.
 /// The offset is used for every date: `next_change` does not know of summer time, so ask
