@@ -226,7 +226,7 @@ pub fn TagSieve.take(mut s: TagSieve, step: Step, keep: (MemberKind, i64, Vec<Ta
             }
             match s.stage {
                 .Relations => {
-                    if TagSieve.walk(mut s) {
+                    if take_linked(s.edges, ids_of(s.ids.clone()), mut s.taken) {
                         s.nodes.clear()
                         s.ways.clear()
                         s.run.out.relations.clear()
@@ -277,45 +277,6 @@ priv fn TagSieve.follow(mut s: TagSieve, x: Relation) fails { Error } {
     }
 }
 
-/// Takes the relations that taken ones name, and so on down. Whether that added any.
-priv fn TagSieve.walk(mut s: TagSieve) -> bool {
-    let order: Vec<(i64, u64)> = []
-    for i in 0..s.ids.len() {
-        order.push((s.ids[i], i))
-    }
-    let by_id = ids_of(move order)
-    let queue: Vec<u64> = []
-    for i in 0..s.taken.len() {
-        if s.taken[i] {
-            queue.push(i)
-        }
-    }
-    let direct = queue.len()
-    let followed: Set<i64> = Set.new()
-    let done: u64 = 0
-    while done < queue.len() {
-        let parent = queue[done]
-        done += 1
-        let e = std.slice.partition_point(s.edges) { pair => pair.0 < parent }
-        while e < s.edges.len() && s.edges[e].0 == parent {
-            let child = s.edges[e].1
-            if followed.insert(child) {
-                let k = std.slice.partition_point(by_id.list) { pair => pair.0 < child }
-                while k < by_id.list.len() && by_id.list[k].0 == child {
-                    let at = by_id.list[k].1
-                    if !s.taken[at] {
-                        s.taken[at] = true
-                        queue.push(at)
-                    }
-                    k += 1
-                }
-            }
-            e += 1
-        }
-    }
-    queue.len() > direct
-}
-
 /// `Document.cut` or `cut_polygon` while reading. Three passes (which nodes are inside, then ways,
 /// then nodes and relations), and four if a relation is only taken because a member of it is.
 pub struct CutSieve {
@@ -329,7 +290,8 @@ pub struct CutSieve {
     priv ways: Vec<i64>
     /// Nodes of the kept ways, with `complete_ways`.
     priv used: Vec<i64>
-    priv ids: Vec<i64>
+    /// Each relation that is not deleted, in file order, and its id.
+    priv ids: Vec<(u64, i64)>
     priv taken: Vec<bool>
     /// (id of a relation that is a member, which relation it is in).
     priv edges: Vec<(i64, u64)>
@@ -417,7 +379,7 @@ pub fn CutSieve.take(mut s: CutSieve, step: Step) -> Sieved fails { Error } {
                         .Other => {},
                     }
                 }
-                s.ids.push(x.id)
+                s.ids.push((s.ids.len(), x.id))
                 s.taken.push(hit)
                 if hit {
                     s.run.keep_relation(x)?
@@ -448,7 +410,7 @@ pub fn CutSieve.take(mut s: CutSieve, step: Step) -> Sieved fails { Error } {
                     s.stage = .Rest
                 },
                 .Rest => {
-                    if !CutSieve.walk(mut s) {
+                    if !take_linked(s.ids, ids_with(s.edges.clone()), mut s.taken) {
                         s.run.done = true
                         return .Done
                     }
@@ -480,34 +442,4 @@ priv fn CutSieve.test_batch(mut s: CutSieve) fails { Error } {
         s.inside.push(id)
     }
     s.batch.clear()
-}
-
-/// Takes the relations that have a taken one as a member, and so on up. Whether that added any.
-priv fn CutSieve.walk(mut s: CutSieve) -> bool {
-    let by_child = ids_of(s.edges.clone())
-    let queue: Vec<u64> = []
-    for i in 0..s.taken.len() {
-        if s.taken[i] {
-            queue.push(i)
-        }
-    }
-    let direct = queue.len()
-    let followed: Set<i64> = Set.new()
-    let done: u64 = 0
-    while done < queue.len() {
-        let id = s.ids[queue[done]]
-        done += 1
-        if followed.insert(id) {
-            let e = std.slice.partition_point(by_child.list) { pair => pair.0 < id }
-            while e < by_child.list.len() && by_child.list[e].0 == id {
-                let parent = by_child.list[e].1
-                if !s.taken[parent] {
-                    s.taken[parent] = true
-                    queue.push(parent)
-                }
-                e += 1
-            }
-        }
-    }
-    queue.len() > direct
 }

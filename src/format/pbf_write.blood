@@ -142,10 +142,12 @@ priv struct Strings {
     seen: Map<str, u64>
     /// Uses, order of first use, and the string.
     list: Vec<(u64, u64, str)>
+    /// Not a string of the table: the last timestamp.
+    clock: PbfClock
 }
 
 priv fn Strings.new() -> Strings {
-    Strings { seen: Map.new(), list: [] }
+    Strings { seen: Map.new(), list: [], clock: PbfClock {} }
 }
 
 priv fn Strings.add(mut s: Strings, text: str) {
@@ -196,9 +198,12 @@ priv fn Strings.keys(s: Strings, tags: Vec<Tag>, mut w: proto.Writer) {
 }
 
 /// Seconds since 1970 of a timestamp in the form `parse_pbf` gives, 0 for none.
-priv fn pbf_seconds(text: str, id: i64) -> i64 fails { Error } {
+priv fn pbf_seconds(mut clock: PbfClock, text: str, id: i64) -> i64 fails { Error } {
     if text.is_empty() {
         return 0
+    }
+    if text == clock.text {
+        return clock.secs
     }
     if text.len() == 20 {
         let n: [i64; 6] = [0i64; 6]
@@ -219,7 +224,7 @@ priv fn pbf_seconds(text: str, id: i64) -> i64 fails { Error } {
         let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
         let seconds = days * 86400 + n[3] * 3600 + n[4] * 60 + n[5]
         // Writing it again checks every character and the range of every part.
-        if pbf_time(seconds, 1000) == text {
+        if pbf_time(mut clock, seconds, 1000) == text {
             return seconds
         }
     }
@@ -234,9 +239,9 @@ priv fn pbf_version(info: Info, id: i64) -> i32 fails { Error } {
 }
 
 /// `Info` of a way or relation, left out when it would say nothing.
-priv fn pbf_write_info(mut w: proto.Writer, info: Info, deleted: bool, id: i64) fails { Error } {
+priv fn pbf_write_info(mut w: proto.Writer, mut clock: PbfClock, info: Info, deleted: bool, id: i64) fails { Error } {
     let version = pbf_version(info, id)?
-    let seconds = pbf_seconds(info.timestamp, id)?
+    let seconds = pbf_seconds(mut clock, info.timestamp, id)?
     if version == 0 && seconds == 0 && info.changeset == 0 && !deleted {
         return
     }
@@ -299,7 +304,7 @@ priv fn pbf_write_nodes(nodes: [Node]) -> Vec<u8> fails { Error } {
         lon = lons[i] / granularity
         if info || deleted {
             versions.push(pbf_version(nodes[i].info, id)?)
-            let seconds = pbf_seconds(nodes[i].info.timestamp, id)?
+            let seconds = pbf_seconds(mut strings.clock, nodes[i].info.timestamp, id)?
             times.push(seconds - time)
             time = seconds
             sets.push(nodes[i].info.changeset.wrapping_sub(set))
@@ -354,7 +359,7 @@ priv fn pbf_write_ways(ways: [Way]) -> Vec<u8> fails { Error } {
         let w = proto.Writer.new()
         w.present_int64(1, ways[i].id)
         strings.keys(ways[i].tags, mut w)
-        pbf_write_info(mut w, ways[i].info, ways[i].deleted, ways[i].id)?
+        pbf_write_info(mut w, mut strings.clock, ways[i].info, ways[i].deleted, ways[i].id)?
         let refs: Vec<i64> = Vec.with_capacity(ways[i].refs.len())
         let last: i64 = 0
         for r in ways[i].refs {
@@ -384,7 +389,7 @@ priv fn pbf_write_relations(relations: [Relation]) -> Vec<u8> fails { Error } {
         let w = proto.Writer.new()
         w.present_int64(1, id)
         strings.keys(relations[i].tags, mut w)
-        pbf_write_info(mut w, relations[i].info, relations[i].deleted, id)?
+        pbf_write_info(mut w, mut strings.clock, relations[i].info, relations[i].deleted, id)?
         let roles: Vec<i32> = []
         let ids: Vec<i64> = []
         let kinds: Vec<i32> = []

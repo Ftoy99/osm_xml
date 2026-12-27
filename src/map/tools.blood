@@ -2,81 +2,96 @@
 /// checking references, sorting, renumbering and counting.
 namespace osm_xml
 
-/// Ids of the relation members, ways and nodes still to be taken, and which relations are.
-priv struct Picked {
-    nodes: Vec<i64>
-    ways: Vec<i64>
-    relations: Vec<bool>
+/// Takes every relation that a taken one leads to, and so on. `from` holds (place of a relation,
+/// id it leads to), by place; `to` the relations that belong to an id. Each id is followed once,
+/// so relations that hold each other end the walk and a history file cannot make it slow.
+/// Whether that added any.
+priv fn take_linked(from: Vec<(u64, i64)>, to: Ids, mut taken: Vec<bool>) -> bool {
+    let queue: Vec<u64> = []
+    for i in 0..taken.len() {
+        if taken[i] {
+            queue.push(i)
+        }
+    }
+    let direct = queue.len()
+    let followed: Set<i64> = Set.new()
+    let done: u64 = 0
+    while done < queue.len() {
+        let place = queue[done]
+        done += 1
+        let e = std.slice.partition_point(from) { link => link.0 < place }
+        while e < from.len() && from[e].0 == place {
+            if followed.insert(from[e].1) {
+                let (first, last) = ids_range(to, from[e].1)
+                for k in first..last {
+                    let next = ids_place(to, k)
+                    if !taken[next] {
+                        taken[next] = true
+                        queue.push(next)
+                    }
+                }
+            }
+            e += 1
+        }
+    }
+    queue.len() > direct
 }
 
 /// The elements `keep` says yes to; it is asked once for each that is not deleted. With
 /// `referenced` also what they name: the nodes of ways and the members of relations, and so on
 /// down. Order and `bounds` stay. What is named but not in the document is passed over.
 pub fn Document.filter(doc: Document, keep: (MemberKind, i64, Vec<Tag>) -> bool, referenced: bool) -> Document {
-    let picked = Picked { nodes: [], ways: [], relations: Vec.filled(doc.relations.len(), false) }
-    let queue: Vec<u64> = []
+    let taken: Vec<bool> = []
+    let ids: Vec<(i64, u64)> = []
+    let members: Vec<(u64, i64)> = []
     for i in 0..doc.relations.len() {
-        if !doc.relations[i].deleted && keep(.Relation, doc.relations[i].id, doc.relations[i].tags) {
-            picked.relations[i] = true
-            queue.push(i)
+        let there = !doc.relations[i].deleted
+        taken.push(there && keep(.Relation, doc.relations[i].id, doc.relations[i].tags))
+        if referenced && there {
+            ids.push((doc.relations[i].id, i))
+            for m in doc.relations[i].members {
+                if m.kind is .Relation {
+                    members.push((i, m.id))
+                }
+            }
         }
     }
+    let nodes: Vec<i64> = []
+    let ways: Vec<i64> = []
     if referenced {
-        let order: Vec<(i64, u64)> = []
+        let _added = take_linked(members, ids_with(move ids), mut taken)
         for i in 0..doc.relations.len() {
-            order.push((doc.relations[i].id, i))
-        }
-        let by_id = ids_of(move order)
-        // Each id is looked up once, so relations that hold each other end the walk.
-        let followed = Vec.filled(doc.relations.len(), false)
-        let done: u64 = 0
-        while done < queue.len() {
-            let at = queue[done]
-            done += 1
-            for m in doc.relations[at].members {
-                match m.kind {
-                    .Node => picked.nodes.push(m.id),
-                    .Way => picked.ways.push(m.id),
-                    .Relation => {
-                        let first = std.slice.partition_point(by_id.list) { pair => pair.0 < m.id }
-                        if first < followed.len() && !followed[first] && by_id.list[first].0 == m.id {
-                            followed[first] = true
-                            let k = first
-                            while k < by_id.list.len() && by_id.list[k].0 == m.id {
-                                let child = by_id.list[k].1
-                                if !picked.relations[child] && !doc.relations[child].deleted {
-                                    picked.relations[child] = true
-                                    queue.push(child)
-                                }
-                                k += 1
-                            }
-                        }
-                    },
-                    .Other => {},
+            if taken[i] {
+                for m in doc.relations[i].members {
+                    match m.kind {
+                        .Node => nodes.push(m.id),
+                        .Way => ways.push(m.id),
+                        .Relation | .Other => {},
+                    }
                 }
             }
         }
     }
     let out = Document { bounds: doc.bounds }
-    picked.ways.sort()
+    ways.sort()
     for w in doc.ways {
-        if !w.deleted && (keep(.Way, w.id, w.tags) || position_of(picked.ways, w.id) is .Some(_)) {
+        if !w.deleted && (keep(.Way, w.id, w.tags) || position_of(ways, w.id) is .Some(_)) {
             out.ways.push(w.clone())
             if referenced {
                 for r in w.refs {
-                    picked.nodes.push(r)
+                    nodes.push(r)
                 }
             }
         }
     }
-    picked.nodes.sort()
+    nodes.sort()
     for n in doc.nodes {
-        if !n.deleted && (keep(.Node, n.id, n.tags) || position_of(picked.nodes, n.id) is .Some(_)) {
+        if !n.deleted && (keep(.Node, n.id, n.tags) || position_of(nodes, n.id) is .Some(_)) {
             out.nodes.push(n.clone())
         }
     }
     for i in 0..doc.relations.len() {
-        if picked.relations[i] {
+        if taken[i] {
             out.relations.push(doc.relations[i].clone())
         }
     }
@@ -304,18 +319,14 @@ priv struct Renumbering { old: Vec<i64>, new: Vec<i64> }
 
 /// Numbers the ids of `list` from `start` in the order they first appear.
 priv fn renumbering(list: Vec<i64>, start: i64) -> Renumbering fails { Error } {
-    let order: Vec<(i64, u64)> = []
-    for i in 0..list.len() {
-        order.push((list[i], i))
-    }
-    let by_id = ids_of(move order)
+    let by_id = ids_of(list.clone())
     // (first appearance, place in `old`)
     let firsts: Vec<(u64, u64)> = []
     let old: Vec<i64> = []
-    for pair in by_id.list {
-        if old.is_empty() || old[old.len() - 1] != pair.0 {
-            firsts.push((pair.1, old.len()))
-            old.push(pair.0)
+    for k in 0..by_id.list.len() {
+        if k == 0 || by_id.list[k - 1] != by_id.list[k] {
+            firsts.push((ids_place(by_id, k), old.len()))
+            old.push(by_id.list[k])
         }
     }
     if old.len() > 0 && start > std.i64.MAX - (old.len() - 1).to_i64() {

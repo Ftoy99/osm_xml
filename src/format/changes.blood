@@ -258,39 +258,31 @@ priv fn apply_kind<T: Versioned + std.Clone>(mut list: Vec<T>, edits: Vec<(T, bo
     if edits.is_empty() {
         return
     }
-    // The last edit of each id counts.
-    let order: Vec<(i64, u64)> = []
-    for i in 0..edits.len() {
-        order.push((Versioned.ident(edits[i].0), i))
-    }
-    let sorted = ids_of(move order)
     let ids: Vec<i64> = []
-    let last: Vec<u64> = []
-    for pair in sorted.list {
-        if !ids.is_empty() && ids[ids.len() - 1] == pair.0 {
-            last[last.len() - 1] = pair.1
-        } else {
-            ids.push(pair.0)
-            last.push(pair.1)
-        }
+    for edit in edits {
+        ids.push(Versioned.ident(edit.0))
     }
-    let done = Vec.filled(ids.len(), false)
+    let by_id = ids_of(move ids)
+    let done = Vec.filled(edits.len(), false)
     let out: Vec<T> = Vec.with_capacity(list.len())
     for x in list {
-        match position_of(ids, Versioned.ident(x)) {
-            .None => out.push(x.clone()),
-            .Some(k) => {
-                if !done[k] && !edits[last[k]].1 {
-                    out.push(edits[last[k]].0.clone())
-                }
-                done[k] = true
-            },
+        let (from, to) = ids_range(by_id, Versioned.ident(x))
+        if from == to {
+            out.push(x.clone())
+            continue
         }
+        // The last edit of each id counts.
+        let k = ids_place(by_id, to - 1)
+        if !done[k] && !edits[k].1 {
+            out.push(edits[k].0.clone())
+        }
+        done[k] = true
     }
     let added: Vec<u64> = []
-    for k in 0..ids.len() {
-        if !done[k] && !edits[last[k]].1 {
-            added.push(last[k])
+    for i in 0..by_id.list.len() {
+        let k = ids_place(by_id, i)
+        if (i + 1 == by_id.list.len() || by_id.list[i + 1] != by_id.list[i]) && !done[k] && !edits[k].1 {
+            added.push(k)
         }
     }
     added.sort()
@@ -298,21 +290,6 @@ priv fn apply_kind<T: Versioned + std.Clone>(mut list: Vec<T>, edits: Vec<(T, bo
         out.push(edits[i].0.clone())
     }
     list = move out
-}
-
-/// Where `id` is in the ascending `ids`.
-priv fn position_of(ids: Vec<i64>, id: i64) -> Option<u64> {
-    let low: u64 = 0
-    let high = ids.len()
-    while low < high {
-        let middle = low + (high - low) / 2
-        if ids[middle] < id {
-            low = middle + 1
-        } else {
-            high = middle
-        }
-    }
-    if low < ids.len() && ids[low] == id { .Some(low) } else { .None }
 }
 
 /// Applies `changes` to `doc` in list order. The rules:
@@ -388,29 +365,24 @@ priv fn differ<T: Versioned + std.Clone + std.Eq>(
 ) {
     let old = present(before)
     let new = present(after)
-    let order: Vec<(i64, u64)> = []
-    for i in 0..old.len() {
-        order.push((Versioned.ident(old[i]), i))
-    }
-    let old_ids = ids_of(move order)
     let ids: Vec<i64> = []
-    for pair in old_ids.list {
-        ids.push(pair.0)
+    for x in old {
+        ids.push(Versioned.ident(x))
     }
-    let kept = Vec.filled(ids.len(), false)
+    let by_id = ids_of(move ids)
+    let kept = Vec.filled(old.len(), false)
     for x in new {
-        match position_of(ids, Versioned.ident(x)) {
-            .None => creates.push(Change { action: .Create, element: Versioned.element(x) }),
-            .Some(k) => {
-                kept[k] = true
-                if old[old_ids.list[k].1] != x {
-                    modifies.push(Change { action: .Modify, element: Versioned.element(x) })
-                }
-            },
+        if ids_find(by_id, Versioned.ident(x)) is .Some(k) {
+            kept[k] = true
+            if old[k] != x {
+                modifies.push(Change { action: .Modify, element: Versioned.element(x) })
+            }
+        } else {
+            creates.push(Change { action: .Create, element: Versioned.element(x) })
         }
     }
     for i in 0..old.len() {
-        if position_of(ids, Versioned.ident(old[i])) is .Some(k) && !kept[k] {
+        if !kept[i] {
             deletes.push(Change { action: .Delete, element: Versioned.removed(old[i]) })
         }
     }
@@ -578,53 +550,23 @@ priv fn cut_around(doc: Document, inside: Vec<i64>, complete_ways: bool) -> Docu
 
     // (id of a relation that is a member, position of the relation it is in)
     let parents: Vec<(i64, u64)> = []
+    let ids: Vec<(u64, i64)> = []
     let taken = Vec.filled(doc.relations.len(), false)
-    let queue: Vec<u64> = []
     for i in 0..doc.relations.len() {
+        ids.push((i, doc.relations[i].id))
         if doc.relations[i].deleted {
             continue
         }
         for m in doc.relations[i].members {
-            let hit = match m.kind {
-                .Node => position_of(inside, m.id) is .Some(_),
-                .Way => position_of(way_ids, m.id) is .Some(_),
-                .Relation => {
-                    parents.push((m.id, i))
-                    false
-                },
-                .Other => false,
-            }
-            if hit && !taken[i] {
-                taken[i] = true
-                queue.push(i)
+            match m.kind {
+                .Node => taken[i] = taken[i] || position_of(inside, m.id) is .Some(_),
+                .Way => taken[i] = taken[i] || position_of(way_ids, m.id) is .Some(_),
+                .Relation => parents.push((m.id, i)),
+                .Other => {},
             }
         }
     }
-    let by_child = ids_of(move parents)
-    let done: u64 = 0
-    // Each id is followed once, so a history file cannot make this slow.
-    let followed: Vec<i64> = []
-    for x in doc.relations {
-        followed.push(x.id)
-    }
-    followed.sort()
-    let seen = Vec.filled(followed.len(), false)
-    while done < queue.len() {
-        let id = doc.relations[queue[done]].id
-        done += 1
-        if position_of(followed, id) is .Some(k) && !seen[k] {
-            seen[k] = true
-            let at = std.slice.partition_point(by_child.list) { pair => pair.0 < id }
-            while at < by_child.list.len() && by_child.list[at].0 == id {
-                let parent = by_child.list[at].1
-                if !taken[parent] {
-                    taken[parent] = true
-                    queue.push(parent)
-                }
-                at += 1
-            }
-        }
-    }
+    let _added = take_linked(ids, ids_with(move parents), mut taken)
     for i in 0..doc.relations.len() {
         if taken[i] {
             out.relations.push(doc.relations[i].clone())

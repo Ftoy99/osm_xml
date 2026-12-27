@@ -28,6 +28,7 @@ pub struct PbfReader {
     priv unpacked: u64
     priv failed: Option<Error>
     priv bounds: Option<Bounds>
+    priv clock: PbfClock
     priv ready: std.VecDeque<Step>
     /// The block being read: none or one.
     priv block: std.VecDeque<PbfBlock>
@@ -47,6 +48,7 @@ pub fn PbfReader.new(options: Options) -> PbfReader {
         unpacked: 0,
         failed: .None,
         bounds: .None,
+        clock: PbfClock {},
         ready: std.VecDeque.new(),
         block: std.VecDeque.new(),
     }
@@ -92,9 +94,9 @@ pub fn parse_pbf(bytes: [u8], options: Options) -> Document fails { Error } {
     let sent: u64 = 0
     while true {
         match r.next()? {
-            .Node(n) => doc.nodes.push(n.clone()),
-            .Way(w) => doc.ways.push(w.clone()),
-            .Relation(x) => doc.relations.push(x.clone()),
+            .Node(n) => doc.nodes.push(n),
+            .Way(w) => doc.ways.push(w),
+            .Relation(x) => doc.relations.push(x),
             .Bounds(b) => doc.bounds = .Some(b),
             .NeedMore => {
                 if sent == bytes.len {
@@ -428,8 +430,25 @@ priv fn PbfReader.tags(mut r: PbfReader, block: PbfBlock, keys: [u32], values: [
     out
 }
 
+/// The last time written out. Elements next to each other were often edited in the same second,
+/// or at least on the same day.
+priv struct PbfClock {
+    secs: i64 = 0
+    text: str = ""
+    day: i64 = -1_000_000
+    date: str = ""
+}
+
+/// The numbers from 0 to 99 in two digits each.
+priv const PBF_DIGITS: str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+priv fn pbf_two(mut out: str, n: i64) {
+    let at = 2 * n.cast_unsigned()
+    out.push(PBF_DIGITS[at..at + 2])
+}
+
 /// ISO 8601 in UTC, or empty outside the years 0 to 9999.
-priv fn pbf_time(stamp: i64, granularity: i64) -> str {
+priv fn pbf_time(mut c: PbfClock, stamp: i64, granularity: i64) -> str {
     let ms = try { std.i64.checked_mul(stamp, granularity)? } catch {
         std.Overflow { .. } => return ""
     }
@@ -437,49 +456,51 @@ priv fn pbf_time(stamp: i64, granularity: i64) -> str {
     if secs == 0 || secs < -62_167_219_200 || secs > 253_402_300_799 {
         return ""
     }
-    let days = secs / 86400
-    let rest = secs % 86400
-    if rest < 0 {
-        days -= 1
-        rest += 86400
+    if secs == c.secs {
+        return c.text.clone()
     }
-    // Days since 1970 to a date: http://howardhinnant.github.io/date_algorithms.html
+    let day = (if secs >= 0 { secs } else { secs - 86399 }) / 86400
+    let rest = secs - day * 86400
+    if day != c.day {
+        c.day = day
+        c.date = pbf_date(day)
+    }
+    let out = c.date.clone()
+    pbf_two(mut out, rest / 3600)
+    out.push(":")
+    pbf_two(mut out, rest / 60 % 60)
+    out.push(":")
+    pbf_two(mut out, rest % 60)
+    out.push("Z")
+    c.secs = secs
+    c.text = out.clone()
+    out
+}
+
+/// `2020-01-31T` for a number of days since 1970.
+priv fn pbf_date(days: i64) -> str {
+    // http://howardhinnant.github.io/date_algorithms.html
     let z = days + 719468
     let era = (if z >= 0 { z } else { z - 146096 }) / 146097
     let doe = z - era * 146097
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
     let mp = (5 * doy + 2) / 153
-    let day = doy - (153 * mp + 2) / 5 + 1
     let month = if mp < 10 { mp + 3 } else { mp - 9 }
     let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
     let out = ""
-    pbf_pad(mut out, year, 1000)
+    pbf_two(mut out, year / 100)
+    pbf_two(mut out, year % 100)
     out.push("-")
-    pbf_pad(mut out, month, 10)
+    pbf_two(mut out, month)
     out.push("-")
-    pbf_pad(mut out, day, 10)
+    pbf_two(mut out, doy - (153 * mp + 2) / 5 + 1)
     out.push("T")
-    pbf_pad(mut out, rest / 3600, 10)
-    out.push(":")
-    pbf_pad(mut out, rest / 60 % 60, 10)
-    out.push(":")
-    pbf_pad(mut out, rest % 60, 10)
-    out.push("Z")
     out
 }
 
-priv fn pbf_pad(mut out: str, n: i64, width: i64) {
-    let w = width
-    while w > 1 && n < w {
-        out.push("0")
-        w /= 10
-    }
-    out.push("$n")
-}
-
 /// The info of one element and whether it is visible.
-priv fn pbf_info(block: PbfBlock, message: proto.Reader) -> (Info, bool) fails { proto.Error } {
+priv fn PbfReader.info(mut r: PbfReader, block: PbfBlock, message: proto.Reader) -> (Info, bool) fails { proto.Error } {
     let data = block.data.view_of()
     let fields = message
     let info = Info {}
@@ -488,7 +509,7 @@ priv fn pbf_info(block: PbfBlock, message: proto.Reader) -> (Info, bool) fails {
         match f.number() {
             // The format's default is -1, for "not given".
             1 => info.version = std.num.max(fields.int64(data, f)?, 0),
-            2 => info.timestamp = pbf_time(fields.int64(data, f)?, block.date_granularity),
+            2 => info.timestamp = pbf_time(mut r.clock, fields.int64(data, f)?, block.date_granularity),
             3 => info.changeset = fields.int64(data, f)?,
             6 => visible = fields.uint64(data, f)? != 0,
             _ => {},
@@ -529,8 +550,8 @@ priv fn PbfReader.node(mut r: PbfReader, block: PbfBlock, message: proto.Reader)
                 fields.read_repeated_uint32(data, f, mut values)?
             },
             4 => {
-                let (i, v) = pbf_info(block, fields.child(data, f)?)?
-                info = i.clone()
+                let (i, v) = r.info(block, fields.child(data, f)?)?
+                info = i
                 visible = v
             },
             8 => lat = .Some(fields.sint64(data, f)?),
@@ -702,7 +723,7 @@ priv fn PbfReader.dense_node(mut r: PbfReader, block: PbfBlock, mut d: Dense) ->
     }
     if d.has_timestamp {
         d.time = d.time.wrapping_add(d.timestamp.delta(data)?)
-        info.timestamp = pbf_time(d.time, block.date_granularity)
+        info.timestamp = pbf_time(mut r.clock, d.time, block.date_granularity)
     }
     if d.has_changeset {
         d.set = d.set.wrapping_add(d.changeset.delta(data)?)
@@ -793,8 +814,8 @@ priv fn PbfReader.way(mut r: PbfReader, block: PbfBlock, message: proto.Reader) 
                 fields.read_repeated_uint32(data, f, mut values)?
             },
             4 => {
-                let (i, v) = pbf_info(block, fields.child(data, f)?)?
-                info = i.clone()
+                let (i, v) = r.info(block, fields.child(data, f)?)?
+                info = i
                 visible = v
             },
             8 => {
@@ -841,8 +862,8 @@ priv fn PbfReader.relation(mut r: PbfReader, block: PbfBlock, message: proto.Rea
                 fields.read_repeated_uint32(data, f, mut values)?
             },
             4 => {
-                let (i, v) = pbf_info(block, fields.child(data, f)?)?
-                info = i.clone()
+                let (i, v) = r.info(block, fields.child(data, f)?)?
+                info = i
                 visible = v
             },
             8 => {
