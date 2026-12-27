@@ -47,24 +47,61 @@ pub fn feature_collection(features: Vec<str>) -> str {
 /// with such an outside there is nothing. Whether holes lie inside, and rings cross, is not
 /// checked. A ring across the 180th meridian is not supported.
 pub fn polygon_feature(id: str, tags: Vec<Tag>, rings: Vec<Vec<LatLon>>) -> Option<str> {
-    let geometry = "{\"type\":\"Polygon\",\"coordinates\":["
-    let written: u64 = 0
+    let .Some(written) = polygon_out(rings) else {
+        return .None
+    }
+    .Some(feature(id, tags, "{\"type\":\"Polygon\",\"coordinates\":$written}"))
+}
+
+/// The area as one `Polygon` or `MultiPolygon` feature with its tags and the id `way/1` or
+/// `relation/1`, as `feature_collection` takes it. Limits as for `polygon_feature`.
+pub fn Area.geojson(a: Area) -> Option<str> {
+    let parts: Vec<str> = []
+    for p in a.polygons {
+        let rings: Vec<Vec<LatLon>> = [p.outer.points.clone()]
+        for h in p.holes {
+            rings.push(h.points.clone())
+        }
+        if polygon_out(rings) is .Some(written) {
+            parts.push(written)
+        }
+    }
+    if parts.is_empty() {
+        return .None
+    }
+    let id = if a.kind is .Relation { "relation/${a.id}" } else { "way/${a.id}" }
+    if parts.len() == 1 {
+        return .Some(feature(id, a.tags, "{\"type\":\"Polygon\",\"coordinates\":${parts[0]}}"))
+    }
+    let geometry = "{\"type\":\"MultiPolygon\",\"coordinates\":["
+    for i in 0..parts.len() {
+        if i > 0 {
+            geometry.push(",")
+        }
+        geometry.push(parts[i])
+    }
+    geometry.push("]}")
+    .Some(feature(id, a.tags, geometry))
+}
+
+/// The coordinates of one polygon, or nothing if its outside is unusable.
+priv fn polygon_out(rings: Vec<Vec<LatLon>>) -> Option<str> {
+    let out = "["
     for i in 0..rings.len() {
         if geojson_ring(rings[i], i == 0) is .Some(ring) {
-            if written > 0 {
-                geometry.push(",")
+            if i > 0 {
+                out.push(",")
             }
-            positions_out(mut geometry, ring)
-            written += 1
+            positions_out(mut out, ring)
         } else if i == 0 {
             return .None
         }
     }
-    if written == 0 {
+    if rings.is_empty() {
         return .None
     }
-    geometry.push("]}")
-    .Some(feature(id, tags, geometry))
+    out.push("]")
+    .Some(out)
 }
 
 /// `ring` closed, anticlockwise or not as asked.

@@ -58,3 +58,22 @@ test "rings are closed and turned by the right-hand rule" {
     assert polygon_feature("x", [], [[]]) == .None
     assert polygon_feature("x", [], []) == .None
 }
+
+/// Four nodes and a closed way round a square, numbered from `from`.
+priv fn square(from: i64, at: f64, size: f64) -> str {
+    let far = at + size
+    "<node id=\"$from\" lat=\"$at\" lon=\"$at\"/><node id=\"${from + 1}\" lat=\"$at\" lon=\"$far\"/><node id=\"${from + 2}\" lat=\"$far\" lon=\"$far\"/><node id=\"${from + 3}\" lat=\"$far\" lon=\"$at\"/><way id=\"$from\"><nd ref=\"$from\"/><nd ref=\"${from + 1}\"/><nd ref=\"${from + 2}\"/><nd ref=\"${from + 3}\"/><nd ref=\"$from\"/></way>"
+}
+
+test "an area with a hole and an island is a MultiPolygon" {
+    let text = "<osm>${square(10, 0.0, 1.0)}${square(20, 0.25, 0.5)}${square(30, 0.375, 0.125)}<relation id=\"1\"><member type=\"way\" ref=\"10\" role=\"outer\"/><member type=\"way\" ref=\"20\" role=\"inner\"/><member type=\"way\" ref=\"30\" role=\"outer\"/><tag k=\"type\" v=\"multipolygon\"/><tag k=\"natural\" v=\"water\"/></relation></osm>"
+    let areas = parse(text, Options {})?.areas().areas
+    assert areas.len() == 1
+    let .Some(written) = areas[0].geojson() else {
+        std.test.fail_msg("no feature")
+        return
+    }
+    assert written.contains("\"MultiPolygon\",\"coordinates\":[[[[0") && written.contains("\"id\":\"relation/1\"") && written.contains("\"natural\":\"water\"")
+    // Three rings of five positions.
+    assert written.split("],[").len() == 15
+}
