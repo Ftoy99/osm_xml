@@ -2,14 +2,14 @@
 
 [![test](https://github.com/Ftoy99/osm_xml/actions/workflows/test.yml/badge.svg)](https://github.com/Ftoy99/osm_xml/actions/workflows/test.yml)
 
-Reads OpenStreetMap files (`.osm` and `.osm.pbf`) and writes `.osm` in [Blood](https://blood-lang.org), and tells you what the tags mean for driving: lanes, speeds, turn arrows, signals, signs, crossings and turn restrictions.
+Work with [OpenStreetMap](https://www.openstreetmap.org) data in [Blood](https://blood-lang.org): read map files, find places, measure areas, plan routes, and get the roads with their lanes, speeds and signs.
 
-It needs no access to files or the network (`caps: []`): you hand it the bytes. It depends only on Blood's own `xml` and `proto`.
+It needs no access to files or the network (`caps: []`): you hand it the bytes and get plain data back. It depends only on Blood's own `xml` and `proto`.
 
 ## Install
 
 ```sh
-blood pkg add https://github.com/Ftoy99/osm_xml --branch master
+blood pkg add github:Ftoy99/osm_xml@v0.1.0
 ```
 
 Needs Blood 0.0.25.
@@ -17,51 +17,59 @@ Needs Blood 0.0.25.
 ## Use
 
 ```blood
-let doc = osm_xml.parse(text, osm_xml.Options {})?
+let doc = osm_xml.parse(text, osm_xml.Options {})?          // or parse_pbf(bytes, ...)
 
 // Everything with a tag.
 for cafe in doc.select("amenity", .Some("cafe")).nodes {
     let name = osm_xml.value_of(cafe.tags, "name") ?? "no name"
 }
 
-// The shape and length of a way.
-let index = doc.index()
-if doc.coordinates(index, doc.ways[0]) is .Some(line) {
-    let metres = osm_xml.length_metres(line)
-}
+// The five nearest shops, whether drawn as a point or as a building.
+let areas = doc.areas()
+let shops = osm_xml.PlaceIndex.new(doc.places(areas, "shop", []))
+let near = shops.nearest(osm_xml.LatLon { lat: 52.5, lon: 13.4 }, 5)
 
-// Roads for cars.
-let found = osm_xml.read_roads(text, osm_xml.RoadOptions {})?
-let road = found.roads[0]          // road.forward, road.backward: lanes; road.speed_forward: m/s
+// The quickest way by bike.
+let net = doc.network(osm_xml.NetworkOptions { mode: .Bicycle })
+let way = net.route_between(osm_xml.LatLon { lat: 52.5, lon: 13.4 }, osm_xml.LatLon { lat: 52.501, lon: 13.4 }, .Time)
 
-// Back to a file.
-let out = osm_xml.write(doc)?
+// Roads for cars, as a simulator or a map renderer needs them.
+let found = doc.roads(osm_xml.RoadOptions {})?
 ```
 
-| Call | Gives |
-|---|---|
-| `parse` | the whole file: nodes, ways, relations, tags, bounds |
-| `Reader` | one element at a time, from chunks of any size, for files you do not want in memory |
-| `parse_pbf`, `PbfReader` | the same two for `.osm.pbf`, with raw or zlib blocks |
-| `Document.index`, `select`, `value_of` | elements by id, elements by tag, the value of a tag |
-| `Document.coordinates`, `bounding_box`, `length_metres`, `Way.is_closed` | geometry |
-| `read_roads`, `Document.roads` | roads with lanes, widths, speeds, turn arrows, bridges, sidewalks and cycleways; signals, signs, crossings, turning circles; turn restrictions; building outlines; and a count of what was not understood |
-| `write` | the text of a `.osm` file |
+A complete program is in [`examples/`](examples/main.blood). Run it in a clone of this repository:
 
-A complete program is in [`examples/`](examples/main.blood): `blood run town.main -- examples/town.osm`.
+```sh
+blood run town.main -- examples/town.osm
+```
+
+## What is in it
+
+| | |
+|---|---|
+| **Read** | `parse` for `.osm`, `parse_pbf` for `.osm.pbf` (raw or zlib blocks). `Reader` and `PbfReader` give one element at a time from chunks of any size, for files you do not want in memory |
+| **Write** | `write` gives `.osm`, `to_geojson` and `Area.geojson` give GeoJSON |
+| **Find** | `Document.index` by id, `select` by tag, `places` with `PlaceIndex` for what is near a point or in a box, `address` and `building` for the usual tags |
+| **Measure** | `coordinates`, `length_metres`, `bounding_box`, and `areas` with holes and islands: `square_metres`, `contains`, `center` |
+| **Roads for cars** | `Document.roads` or `read_roads`: lanes, widths, speeds, turn arrows, bridges, sidewalks and cycleways; signals, signs and crossings; turn restrictions; building outlines; and a count of what was not understood |
+| **Routes** | `Document.network` for cars, bikes or people on foot; `route` and `route_between` by length or time, with turn restrictions; `reachable`, `nearest`, `largest_part`, `stats` |
+| **Change** | `parse_changes` and `write_changes` for `.osc`, `apply`, `changes_between` two documents, `merge`, `cut` to a box, `at_time` for history files |
+
+Every public name has a comment that says what it does and where its limits are.
 
 ## Good to know
 
-- Files are not trusted. Bad input gives an `Error` with a kind, the element's id and the place in the file. Size, nesting and counts are limited; `Options` holds the limits, 256 MiB for one file by default.
-- A tag that cannot be read never stops `read_roads`. It is counted in `skipped`, and the road gets the default of its class. Those defaults are common European values, not measured ones; pass your own in `RoadOptions.classes`.
-- Lengths are on a sphere, within 0.6 % of the true distance.
-- What `write` gives reads back as the same document (but for the coordinates of deleted nodes) if it stays within the reader's limits, which `write` does not check: escaping makes values longer, and a document you built can have more than 1000 tags on one element. Raise `Options` to read such a file.
-- An `&` in a value that is read and starts no XML entity or character reference is an error. A literal tab or line break in a value is read as a space, as XML says.
-- Speeds such as `DE:rural` are read for the countries and road kinds the OpenStreetMap wiki gives a number for. Others are counted as unreadable.
-- User names in a file are not read.
-- Tested only with small invented files and damaged versions of them. No large real extract has been tried yet.
-- Not here yet: writing `.osm.pbf`, areas from relations, routes, GeoJSON. See [ROADMAP.md](ROADMAP.md).
+- **Files are not trusted.** Bad input gives an `Error` with a kind, the element's id and the place in the file. `Options` holds the limits on size, nesting and counts; one file may have 256 MiB by default.
+- **Tags are full of typos.** One that cannot be read never stops `roads`: it is counted in `skipped`, and the road gets the default of its class. The defaults are common European values, not measured ones; pass your own in `RoadOptions.classes`. Speeds such as `DE:rural` are read for the countries the OpenStreetMap wiki gives a number for.
+- **Written files read back as the same document**, but for the coordinates of deleted nodes, if they stay within the reader's limits, which `write` does not check.
+- **Lengths** are on a sphere, within 0.6 % of the true distance.
+- **The 180th meridian:** `cut` and GeoJSON do not split a shape there. An area around a pole is reported, not computed.
+- **User names** in a file are not read.
+- **How far it is tested:** with small invented maps, random ones and damaged files. No large real extract has been tried yet.
+- **Not here:** writing `.osm.pbf`, downloading maps, drawing them. See [ROADMAP.md](ROADMAP.md).
 
-OpenStreetMap data is © OpenStreetMap contributors, under the [ODbL](https://www.openstreetmap.org/copyright). If you use or share it, say so.
+Found a mistake? Open an issue, best with a few lines of `.osm` that show it.
 
-MIT licence.
+## Licence
+
+The code is under the [MIT licence](LICENSE). OpenStreetMap data is © OpenStreetMap contributors, under the [ODbL](https://www.openstreetmap.org/copyright): if you use or share it, say so.
