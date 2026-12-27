@@ -69,7 +69,7 @@ Every public name has a comment that says what it does and where its limits are.
 
 ## How fast
 
-A map of Monaco (`.osm.pbf`, 0.7 MB, 48,636 elements) on a Ryzen 9 7900 that was also doing other work. Each tool ran ten times and the fastest run counts.
+All of Monaco, 48,636 map elements, on a Ryzen 9 7900. Best of ten runs.
 
 | Job | osm_xml | Python | |
 |---|---|---|---|
