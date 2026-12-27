@@ -46,6 +46,7 @@ pub struct Problem {
     pub node: i64
 }
 
+/// What `Document.areas` made, and what it could not make.
 @derive(Eq, Show)
 pub struct Areas {
     pub areas: Vec<Area> = []

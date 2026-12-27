@@ -58,10 +58,12 @@ pub struct Found {
 /// Places sorted by latitude, so that a search looks only at a band around the point. It works
 /// the same at the poles and across the 180th meridian.
 // shortcut: many places on one latitude are all looked at; use a grid if that shows up.
+/// Places sorted for search by position.
 pub struct PlaceIndex {
     priv places: Vec<Place>
 }
 
+/// Takes the places from `Document.places`, or your own.
 pub fn PlaceIndex.new(move places: Vec<Place>) -> PlaceIndex {
     places.sort_by { (a: Place, b: Place) -> Ordering =>
         if a.at.lat < b.at.lat {

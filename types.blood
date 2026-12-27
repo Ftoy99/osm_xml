@@ -1,6 +1,7 @@
 /// The OpenStreetMap data model, the same whatever format a file is stored in.
 namespace osm_xml
 
+/// One `key=value` of an element, such as `highway=residential`.
 @derive(Eq, Show)
 pub struct Tag {
     pub key: str
@@ -31,6 +32,7 @@ pub struct Node {
     pub info: Info = Info {}
 }
 
+/// A line through nodes: a street, a river, or the outline of a building.
 @derive(Eq, Show)
 pub struct Way {
     pub id: i64
@@ -45,6 +47,7 @@ pub struct Way {
 @derive(Copy, Eq, Show)
 pub enum MemberKind { Node, Way, Relation, Other }
 
+/// One entry of a relation.
 @derive(Eq, Show)
 pub struct Member {
     pub role: str
@@ -53,6 +56,7 @@ pub struct Member {
     pub id: i64
 }
 
+/// Elements that belong together, such as the outlines of a lake or the ways of a bus route.
 @derive(Eq, Show)
 pub struct Relation {
     pub id: i64
@@ -62,6 +66,7 @@ pub struct Relation {
     pub info: Info = Info {}
 }
 
+/// A box in degrees.
 @derive(Copy, Eq, Show)
 pub struct Bounds {
     pub min_lat: f64
@@ -81,6 +86,7 @@ pub struct Document {
     pub relations: Vec<Relation> = []
 }
 
+/// A node, way or relation.
 @derive(Eq, Show)
 pub enum Element {
     Node(Node),
@@ -92,6 +98,7 @@ pub enum Element {
 @derive(Copy, Eq, Show)
 pub enum Action { Create, Modify, Delete }
 
+/// One entry of a change file.
 @derive(Eq, Show)
 pub struct Change {
     pub action: Action
@@ -130,6 +137,7 @@ pub struct Options {
     pub max_token_bytes: u64 = 1_048_576
 }
 
+/// What sort of fault an `Error` is.
 @derive(Copy, Eq, Show)
 pub enum ErrorKind {
     /// The bytes are not well-formed in their format, or text is not UTF-8.
@@ -144,6 +152,7 @@ pub enum ErrorKind {
     Limit,
 }
 
+/// Why a file could not be read.
 @derive(Eq, Show)
 pub struct Error {
     pub kind: ErrorKind

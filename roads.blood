@@ -50,6 +50,7 @@ pub fn default_road_classes() -> Vec<RoadClass> {
     ]
 }
 
+/// How `read_roads` and `Document.roads` read a map. The defaults suit most of Europe.
 pub struct RoadOptions {
     pub read: Options = Options {}
     /// Traffic keeps left. The file does not say. It only decides on which side a plain
@@ -70,6 +71,7 @@ pub struct Position {
     pub lon: f64
 }
 
+/// What stands at a node of a road.
 @derive(Copy, Eq, Show)
 pub enum MarkKind { TrafficSignals, Stop, GiveWay, Crossing }
 
@@ -85,6 +87,7 @@ pub struct Mark {
     pub direction: str
 }
 
+/// What runs along a road.
 @derive(Copy, Eq, Show)
 pub enum SideKind { Sidewalk, Cycleway }
 
@@ -153,6 +156,7 @@ pub struct Skipped {
     pub count: u64
 }
 
+/// What `read_roads` and `Document.roads` found.
 pub struct Roads {
     /// Every node of the file that is not deleted, ascending by id, without repeats.
     pub nodes: Vec<Position>

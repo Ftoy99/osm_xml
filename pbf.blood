@@ -33,6 +33,7 @@ pub struct PbfReader {
     priv block: std.VecDeque<PbfBlock>
 }
 
+/// A reader for one file. `push` bytes into it and call `next` until it gives `.Eof`.
 pub fn PbfReader.new(options: Options) -> PbfReader {
     PbfReader {
         opts: options,
