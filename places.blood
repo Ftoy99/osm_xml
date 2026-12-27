@@ -1,0 +1,271 @@
+/// Places picked by tag, found by distance.
+namespace osm_xml
+
+/// A node or area as one point. An area's point is its `center`. `name` is empty without one.
+@derive(Eq, Show)
+pub struct Place {
+    pub kind: MemberKind
+    pub id: i64
+    pub at: LatLon
+    pub name: str
+    pub tags: Vec<Tag>
+}
+
+priv fn wanted(tags: Vec<Tag>, key: str, values: Vec<str>) -> bool {
+    if value_of(tags, key) is .Some(v) {
+        return values.len() == 0 || values.contains(v)
+    }
+    false
+}
+
+/// The nodes, then the areas, that have a tag `key` with any of `values`, or with any value if
+/// `values` is empty. Pass `doc.areas()`; take `Areas {}` for nodes only. Open ways are no
+/// places.
+pub fn Document.places(doc: Document, areas: Areas, key: str, values: Vec<str>) -> Vec<Place> {
+    let index = doc.index()
+    let out: Vec<Place> = []
+    for i in 0..doc.nodes.len() {
+        let lat = doc.nodes[i].lat
+        let lon = doc.nodes[i].lon
+        if doc.nodes[i].deleted || !wanted(doc.nodes[i].tags, key, values) ||
+            !(std.f64.abs(lat) <= 90.0 && std.f64.abs(lon) <= 180.0) ||
+            index.node(doc.nodes[i].id) != Option.Some(i) {
+            continue
+        }
+        out.push(Place {
+            kind: .Node, id: doc.nodes[i].id, at: LatLon { lat, lon },
+            name: value_of(doc.nodes[i].tags, "name") ?? "", tags: doc.nodes[i].tags.clone(),
+        })
+    }
+    for a in areas.areas {
+        if wanted(a.tags, key, values) {
+            out.push(Place {
+                kind: a.kind, id: a.id, at: a.center(), name: value_of(a.tags, "name") ?? "",
+                tags: a.tags.clone(),
+            })
+        }
+    }
+    out
+}
+
+/// A place and how far it is, on a sphere.
+@derive(Eq, Show)
+pub struct Found {
+    pub place: Place
+    pub metres: f64
+}
+
+/// Places sorted by latitude, so that a search looks only at a band around the point. It works
+/// the same at the poles and across the 180th meridian.
+// shortcut: many places on one latitude are all looked at; use a grid if that shows up.
+pub struct PlaceIndex {
+    priv places: Vec<Place>
+}
+
+pub fn PlaceIndex.new(move places: Vec<Place>) -> PlaceIndex {
+    places.sort_by { (a: Place, b: Place) -> Ordering =>
+        if a.at.lat < b.at.lat {
+            Ordering.Less
+        } else if a.at.lat > b.at.lat {
+            Ordering.Greater
+        } else if a.id != b.id {
+            a.id.cmp(b.id)
+        } else {
+            a.at.lon.to_bits().cmp(b.at.lon.to_bits())
+        }
+    }
+    PlaceIndex { places }
+}
+
+/// The first place at latitude `lat` or north of it.
+priv fn PlaceIndex.from_lat(index: PlaceIndex, lat: f64) -> u64 {
+    let low: u64 = 0
+    let high = index.places.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if index.places[middle].at.lat < lat {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    low
+}
+
+priv fn apart(a: LatLon, b: LatLon) -> f64 {
+    let degree = std.f64.PI / 180.0
+    let up = std.f64.sin((b.lat - a.lat) * degree / 2.0)
+    let across = std.f64.sin((b.lon - a.lon) * degree / 2.0)
+    let h = up * up + std.f64.cos(a.lat * degree) * std.f64.cos(b.lat * degree) * across * across
+    2.0 * EARTH_RADIUS * std.f64.asin(std.f64.sqrt(std.f64.min(h, 1.0)))
+}
+
+/// Distance and position of the places within `metres`, nearest first.
+priv fn PlaceIndex.band(index: PlaceIndex, p: LatLon, metres: f64) -> Vec<(f64, u64)> {
+    let out: Vec<(f64, u64)> = []
+    let reach = metres / EARTH_RADIUS * 180.0 / std.f64.PI + 1.0e-9
+    loop (i: u64 = index.from_lat(p.lat - reach)) {
+        if i >= index.places.len() || !(index.places[i].at.lat <= p.lat + reach) {
+            break
+        }
+        let d = apart(p, index.places[i].at)
+        if d <= metres {
+            out.push((d, i))
+        }
+        continue(i + 1)
+    }
+    out.sort_by { (a: (f64, u64), b: (f64, u64)) -> Ordering =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) }
+    }
+    out
+}
+
+priv fn PlaceIndex.found(index: PlaceIndex, hits: Vec<(f64, u64)>, count: u64) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for k in 0..std.num.min(count, hits.len()) {
+        out.push(Found { place: index.places[hits[k].1].clone(), metres: hits[k].0 })
+    }
+    out
+}
+
+/// All places within `metres` of `p`, nearest first.
+pub fn PlaceIndex.within(index: PlaceIndex, p: LatLon, metres: f64) -> Vec<Found> {
+    let hits = index.band(p, metres)
+    index.found(hits, hits.len())
+}
+
+/// The `count` places nearest to `p`, nearest first.
+pub fn PlaceIndex.nearest(index: PlaceIndex, p: LatLon, count: u64) -> Vec<Found> {
+    // Wider and wider until enough are found or the whole globe is covered.
+    let metres = 100.0
+    while true {
+        let hits = index.band(p, metres)
+        if hits.len() >= count || metres > 4.0 * EARTH_RADIUS {
+            return index.found(hits, count)
+        }
+        metres = metres * 4.0
+    }
+    []
+}
+
+/// The places in the box, southernmost first. With `min_lon` greater than `max_lon` the box
+/// goes across the 180th meridian.
+pub fn PlaceIndex.in_box(index: PlaceIndex, b: Bounds) -> Vec<Place> {
+    let out: Vec<Place> = []
+    loop (i: u64 = index.from_lat(b.min_lat)) {
+        if i >= index.places.len() || !(index.places[i].at.lat <= b.max_lat) {
+            break
+        }
+        let x = index.places[i].at.lon
+        let inside = if b.min_lon <= b.max_lon {
+            x >= b.min_lon && x <= b.max_lon
+        } else {
+            x >= b.min_lon || x <= b.max_lon
+        }
+        if inside {
+            out.push(index.places[i].clone())
+        }
+        continue(i + 1)
+    }
+    out
+}
+
+/// The `addr:*` tags; a part that is not tagged is empty.
+@derive(Eq, Show)
+pub struct Address {
+    pub house_number: str
+    pub house_name: str
+    pub unit: str
+    pub street: str
+    pub place: str
+    pub postcode: str
+    pub city: str
+    pub country: str
+}
+
+/// The address in the tags, if any of its parts is there.
+pub fn address(tags: Vec<Tag>) -> Option<Address> {
+    let part = Address {
+        house_number: value_of(tags, "addr:housenumber") ?? "",
+        house_name: value_of(tags, "addr:housename") ?? "",
+        unit: value_of(tags, "addr:unit") ?? "",
+        street: value_of(tags, "addr:street") ?? "",
+        place: value_of(tags, "addr:place") ?? "",
+        postcode: value_of(tags, "addr:postcode") ?? "",
+        city: value_of(tags, "addr:city") ?? "",
+        country: value_of(tags, "addr:country") ?? "",
+    }
+    if part.house_number == "" && part.house_name == "" && part.unit == "" && part.street == "" &&
+        part.place == "" && part.postcode == "" && part.city == "" && part.country == "" {
+        return .None
+    }
+    .Some(part)
+}
+
+/// What a building is tagged with. `kind` is the value of `building`, often just `yes`.
+/// Heights are in metres. Nothing where a tag is missing or cannot be read.
+@derive(Eq, Show)
+pub struct Building {
+    pub kind: str
+    pub height: Option<f64>
+    pub min_height: Option<f64>
+    pub levels: Option<f64>
+}
+
+priv fn amount(text: str) -> Option<f64> {
+    match try std.num.parse_f64(text.trim()) {
+        .Ok(x) => if x >= 0.0 && std.f64.is_finite(x) { .Some(x) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+/// A height: metres, or with `ft`, or feet and inches as in `6'4"`.
+priv fn height_of(text: str) -> Option<f64> {
+    let v = text.trim()
+    if v.contains("'") {
+        let parts = v.split("'")
+        if parts.len() != 2 {
+            return .None
+        }
+        let inches = parts[1].trim()
+        let small = if inches == "" {
+            0.0
+        } else {
+            if !inches.ends_with("\"") {
+                return .None
+            }
+            let .Some(x) = amount(inches[0..inches.len() - 1]) else {
+                return .None
+            }
+            x
+        }
+        let .Some(feet) = amount(parts[0]) else {
+            return .None
+        }
+        return .Some(feet * 0.3048 + small * 0.0254)
+    }
+    if v.ends_with("ft") {
+        let .Some(x) = amount(v[0..v.len() - 2]) else {
+            return .None
+        }
+        return .Some(x * 0.3048)
+    }
+    if v.ends_with("m") {
+        return amount(v[0..v.len() - 1])
+    }
+    amount(v)
+}
+
+/// The building in the tags: there is a `building` tag other than `no`.
+pub fn building(tags: Vec<Tag>) -> Option<Building> {
+    let kind = value_of(tags, "building") ?? "no"
+    if kind == "no" {
+        return .None
+    }
+    .Some(Building {
+        kind,
+        height: height_of(value_of(tags, "height") ?? ""),
+        min_height: height_of(value_of(tags, "min_height") ?? ""),
+        levels: amount(value_of(tags, "building:levels") ?? ""),
+    })
+}

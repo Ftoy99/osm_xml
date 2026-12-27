@@ -1,0 +1,625 @@
+/// Change files (`.osc`), and what they do to a `Document`.
+namespace osm_xml
+
+const WRITTEN_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<osm version=\"0.6\">\n"
+
+/// One `<create>`, `<modify>` or `<delete>` block: the elements between the two tags.
+priv fn block(mut out: Vec<Change>, action: Action, body: str, at: u64, options: Options) fails { Error } {
+    // `parse_changes` has checked `max_bytes`; the wrapped and patched text may be longer.
+    let reader = Reader.new(Options { max_bytes: std.u64.MAX, ..options })
+    let wrapped = "<osm>$body</osm>"
+    let step = try {
+        reader.push(wrapped)?
+        reader.finish()
+        while true {
+            let element = match reader.next()? {
+                .Node(n) => {
+                    let c = n.clone()
+                    if action is .Delete {
+                        c.deleted = true
+                        c.lat = 0.0
+                        c.lon = 0.0
+                    }
+                    Element.Node(move c)
+                },
+                .Way(w) => {
+                    let c = w.clone()
+                    if action is .Delete {
+                        c.deleted = true
+                    }
+                    Element.Way(move c)
+                },
+                .Relation(x) => {
+                    let c = x.clone()
+                    if action is .Delete {
+                        c.deleted = true
+                    }
+                    Element.Relation(move c)
+                },
+                .Bounds(_) => continue,
+                .NeedMore => continue,
+                .Eof => break,
+            }
+            out.push(Change { action, element: move element })
+        }
+    }
+    if step is .Err(e) {
+        let moved = e.clone()
+        // Back from the wrapped text to the file.
+        moved.at = if e.at > 5 { at + e.at - 5 } else { at }
+        fail move moved
+    }
+}
+
+/// Reads the text of a change file (`<osmChange>`), in file order. A deleted element is marked
+/// `deleted` and, if a node, has coordinates 0, whether the file gave them or not. The limits of
+/// `options` apply.
+pub fn parse_changes(text: str, options: Options) -> Vec<Change> fails { Error } {
+    if text.len() > options.max_bytes {
+        fail bad(.Limit, 0, "input larger than max_bytes")
+    }
+    let scanner = xml.Scanner.with_options(.{ max_token_bytes: options.max_token_bytes, max_attributes: options.max_attributes })
+    scanner.push(text)
+    scanner.finish()
+    let out: Vec<Change> = []
+    let depth: u64 = 0
+    let roots: u64 = 0
+    let elements: u64 = 0
+    let action: Action = .Create
+    let block_name = ""
+    let from: u64 = 0
+    // Of a `<delete>` block: the text so far, with `visible="false"` added where the reader
+    // would otherwise ask for coordinates.
+    let patched = ""
+    let copied: u64 = 0
+    while true {
+        let step = try { scanner.next()? } catch {
+            e => fail bad(.Syntax, 0, "$e")
+        }
+        let token = match step {
+            .Token { token } => token,
+            .NeedMore => break,
+            .Eof => break,
+        }
+        let buf = scanner.buffer()
+        match token.kind {
+            .StartTag | .EmptyTag => {
+                let name = utf8(token.qualified(buf))?
+                elements += 1
+                if elements > options.max_elements {
+                    fail bad(.Limit, 0, "more than max_elements elements")
+                }
+                if depth == 0 {
+                    if roots > 0 {
+                        fail bad(.Syntax, 0, "more than one root element")
+                    }
+                    if name != "osmChange" {
+                        fail bad(.Document, 0, "root element is not <osmChange>")
+                    }
+                    roots += 1
+                } else if depth == 1 {
+                    action = if name == "create" { .Create } else if name == "modify" { .Modify } else if name == "delete" { .Delete } else {
+                        fail bad(.Document, 0, "not a create, modify or delete block")
+                    }
+                    block_name = name.clone()
+                    from = token.end
+                    copied = token.end
+                    patched.clear()
+                } else if depth == 2 && action is .Delete && name == "node" && attribute(token, buf, "visible")? is .None
+                    && (attribute(token, buf, "lat")? is .None || attribute(token, buf, "lon")? is .None) {
+                    let close: u64 = if token.kind is .EmptyTag { 2 } else { 1 }
+                    let split = token.end - close
+                    patched.push(text[copied..split])
+                    patched.push(" visible=\"false\"")
+                    copied = split
+                }
+                if token.kind is .StartTag {
+                    depth += 1
+                }
+            },
+            .EndTag => {
+                if depth == 0 {
+                    fail bad(.Syntax, 0, "end tag without a start tag")
+                }
+                depth -= 1
+                if depth < 2 {
+                    let name = utf8(token.qualified(buf))?
+                    let expected = if depth == 0 { "osmChange" } else { block_name }
+                    if name != expected {
+                        fail bad(.Syntax, 0, "end tag does not match")
+                    }
+                }
+                if depth == 1 {
+                    if patched.is_empty() {
+                        block(mut out, action, text[from..token.start], from, options)?
+                    } else {
+                        patched.push(text[copied..token.start])
+                        block(mut out, action, patched, from, options)?
+                    }
+                }
+            },
+            .Text | .Cdata => {
+                if depth == 0 {
+                    let outside = utf8(token.content(buf))?
+                    // A byte order mark may come before everything else.
+                    let mark: u64 = if roots == 0 && outside.starts_with("\u{FEFF}") { 3 } else { 0 }
+                    if !outside[mark..outside.len()].trim().is_empty() {
+                        fail bad(.Syntax, 0, "text outside the root element")
+                    }
+                }
+            },
+            .Comment | .Pi | .Declaration => {},
+        }
+    }
+    if depth != 0 || roots == 0 {
+        fail bad(.Syntax, 0, "file ends inside an element or has none")
+    }
+    out
+}
+
+/// The text of a change file. Neighbouring changes with the same action share a block.
+/// `parse_changes` reads it back as the same list, if every `Delete` element is marked `deleted`
+/// and no other is. A `Delete` is written without coordinates. Fails with `.BadValue` as `write`
+/// does.
+pub fn write_changes(changes: Vec<Change>) -> str fails { Error } {
+    let out = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<osmChange version=\"0.6\">\n"
+    let open = ""
+    for change in changes {
+        let name = match change.action {
+            .Create => "create",
+            .Modify => "modify",
+            .Delete => "delete",
+        }
+        if open != name {
+            if !open.is_empty() {
+                out.push("</$open>\n")
+            }
+            out.push("<$name>\n")
+            open = name.clone()
+        }
+        let one = Document {}
+        match change.element {
+            .Node(n) => {
+                let c = n.clone()
+                c.deleted = c.deleted || change.action is .Delete
+                one.nodes.push(move c)
+            },
+            .Way(w) => {
+                let c = w.clone()
+                c.deleted = c.deleted || change.action is .Delete
+                one.ways.push(move c)
+            },
+            .Relation(x) => {
+                let c = x.clone()
+                c.deleted = c.deleted || change.action is .Delete
+                one.relations.push(move c)
+            },
+        }
+        let text = write(one)?
+        out.push(text[WRITTEN_HEAD.len()..text.len() - "</osm>\n".len()])
+    }
+    if !open.is_empty() {
+        out.push("</$open>\n")
+    }
+    out.push("</osmChange>\n")
+    out
+}
+
+/// What `apply`, `changes_between`, `merge` and `at_time` need of an element.
+priv trait Versioned {
+    fn ident(x: Self) -> i64
+    fn version_of(x: Self) -> i64
+    fn gone(x: Self) -> bool
+    /// As a `Delete` change carries it.
+    fn removed(x: Self) -> Element
+    fn element(x: Self) -> Element
+}
+
+impl Versioned for Node {
+    fn ident(x: Node) -> i64 { x.id }
+    fn version_of(x: Node) -> i64 { x.info.version }
+    fn gone(x: Node) -> bool { x.deleted }
+    fn removed(x: Node) -> Element {
+        let c = x.clone()
+        c.deleted = true
+        c.lat = 0.0
+        c.lon = 0.0
+        Element.Node(move c)
+    }
+    fn element(x: Node) -> Element { .Node(x.clone()) }
+}
+
+impl Versioned for Way {
+    fn ident(x: Way) -> i64 { x.id }
+    fn version_of(x: Way) -> i64 { x.info.version }
+    fn gone(x: Way) -> bool { x.deleted }
+    fn removed(x: Way) -> Element {
+        let c = x.clone()
+        c.deleted = true
+        Element.Way(move c)
+    }
+    fn element(x: Way) -> Element { .Way(x.clone()) }
+}
+
+impl Versioned for Relation {
+    fn ident(x: Relation) -> i64 { x.id }
+    fn version_of(x: Relation) -> i64 { x.info.version }
+    fn gone(x: Relation) -> bool { x.deleted }
+    fn removed(x: Relation) -> Element {
+        let c = x.clone()
+        c.deleted = true
+        Element.Relation(move c)
+    }
+    fn element(x: Relation) -> Element { .Relation(x.clone()) }
+}
+
+/// Puts and deletes of one kind. `edits` holds the element and whether it is deleted.
+priv fn apply_kind<T: Versioned + std.Clone>(mut list: Vec<T>, edits: Vec<(T, bool)>) {
+    if edits.is_empty() {
+        return
+    }
+    // The last edit of each id counts.
+    let order: Vec<(i64, u64)> = []
+    for i in 0..edits.len() {
+        order.push((Versioned.ident(edits[i].0), i))
+    }
+    let sorted = ids_of(move order)
+    let ids: Vec<i64> = []
+    let last: Vec<u64> = []
+    for pair in sorted.list {
+        if !ids.is_empty() && ids[ids.len() - 1] == pair.0 {
+            last[last.len() - 1] = pair.1
+        } else {
+            ids.push(pair.0)
+            last.push(pair.1)
+        }
+    }
+    let done = Vec.filled(ids.len(), false)
+    let out: Vec<T> = Vec.with_capacity(list.len())
+    for x in list {
+        match position_of(ids, Versioned.ident(x)) {
+            .None => out.push(x.clone()),
+            .Some(k) => {
+                if !done[k] && !edits[last[k]].1 {
+                    out.push(edits[last[k]].0.clone())
+                }
+                done[k] = true
+            },
+        }
+    }
+    let added: Vec<u64> = []
+    for k in 0..ids.len() {
+        if !done[k] && !edits[last[k]].1 {
+            added.push(last[k])
+        }
+    }
+    added.sort()
+    for i in added {
+        out.push(edits[i].0.clone())
+    }
+    list = move out
+}
+
+/// Where `id` is in the ascending `ids`.
+priv fn position_of(ids: Vec<i64>, id: i64) -> Option<u64> {
+    let low: u64 = 0
+    let high = ids.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if ids[middle] < id {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low < ids.len() && ids[low] == id { .Some(low) } else { .None }
+}
+
+/// Applies `changes` to `doc` in list order. The rules:
+/// an element is known by its kind and id. `Create` and `Modify` both put the element in: it
+/// replaces the one with that id, or is added at the end of its list if there is none. `Delete`
+/// takes it out; deleting what is not there does nothing. Where changes repeat an id, the last
+/// one wins. Versions are not compared: the list is taken as it is. A changed id is left at most
+/// once in the document; ids no change names are not touched, repeats included. `bounds` stays.
+pub fn Document.apply(mut doc: Document, changes: Vec<Change>) {
+    let nodes: Vec<(Node, bool)> = []
+    let ways: Vec<(Way, bool)> = []
+    let relations: Vec<(Relation, bool)> = []
+    for change in changes {
+        let gone = change.action is .Delete
+        match change.element {
+            .Node(n) => nodes.push((n.clone(), gone)),
+            .Way(w) => ways.push((w.clone(), gone)),
+            .Relation(x) => relations.push((x.clone(), gone)),
+        }
+    }
+    apply_kind(mut doc.nodes, nodes)
+    apply_kind(mut doc.ways, ways)
+    apply_kind(mut doc.relations, relations)
+}
+
+/// One element per id, in the order the ids first appear: the highest version, and of those the
+/// last.
+priv fn latest<T: Versioned + std.Clone>(list: Vec<T>) -> Vec<T> {
+    let keys: Vec<(i64, i64, u64)> = []
+    for i in 0..list.len() {
+        keys.push((Versioned.ident(list[i]), Versioned.version_of(list[i]), i))
+    }
+    keys.sort_by { (a: (i64, i64, u64), b: (i64, i64, u64)) -> Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
+    // (where the id first appears, which element of it)
+    let picked: Vec<(u64, u64)> = []
+    let first: u64 = 0
+    for k in 0..keys.len() {
+        let id = keys[k].0
+        let at = keys[k].2
+        first = if k == 0 || keys[k - 1].0 != id || at < first { at } else { first }
+        if k + 1 == keys.len() || keys[k + 1].0 != id {
+            picked.push((first, at))
+        }
+    }
+    picked.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => a.0.cmp(b.0) }
+    let out: Vec<T> = Vec.with_capacity(picked.len())
+    for p in picked {
+        out.push(list[p.1].clone())
+    }
+    out
+}
+
+/// The elements that are there: the latest of each id, without the deleted ones.
+priv fn present<T: Versioned + std.Clone>(list: Vec<T>) -> Vec<T> {
+    let out: Vec<T> = []
+    for x in latest(list) {
+        if !Versioned.gone(x) {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+/// Sorts the difference of one kind into the three lists.
+priv fn differ<T: Versioned + std.Clone + std.Eq>(
+    before: Vec<T>,
+    after: Vec<T>,
+    mut creates: Vec<Change>,
+    mut modifies: Vec<Change>,
+    mut deletes: Vec<Change>,
+) {
+    let old = present(before)
+    let new = present(after)
+    let order: Vec<(i64, u64)> = []
+    for i in 0..old.len() {
+        order.push((Versioned.ident(old[i]), i))
+    }
+    let old_ids = ids_of(move order)
+    let ids: Vec<i64> = []
+    for pair in old_ids.list {
+        ids.push(pair.0)
+    }
+    let kept = Vec.filled(ids.len(), false)
+    for x in new {
+        match position_of(ids, Versioned.ident(x)) {
+            .None => creates.push(Change { action: .Create, element: Versioned.element(x) }),
+            .Some(k) => {
+                kept[k] = true
+                if old[old_ids.list[k].1] != x {
+                    modifies.push(Change { action: .Modify, element: Versioned.element(x) })
+                }
+            },
+        }
+    }
+    for i in 0..old.len() {
+        if position_of(ids, Versioned.ident(old[i])) is .Some(k) && !kept[k] {
+            deletes.push(Change { action: .Delete, element: Versioned.removed(old[i]) })
+        }
+    }
+}
+
+/// The changes that turn `before` into `after`: after `before.apply(changes)` both hold the same
+/// elements, though maybe in another order. Of a repeated id the highest version counts, and a
+/// deleted element is one that is not there. Any difference in an element, its `info` included,
+/// is a `Modify`. Creates and modifies come nodes first, then ways, then relations; deletes come
+/// after them in the opposite order. `bounds` are not compared.
+pub fn changes_between(before: Document, after: Document) -> Vec<Change> {
+    let creates: Vec<Change> = []
+    let modifies: Vec<Change> = []
+    let relations: Vec<Change> = []
+    let ways: Vec<Change> = []
+    let nodes: Vec<Change> = []
+    differ(before.nodes, after.nodes, mut creates, mut modifies, mut nodes)
+    differ(before.ways, after.ways, mut creates, mut modifies, mut ways)
+    differ(before.relations, after.relations, mut creates, mut modifies, mut relations)
+    for c in modifies {
+        creates.push(c.clone())
+    }
+    for c in relations {
+        creates.push(c.clone())
+    }
+    for c in ways {
+        creates.push(c.clone())
+    }
+    for c in nodes {
+        creates.push(c.clone())
+    }
+    creates
+}
+
+/// Several documents as one, each id once: the highest version, and of equal versions the one
+/// from the later document. An element deleted in the version taken stays, marked `deleted`.
+/// Elements keep the order their ids first appear in. `bounds` is the box round all of them,
+/// and nothing if one document has none.
+pub fn merge(docs: Vec<Document>) -> Document {
+    let nodes: Vec<Node> = []
+    let ways: Vec<Way> = []
+    let relations: Vec<Relation> = []
+    let bounds: Option<Bounds> = .None
+    let all = true
+    for doc in docs {
+        for n in doc.nodes {
+            nodes.push(n.clone())
+        }
+        for w in doc.ways {
+            ways.push(w.clone())
+        }
+        for x in doc.relations {
+            relations.push(x.clone())
+        }
+        if doc.bounds is .Some(b) {
+            let u = bounds ?? b
+            bounds = .Some(Bounds {
+                min_lat: std.f64.min(u.min_lat, b.min_lat), min_lon: std.f64.min(u.min_lon, b.min_lon),
+                max_lat: std.f64.max(u.max_lat, b.max_lat), max_lon: std.f64.max(u.max_lon, b.max_lon),
+            })
+        } else {
+            all = false
+        }
+    }
+    if !all {
+        bounds = .None
+    }
+    Document { bounds, nodes: latest(nodes), ways: latest(ways), relations: latest(relations) }
+}
+
+/// The document as it was at `time`, from a history file, which has every version of every
+/// element: of each id the highest version not newer than `time`, left out if that one is
+/// `deleted`. `time` is written as in the files, `2020-01-31T12:00:00Z`. An element without a
+/// timestamp counts as always there. `bounds` stays.
+pub fn Document.at_time(doc: Document, time: str) -> Document fails { Error } {
+    if !is_timestamp(time) {
+        fail bad(.BadValue, 0, "time is not of the form 2020-01-31T12:00:00Z")
+    }
+    let nodes: Vec<Node> = []
+    for n in doc.nodes {
+        if not_after(n.info.timestamp, time) {
+            nodes.push(n.clone())
+        }
+    }
+    let ways: Vec<Way> = []
+    for w in doc.ways {
+        if not_after(w.info.timestamp, time) {
+            ways.push(w.clone())
+        }
+    }
+    let relations: Vec<Relation> = []
+    for x in doc.relations {
+        if not_after(x.info.timestamp, time) {
+            relations.push(x.clone())
+        }
+    }
+    Document { bounds: doc.bounds, nodes: present(nodes), ways: present(ways), relations: present(relations) }
+}
+
+priv fn is_timestamp(time: str) -> bool {
+    let shape = "0000-00-00T00:00:00Z"
+    if time.len() != shape.len() {
+        return false
+    }
+    for i in 0..shape.len() {
+        let want = shape.byte(i)
+        let got = time.byte(i)
+        if !(if want == '0' { got >= '0' && got <= '9' } else { got == want }) {
+            return false
+        }
+    }
+    true
+}
+
+/// Times of one fixed form sort as text. One of another form is compared as text too.
+priv fn not_after(stamp: str, time: str) -> bool {
+    stamp.cmp(time) != .Greater
+}
+
+/// The part of `doc` in `box`, edges included: the nodes inside; the ways with such a node; the
+/// relations with such a node or way as a member, and the relations those are members of.
+/// Without `complete_ways` a way keeps all its `refs` although the nodes outside are not there;
+/// with it they are added. Members of relations are not added. Deleted elements are left out.
+/// `bounds` becomes `box`. A box across the 180th meridian (`min_lon > max_lon`) holds nothing.
+pub fn Document.cut(doc: Document, box: Bounds, complete_ways: bool) -> Document {
+    let inside: Vec<i64> = []
+    for n in doc.nodes {
+        if !n.deleted && n.lat >= box.min_lat && n.lat <= box.max_lat && n.lon >= box.min_lon && n.lon <= box.max_lon {
+            inside.push(n.id)
+        }
+    }
+    inside.sort()
+    let out = Document { bounds: .Some(box) }
+    let way_ids: Vec<i64> = []
+    // Nodes of the kept ways.
+    let used: Vec<i64> = []
+    for w in doc.ways {
+        if w.deleted || !(std.slice.any(w.refs) { r => position_of(inside, r) is .Some(_) }) {
+            continue
+        }
+        out.ways.push(w.clone())
+        way_ids.push(w.id)
+        if complete_ways {
+            for r in w.refs {
+                used.push(r)
+            }
+        }
+    }
+    used.sort()
+    way_ids.sort()
+    for n in doc.nodes {
+        if !n.deleted && (position_of(inside, n.id) is .Some(_) || position_of(used, n.id) is .Some(_)) {
+            out.nodes.push(n.clone())
+        }
+    }
+
+    // (id of a relation that is a member, position of the relation it is in)
+    let parents: Vec<(i64, u64)> = []
+    let taken = Vec.filled(doc.relations.len(), false)
+    let queue: Vec<u64> = []
+    for i in 0..doc.relations.len() {
+        if doc.relations[i].deleted {
+            continue
+        }
+        for m in doc.relations[i].members {
+            let hit = match m.kind {
+                .Node => position_of(inside, m.id) is .Some(_),
+                .Way => position_of(way_ids, m.id) is .Some(_),
+                .Relation => {
+                    parents.push((m.id, i))
+                    false
+                },
+                .Other => false,
+            }
+            if hit && !taken[i] {
+                taken[i] = true
+                queue.push(i)
+            }
+        }
+    }
+    let by_child = ids_of(move parents)
+    let done: u64 = 0
+    // Each id is followed once, so a history file cannot make this slow.
+    let followed: Vec<i64> = []
+    for x in doc.relations {
+        followed.push(x.id)
+    }
+    followed.sort()
+    let seen = Vec.filled(followed.len(), false)
+    while done < queue.len() {
+        let id = doc.relations[queue[done]].id
+        done += 1
+        if position_of(followed, id) is .Some(k) && !seen[k] {
+            seen[k] = true
+            let at = std.slice.partition_point(by_child.list) { pair => pair.0 < id }
+            while at < by_child.list.len() && by_child.list[at].0 == id {
+                let parent = by_child.list[at].1
+                if !taken[parent] {
+                    taken[parent] = true
+                    queue.push(parent)
+                }
+                at += 1
+            }
+        }
+    }
+    for i in 0..doc.relations.len() {
+        if taken[i] {
+            out.relations.push(doc.relations[i].clone())
+        }
+    }
+    out
+}

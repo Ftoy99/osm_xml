@@ -68,7 +68,7 @@ pub struct Network {
     priv first: Vec<u64>
     priv out: Vec<u64>
     priv rules: Rules
-    priv tree: Tree
+    priv tree: NetTree
     /// The highest speed of an edge, m/s.
     priv top_speed: f64
 }

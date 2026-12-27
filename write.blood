@@ -45,9 +45,12 @@ priv fn tags_out(mut out: std.bytes.Bytes, tags: Vec<Tag>, id: i64) fails { Erro
     }
 }
 
-/// The text of a `.osm` file: bounds, nodes, ways, relations. `parse` reads it back as the same
-/// document, apart from the coordinates of deleted nodes, which are not written. Fails with
-/// `.BadValue` on a coordinate out of range or a character XML cannot hold.
+/// The text of a `.osm` file: bounds, nodes, ways, relations. Fails with `.BadValue` on a
+/// coordinate out of range or a character XML cannot hold. `parse` reads the text back as the
+/// same document, apart from the coordinates of deleted nodes, which are not written, if the
+/// `Options` given to it are wide enough: `write` does not check them. Escaping makes a value
+/// longer (a quote takes 6 bytes), so a long one can pass `max_token_bytes`; more tags than
+/// `max_tags`, or a file over `max_bytes` or `max_elements`, are written too.
 pub fn write(doc: Document) -> str fails { Error } {
     let out = std.bytes.Bytes.new()
     out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<osm version=\"0.6\">\n")

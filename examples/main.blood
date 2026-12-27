@@ -1,0 +1,30 @@
+/// Says what is in an OpenStreetMap file: `blood run town.main -- examples/town.osm`
+namespace town
+
+/// A few lines about the places and roads of a `.osm` file.
+fn describe(text: str) -> str fails { osm_xml.Error } {
+    let doc = osm_xml.parse(text, osm_xml.Options {})?
+    let index = doc.index()
+    let out = "${doc.nodes.len()} nodes, ${doc.ways.len()} ways, ${doc.relations.len()} relations\n"
+    for cafe in doc.select("amenity", .Some("cafe")).nodes {
+        out.push("cafe: ${osm_xml.value_of(cafe.tags, "name") ?? "no name"}\n")
+    }
+    let found = osm_xml.read_roads(text, osm_xml.RoadOptions {})?
+    for road in found.roads {
+        let name = osm_xml.value_of(road.tags, "name") ?? "no name"
+        let lanes = road.forward + road.backward + road.both_ways
+        let speed = std.f64.round(road.speed_forward * 3.6)
+        out.push("$name: ${road.class_name}, $lanes lanes, $speed km/h")
+        if index.way(road.way) is .Some(i) && doc.coordinates(index, doc.ways[i]) is .Some(line) {
+            out.push(", ${std.f64.round(osm_xml.length_metres(line))} m")
+        }
+        out.push("\n")
+    }
+    out
+}
+
+pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, osm_xml.Error } {
+    let args = std.os.args()
+    let path = if args.is_empty() { "examples/town.osm" } else { args[0].clone() }
+    std.sys.Stdio.write_out(describe(std.sys.Fs.read_text(path)?)?)?
+}

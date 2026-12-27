@@ -59,7 +59,7 @@ priv fn net_restrictions(doc: Document, options: NetworkOptions) -> Read {
                 read_restriction(x.id, x.tags, x.members, mut out)
             } else if !(value_of(x.tags, "except") ?? "").contains("bicycle") {
                 // The roads reader reads for cars: hand it what holds for bikes.
-                let kind = value_of(x.tags, "restriction:bicycle") ?? (value_of(x.tags, "restriction") ?? "")
+                let kind = value_of(x.tags, "restriction:bicycle") ?? (value_of(x.tags, "restriction:vehicle") ?? (value_of(x.tags, "restriction") ?? ""))
                 let type_name = value_of(x.tags, "type") ?? ""
                 let tags: Vec<Tag> = [Tag { key: "type", value: type_name }, Tag { key: "restriction", value: kind }]
                 read_restriction(x.id, tags, x.members, mut out)
@@ -679,9 +679,9 @@ pub fn Network.route_between(net: Network, from: LatLon, to: LatLon, by: RouteBy
 // The nearest edge: a tree of boxes over the straight pieces of the edges, ordered so that
 // neighbours in the list are neighbours on the map.
 
-const LEAF: u64 = 16
+const NET_LEAF: u64 = 16
 
-priv struct Tree {
+priv struct NetTree {
     /// (edge, index of the piece's second point).
     pieces: Vec<(u64, u64)>
     /// `levels[0][i]` holds pieces `16 i` to `16 i + 15`, each level above 16 boxes of the one
@@ -711,7 +711,7 @@ priv fn net_box(a: LatLon, b: LatLon) -> Bounds {
     }
 }
 
-priv fn net_tree(edges: Vec<NetworkEdge>, twin: Vec<Option<u64>>) -> Tree {
+priv fn net_tree(edges: Vec<NetworkEdge>, twin: Vec<Option<u64>>) -> NetTree {
     let keyed: Vec<(u64, u64, u64)> = []
     for i in 0..edges.len() {
         // Of a two-way piece one direction is enough.
@@ -738,7 +738,7 @@ priv fn net_tree(edges: Vec<NetworkEdge>, twin: Vec<Option<u64>>) -> Tree {
     while !below.is_empty() {
         let level: Vec<Bounds> = []
         for i in 0..below.len() {
-            if i % LEAF == 0 {
+            if i % NET_LEAF == 0 {
                 level.push(below[i])
             } else {
                 level[level.len() - 1] = net_grow(level[level.len() - 1], below[i])
@@ -750,7 +750,7 @@ priv fn net_tree(edges: Vec<NetworkEdge>, twin: Vec<Option<u64>>) -> Tree {
         }
         below = level
     }
-    Tree { pieces, levels }
+    NetTree { pieces, levels }
 }
 
 /// The point of an edge nearest to `at`, on a flat map around `at`: right for distances of
@@ -776,13 +776,13 @@ pub fn Network.nearest(net: Network, at: LatLon) -> Option<Snap> {
             continue
         }
         if level > 0 {
-            let end = std.num.min((i + 1) * LEAF, net.tree.levels[level - 1].len())
-            for child in i * LEAF..end {
+            let end = std.num.min((i + 1) * NET_LEAF, net.tree.levels[level - 1].len())
+            for child in i * NET_LEAF..end {
                 stack.push((level - 1, child))
             }
             continue
         }
-        for p in i * LEAF..std.num.min((i + 1) * LEAF, net.tree.pieces.len()) {
+        for p in i * NET_LEAF..std.num.min((i + 1) * NET_LEAF, net.tree.pieces.len()) {
             let (edge, k) = net.tree.pieces[p]
             let a = net.edges[edge].points[k - 1]
             let c = net.edges[edge].points[k]

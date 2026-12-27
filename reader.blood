@@ -192,10 +192,10 @@ priv fn Reader.begin(mut r: Reader, token: xml.Token, name: str) fails { Error }
         .Other => return,
         .Bounds => {
             // Only a hint of the file, so a broken one is passed over.
-            let min_lat = number(token, buf, "minlat", 90.0)
-            let min_lon = number(token, buf, "minlon", 180.0)
-            let max_lat = number(token, buf, "maxlat", 90.0)
-            let max_lon = number(token, buf, "maxlon", 180.0)
+            let min_lat = number(token, buf, "minlat", 90.0)?
+            let min_lon = number(token, buf, "minlon", 180.0)?
+            let max_lat = number(token, buf, "maxlat", 90.0)?
+            let max_lon = number(token, buf, "maxlon", 180.0)?
             if min_lat is .Some(a) && min_lon is .Some(b) && max_lat is .Some(c) && max_lon is .Some(d) {
                 r.bounds = Bounds { min_lat: a, min_lon: b, max_lat: c, max_lon: d }
             } else {
@@ -206,12 +206,12 @@ priv fn Reader.begin(mut r: Reader, token: xml.Token, name: str) fails { Error }
         .Node | .Way | .Relation => {},
     }
     r.id = integer(token, buf, "id", 0)?
-    r.deleted = (attribute(token, buf, "visible") ?? "true") == "false"
-        || (attribute(token, buf, "action") ?? "") == "delete"
+    r.deleted = (attribute(token, buf, "visible")? ?? "true") == "false"
+        || (attribute(token, buf, "action")? ?? "") == "delete"
     r.info = Info {
-        version: optional(token, buf, "version"),
-        changeset: optional(token, buf, "changeset"),
-        timestamp: attribute(token, buf, "timestamp") ?? "",
+        version: optional(token, buf, "version")?,
+        changeset: optional(token, buf, "changeset")?,
+        timestamp: attribute(token, buf, "timestamp")? ?? "",
     }
     r.tags.clear()
     r.refs.clear()
@@ -238,9 +238,9 @@ priv fn Reader.part(mut r: Reader, token: xml.Token, name: str) fails { Error } 
     } else if name == "nd" && r.current is .Way {
         r.refs.push(integer(token, buf, "ref", r.id)?)
     } else if name == "member" && r.current is .Relation {
-        let written = attribute(token, buf, "type") ?? ""
+        let written = attribute(token, buf, "type")? ?? ""
         let kind: MemberKind = if written == "node" { .Node } else if written == "way" { .Way } else if written == "relation" { .Relation } else { .Other }
-        r.members.push(Member { role: attribute(token, buf, "role") ?? "", kind, id: integer(token, buf, "ref", r.id)? })
+        r.members.push(Member { role: attribute(token, buf, "role")? ?? "", kind, id: integer(token, buf, "ref", r.id)? })
     }
 }
 
@@ -265,15 +265,54 @@ priv fn utf8(bytes: [u8]) -> str fails { Error } {
     }
 }
 
-priv fn attribute(token: xml.Token, buf: [u8], name: str) -> Option<str> {
-    match token.attr_qualified(buf, name) {
-        .Some(a) => .Some(a.value(buf)),
-        .None => .None,
+/// The value of an attribute as XML defines it: references decoded, and a literal tab or line
+/// break read as one space.
+priv fn attribute(token: xml.Token, buf: [u8], name: str) -> Option<str> fails { Error } {
+    let .Some(a) = token.attr_qualified(buf, name) else {
+        return .None
     }
+    let raw = a.raw_value(buf)
+    let plain = true
+    for i in 0..raw.len {
+        if raw[i] == '&' {
+            reference(raw, i)?
+        } else if raw[i] == '\t' || raw[i] == '\n' || raw[i] == '\r' {
+            plain = false
+        }
+    }
+    if plain {
+        return .Some(xml.decode(raw))
+    }
+    let spaced: Vec<u8> = Vec.with_capacity(raw.len)
+    for i in 0..raw.len {
+        let b = raw[i]
+        // CR LF is one line break.
+        if b == '\r' && i + 1 < raw.len && raw[i + 1] == '\n' {
+            continue
+        }
+        spaced.push(if b == '\t' || b == '\n' || b == '\r' { ' ' } else { b })
+    }
+    .Some(xml.decode(spaced.view_of()))
+}
+
+/// Fails unless the `&` at `at` starts a predefined entity or a reference to an XML character.
+/// `xml.decode` leaves everything else as it is.
+priv fn reference(raw: [u8], at: u64) fails { Error } {
+    let end = at + 1
+    while end < raw.len && raw[end] != ';' && raw[end] != '&' {
+        end += 1
+    }
+    if end < raw.len && raw[end] == ';' {
+        let written = raw[at..end + 1]
+        if xml.decode(written) != utf8(written)? {
+            return
+        }
+    }
+    fail bad(.Syntax, 0, "an & that is no entity or character reference")
 }
 
 priv fn required(token: xml.Token, buf: [u8], name: str, id: i64) -> str fails { Error } {
-    let .Some(v) = attribute(token, buf, name) else {
+    let .Some(v) = attribute(token, buf, name)? else {
         fail bad(.Missing, id, "an element has no $name")
     }
     v.clone()
@@ -287,8 +326,8 @@ priv fn integer(token: xml.Token, buf: [u8], name: str, id: i64) -> i64 fails { 
 }
 
 /// An integer of the edit history: 0 if absent or unreadable.
-priv fn optional(token: xml.Token, buf: [u8], name: str) -> i64 {
-    let .Some(v) = attribute(token, buf, name) else {
+priv fn optional(token: xml.Token, buf: [u8], name: str) -> i64 fails { Error } {
+    let .Some(v) = attribute(token, buf, name)? else {
         return 0
     }
     try { std.num.parse_i64(v)? } catch {
@@ -298,8 +337,8 @@ priv fn optional(token: xml.Token, buf: [u8], name: str) -> i64 {
 }
 
 /// A number no further from 0 than `limit`, or nothing.
-priv fn number(token: xml.Token, buf: [u8], name: str, limit: f64) -> Option<f64> {
-    let .Some(v) = attribute(token, buf, name) else {
+priv fn number(token: xml.Token, buf: [u8], name: str, limit: f64) -> Option<f64> fails { Error } {
+    let .Some(v) = attribute(token, buf, name)? else {
         return .None
     }
     let x = try { std.num.parse_f64(v)? } catch {
@@ -314,7 +353,7 @@ priv fn number(token: xml.Token, buf: [u8], name: str, limit: f64) -> Option<f64
 
 priv fn degrees(token: xml.Token, buf: [u8], name: str, id: i64, limit: f64) -> f64 fails { Error } {
     let _ = required(token, buf, name, id)?
-    let .Some(x) = number(token, buf, name, limit) else {
+    let .Some(x) = number(token, buf, name, limit)? else {
         fail bad(.BadValue, id, "$name is not a number in range")
     }
     x

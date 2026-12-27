@@ -1,0 +1,60 @@
+namespace osm_xml
+
+priv fn at(lon: f64, lat: f64) -> LatLon {
+    LatLon { lat, lon }
+}
+
+test "nodes and ways, exactly as written" {
+    let doc = Document {
+        nodes: [
+            Node { id: 1, lat: 10.5, lon: 20.25, tags: [Tag { key: "name", value: "a\"b\\c\nd\u{1}" }, Tag { key: "name", value: "second" }] },
+            Node { id: 2, lat: 11.0, lon: 21.0 },
+            Node { id: 3, lat: 0.0, lon: 0.0, deleted: true },
+            Node { id: 4, lat: std.f64.NAN, lon: 0.0 },
+        ],
+        ways: [Way { id: 7, refs: [1, 2] }, Way { id: 8, refs: [1, 99] }, Way { id: 9, refs: [1] }, Way { id: 10, refs: [1, 4] }],
+    }
+    let text = to_geojson(doc) { _, _, _ => true }
+    assert text == r#"{"type":"FeatureCollection","features":[{"type":"Feature","id":"node/1","properties":{"name":"a\"b\\c\nd\u0001"},"geometry":{"type":"Point","coordinates":[20.25,10.5]}},{"type":"Feature","id":"node/2","properties":{},"geometry":{"type":"Point","coordinates":[21.0,11.0]}},{"type":"Feature","id":"way/7","properties":{},"geometry":{"type":"LineString","coordinates":[[20.25,10.5],[21.0,11.0]]}}]}"#
+    let only = to_geojson(doc) { kind, id, _ => kind is .Way && id == 7 }
+    assert only.contains("way/7") && !only.contains("node/")
+    assert (to_geojson(Document {}) { _, _, _ => true }) == r#"{"type":"FeatureCollection","features":[]}"#
+}
+
+test "the output is JSON, and no digit is lost" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..100 {
+        let lat = rng.range_f64(-90.0, 90.0)
+        // Small numbers take an exponent.
+        let lon = rng.range_f64(-180.0, 180.0) * (if rng.range_u64(0, 4) == 0 { 0.000000001 } else { 1.0 })
+        let value = ""
+        for _ in 0..rng.range_u64(0, 8) {
+            let pool = ["a", "\"", "\\", "\n", "\t", "\u{0}", "\u{1f}", "é", "\u{2028}", "}"]
+            value.push(pool[rng.range_u64(0, 10)])
+        }
+        let doc = Document { nodes: [Node { id: -3, lat, lon, tags: [Tag { key: value.clone(), value: value.clone() }] }] }
+        let text = to_geojson(doc) { _, _, _ => true }
+        let first = std.json.Cursor.new(text).field("features")?.index(0)?
+        let position = first.field("geometry")?.field("coordinates")?
+        assert position.index(0)?.as_f64()? == lon
+        assert position.index(1)?.as_f64()? == lat
+        assert first.field("properties")?.field(value)?.as_str()? == value
+        assert first.field("id")?.as_str()? == "node/-3"
+    }
+}
+
+test "rings are closed and turned by the right-hand rule" {
+    let clockwise: Vec<LatLon> = [at(0.0, 0.0), at(0.0, 4.0), at(4.0, 4.0), at(4.0, 0.0)]
+    let hole: Vec<LatLon> = [at(1.0, 1.0), at(2.0, 1.0), at(2.0, 2.0), at(1.0, 1.0)]
+    let line: Vec<LatLon> = [at(1.0, 1.0), at(2.0, 2.0), at(3.0, 3.0)]
+    let got = polygon_feature("way/1", [Tag { key: "building", value: "yes" }], [clockwise.clone(), hole.clone(), line.clone()])
+    assert got == .Some(r#"{"type":"Feature","id":"way/1","properties":{"building":"yes"},"geometry":{"type":"Polygon","coordinates":[[[0.0,0.0],[4.0,0.0],[4.0,4.0],[0.0,4.0],[0.0,0.0]],[[1.0,1.0],[2.0,2.0],[2.0,1.0],[1.0,1.0]]]}}"#)
+    // Given the other way round, the hole comes out the same way.
+    let other: Vec<LatLon> = [at(1.0, 1.0), at(2.0, 2.0), at(2.0, 1.0)]
+    assert polygon_feature("way/1", [Tag { key: "building", value: "yes" }], [clockwise.clone(), other]) == got
+    assert polygon_feature("x", [], [line]) == .None
+    assert polygon_feature("x", [], [[at(0.0, 0.0), at(1.0, 0.0)]]) == .None
+    assert polygon_feature("x", [], [[at(0.0, 0.0), at(1.0, 0.0), at(std.f64.INFINITY, 1.0)]]) == .None
+    assert polygon_feature("x", [], [[]]) == .None
+    assert polygon_feature("x", [], []) == .None
+}

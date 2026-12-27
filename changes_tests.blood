@@ -1,0 +1,241 @@
+namespace osm_xml
+
+priv const OSC: str = """
+<?xml version="1.0" encoding="UTF-8"?>
+<osmChange version="0.6">
+  <create><node id="5" lat="1" lon="2" version="1"><tag k="a" v="&lt;/create>"/></node><way id="7"><nd ref="5"/></way></create>
+  <modify/>
+  <delete>
+    <node id="1" version="4"/>
+    <node id="2" lat="3" lon="4"></node>
+    <way id="3"/>
+  </delete>
+  <modify><relation id="9"><member type="way" ref="7" role="r"/></relation></modify>
+</osmChange>
+"""
+
+priv fn changes_of_sample() -> Vec<Change> {
+    [
+        Change { action: .Create, element: .Node(Node { id: 5, lat: 1.0, lon: 2.0, tags: [Tag { key: "a", value: "</create>" }], info: Info { version: 1 } }) },
+        Change { action: .Create, element: .Way(Way { id: 7, refs: [5] }) },
+        Change { action: .Delete, element: .Node(Node { id: 1, lat: 0.0, lon: 0.0, deleted: true, info: Info { version: 4 } }) },
+        Change { action: .Delete, element: .Node(Node { id: 2, lat: 0.0, lon: 0.0, deleted: true }) },
+        Change { action: .Delete, element: .Way(Way { id: 3, refs: [], deleted: true }) },
+        Change { action: .Modify, element: .Relation(Relation { id: 9, members: [Member { role: "r", kind: .Way, id: 7 }] }) },
+    ]
+}
+
+test "reads a change file, and reads back what it writes" {
+    let changes = parse_changes(OSC, Options {})?
+    assert changes == changes_of_sample()
+    assert parse_changes(write_changes(changes)?, Options {})? == changes
+    assert parse_changes(write_changes([])?, Options {})?.is_empty()
+}
+
+priv fn refused(text: str, options: Options) -> str {
+    match try parse_changes(text, options) {
+        .Ok(_) => "accepted",
+        .Err(e) => "${e.kind}",
+    }
+}
+
+test "bad change files are refused" {
+    let all = Options {}
+    assert refused("<osm/>", all) == "ErrorKind.Document"
+    assert refused("<osmChange><remove/></osmChange>", all) == "ErrorKind.Document"
+    assert refused("<osmChange><create></modify></osmChange>", all) == "ErrorKind.Syntax"
+    assert refused("<osmChange><create></node></create></osmChange>", all) == "ErrorKind.Syntax"
+    assert refused("<osmChange><create>", all) == "ErrorKind.Syntax"
+    assert refused("<osmChange></osmChange><osmChange/>", all) == "ErrorKind.Syntax"
+    assert refused("", all) == "ErrorKind.Syntax"
+    assert refused("<osmChange><create><node id=\"1\"/></create></osmChange>", all) == "ErrorKind.Missing"
+    assert refused(OSC, Options { max_elements: 3 }) == "ErrorKind.Limit"
+    assert refused(OSC, Options { max_bytes: 10 }) == "ErrorKind.Limit"
+    let tight = "<osmChange><delete><node id=\"1\"/><node id=\"2\"/></delete></osmChange>"
+    assert refused(tight, Options { max_bytes: tight.len() }) == "accepted"
+    for cut in 0..OSC.len() - 14 {
+        if OSC.is_char_boundary(cut) {
+            assert refused(OSC[0..cut].clone(), all) != "accepted"
+        }
+    }
+}
+
+priv fn point(id: i64, lat: f64) -> Node {
+    Node { id, lat, lon: 0.0 }
+}
+
+test "apply: order, repeats, and deleting what is not there" {
+    let doc = Document { nodes: [point(1, 1.0), point(2, 2.0), point(1, 3.0), point(3, 3.0)] }
+    doc.apply([
+        Change { action: .Create, element: .Node(point(4, 4.0)) },
+        Change { action: .Delete, element: .Node(point(99, 0.0)) },
+        Change { action: .Modify, element: .Node(point(1, 8.0)) },
+        Change { action: .Delete, element: .Node(point(2, 0.0)) },
+        Change { action: .Create, element: .Node(point(5, 5.0)) },
+        Change { action: .Delete, element: .Node(point(5, 0.0)) },
+        Change { action: .Modify, element: .Node(point(4, 9.0)) },
+        Change { action: .Delete, element: .Way(Way { id: 3, refs: [] }) },
+    ])
+    assert doc.nodes == [point(1, 8.0), point(3, 3.0), point(4, 9.0)]
+    assert doc.ways.is_empty()
+}
+
+test "a Delete is written without coordinates, marked or not" {
+    let text = write_changes([Change { action: .Delete, element: .Node(point(1, 7.0)) }])?
+    assert !text.contains("lat=") && text.contains("visible=\"false\"")
+    assert parse_changes(text, Options {})? == [Change { action: .Delete, element: .Node(Node { id: 1, lat: 0.0, lon: 0.0, deleted: true }) }]
+}
+
+/// Few ids and values, so that they repeat and overlap.
+priv fn random_document(mut rng: std.rand.Rng) -> Document {
+    let doc = Document {}
+    for _ in 0..rng.range_u64(0, 8) {
+        let version = rng.range_u64(0, 3).to_i64()
+        doc.nodes.push(Node {
+            id: rng.range_u64(0, 6).to_i64(), lat: rng.range_u64(0, 3).to_f64(), lon: 0.0,
+            deleted: rng.range_u64(0, 6) == 0, info: Info { version },
+        })
+    }
+    for _ in 0..rng.range_u64(0, 4) {
+        doc.ways.push(Way { id: rng.range_u64(0, 4).to_i64(), refs: [rng.range_u64(0, 3).to_i64()] })
+    }
+    for _ in 0..rng.range_u64(0, 3) {
+        let id = rng.range_u64(0, 3).to_i64()
+        doc.relations.push(Relation { id, members: [Member { role: "", kind: .Node, id: rng.range_u64(0, 3).to_i64() }] })
+    }
+    doc
+}
+
+/// Whether the two hold the same elements that are there.
+priv fn same_elements(a: Document, b: Document) -> bool {
+    changes_between(a, b).is_empty() && changes_between(b, a).is_empty()
+}
+
+/// The node of that id that is there, found the slow way.
+priv fn current_node(doc: Document, id: i64) -> Option<Node> {
+    let best: Option<Node> = .None
+    for n in doc.nodes {
+        if n.id == id && n.info.version >= (if best is .Some(b) { b.info.version } else { 0 }) {
+            best = .Some(n.clone())
+        }
+    }
+    if best is .Some(b) && b.deleted { .None } else { best }
+}
+
+priv fn last_way(doc: Document, id: i64) -> Option<Way> {
+    let best: Option<Way> = .None
+    for w in doc.ways {
+        if w.id == id {
+            best = .Some(w.clone())
+        }
+    }
+    best
+}
+
+priv fn last_relation(doc: Document, id: i64) -> Option<Relation> {
+    let best: Option<Relation> = .None
+    for x in doc.relations {
+        if x.id == id {
+            best = .Some(x.clone())
+        }
+    }
+    best
+}
+
+test "applying the difference of two documents to the first gives the second" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let a = random_document(mut rng)
+        let b = random_document(mut rng)
+        let changes = changes_between(a, b)
+        let out = a.clone()
+        out.apply(changes)
+        for i in 0..6 {
+            let id = i.to_i64()
+            assert current_node(out, id) == current_node(b, id)
+            assert last_way(out, id) == last_way(b, id)
+            assert last_relation(out, id) == last_relation(b, id)
+        }
+        // And through the text of a change file.
+        let again = a.clone()
+        again.apply(parse_changes(write_changes(changes)?, Options {})?)
+        assert changes_between(again, b).is_empty()
+    }
+}
+
+test "the difference of equal documents is empty, and its order is safe" {
+    let doc = Document { nodes: [point(1, 1.0)], ways: [Way { id: 2, refs: [1] }] }
+    assert changes_between(doc, doc).is_empty()
+    assert changes_between(Document {}, doc) == [
+        Change { action: .Create, element: .Node(point(1, 1.0)) },
+        Change { action: .Create, element: .Way(Way { id: 2, refs: [1] }) },
+    ]
+    assert changes_between(doc, Document {}) == [
+        Change { action: .Delete, element: .Way(Way { id: 2, refs: [1], deleted: true }) },
+        Change { action: .Delete, element: .Node(Node { id: 1, lat: 0.0, lon: 0.0, deleted: true }) },
+    ]
+}
+
+priv fn versioned(id: i64, lat: f64, version: i64) -> Node {
+    Node { id, lat, lon: 0.0, info: Info { version } }
+}
+
+test "merge takes each id once" {
+    let box = Bounds { min_lat: 0.0, min_lon: 0.0, max_lat: 1.0, max_lon: 1.0 }
+    let a = Document { bounds: .Some(box), nodes: [versioned(2, 1.0, 3), versioned(1, 1.0, 1)] }
+    let b = Document { bounds: .Some(Bounds { min_lat: -1.0, min_lon: 0.5, max_lat: 0.5, max_lon: 2.0 }), nodes: [versioned(1, 2.0, 1), versioned(2, 2.0, 2), versioned(3, 2.0, 0)] }
+    let m = merge([a.clone(), b.clone()])
+    assert m.nodes == [versioned(2, 1.0, 3), versioned(1, 2.0, 1), versioned(3, 2.0, 0)]
+    assert m.bounds == .Some(Bounds { min_lat: -1.0, min_lon: 0.0, max_lat: 1.0, max_lon: 2.0 })
+    assert merge([a.clone(), Document {}]).bounds == .None
+    assert merge([]) == Document {}
+}
+
+priv fn stamped(id: i64, lat: f64, version: i64, timestamp: str, deleted: bool) -> Node {
+    Node { id, lat, lon: 0.0, deleted, info: Info { version, timestamp: timestamp.clone() } }
+}
+
+test "a history at a time" {
+    let t1 = "2020-01-01T00:00:00Z"
+    let t2 = "2020-06-01T00:00:00Z"
+    let t3 = "2021-01-01T00:00:00Z"
+    let doc = Document { nodes: [stamped(1, 1.0, 1, t1, false), stamped(1, 2.0, 2, t2, false), stamped(1, 0.0, 3, t3, true), stamped(2, 5.0, 1, t3, false)] }
+    assert doc.at_time("2019-01-01T00:00:00Z")?.nodes.is_empty()
+    assert doc.at_time(t1)?.nodes == [stamped(1, 1.0, 1, t1, false)]
+    assert doc.at_time("2020-12-31T23:59:59Z")?.nodes == [stamped(1, 2.0, 2, t2, false)]
+    assert doc.at_time(t3)?.nodes == [stamped(2, 5.0, 1, t3, false)]
+    for wrong in ["", "2020-01-01", "2020-01-01 00:00:00Z", "2020-01-01T00:00:00+00", "yyyy-01-01T00:00:00Z"] {
+        let got = try doc.at_time(wrong)
+        assert got is .Err(e) && e.kind is .BadValue
+    }
+}
+
+priv fn placed(id: i64, lat: f64, lon: f64) -> Node {
+    Node { id, lat, lon }
+}
+
+priv fn related(id: i64, kind: MemberKind, member: i64) -> Relation {
+    Relation { id, members: [Member { role: "", kind, id: member }] }
+}
+
+test "cut to a box, with and without complete ways" {
+    let doc = Document {
+        nodes: [placed(1, 0.0, 0.0), placed(2, 1.0, 1.0), placed(3, 2.0, 2.0), placed(4, 0.5, 3.0), Node { id: 5, lat: 0.0, lon: 0.0, deleted: true }],
+        ways: [Way { id: 10, refs: [2, 3] }, Way { id: 11, refs: [3, 4] }],
+        relations: [
+            related(20, .Relation, 21), related(21, .Way, 10), related(22, .Way, 11), related(23, .Node, 1),
+            related(24, .Relation, 20), related(25, .Node, 3), related(26, .Relation, 26),
+        ],
+    }
+    let box = Bounds { min_lat: 0.0, min_lon: 0.0, max_lat: 1.0, max_lon: 1.0 }
+    let simple = doc.cut(box, false)
+    assert simple.nodes == [placed(1, 0.0, 0.0), placed(2, 1.0, 1.0)]
+    assert simple.ways == [Way { id: 10, refs: [2, 3] }]
+    assert simple.relations == [related(20, .Relation, 21), related(21, .Way, 10), related(23, .Node, 1), related(24, .Relation, 20)]
+    assert simple.bounds == .Some(box)
+    let complete = doc.cut(box, true)
+    assert complete.nodes == [placed(1, 0.0, 0.0), placed(2, 1.0, 1.0), placed(3, 2.0, 2.0)]
+    assert complete.ways == simple.ways && complete.relations == simple.relations
+    let nothing = doc.cut(Bounds { min_lat: std.f64.NAN, min_lon: 0.0, max_lat: 1.0, max_lon: 1.0 }, true)
+    assert nothing.nodes.is_empty() && nothing.ways.is_empty() && nothing.relations.is_empty()
+}

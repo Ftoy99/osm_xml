@@ -178,6 +178,14 @@ test "an error stays and says where" {
     assert again == first
 }
 
+test "references and white space in a value" {
+    for wrong in ["&nbsp;", "a & b", "&amp", "&;", "&#0;", "&#xD800;", "&#;", "&&amp;"] {
+        expect("<osm><way id=\"6\"><tag k=\"a\" v=\"$wrong\"/></way></osm>", "Syntax 0")
+    }
+    let file = "<osm><way id=\"6\"><tag k=\"a\" v=\"&amp;&lt;&gt;&quot;&apos;&#38;&#x41;|x\ny\r\nz\tw\rv|&#10;&#13;&#9;\"/></way></osm>"
+    assert parse(file, Options {})?.ways[0].tags[0].value == "&<>\"'&A|x y z w v|\n\r\t"
+}
+
 /// Cut, overwritten and spliced copies of the sample are read or give an error, never a trap.
 test "damaged input does not trap" {
     verify.property(seed: 1, trials: 300) { mut t =>
