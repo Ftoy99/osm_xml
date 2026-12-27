@@ -36,6 +36,7 @@ pub struct Index {
     priv relations: Ids
 }
 
+/// Looks through the document once. Make a new one after changing it.
 pub fn Document.index(doc: Document) -> Index {
     let nodes: Vec<(i64, u64)> = []
     for i in 0..doc.nodes.len() {
@@ -52,14 +53,17 @@ pub fn Document.index(doc: Document) -> Index {
     Index { nodes: ids_of(move nodes), ways: ids_of(move ways), relations: ids_of(move relations) }
 }
 
+/// The position in `Document.nodes` of the node with this id.
 pub fn Index.node(index: Index, id: i64) -> Option<u64> {
     index.nodes.find(id)
 }
 
+/// The position in `Document.ways` of the way with this id.
 pub fn Index.way(index: Index, id: i64) -> Option<u64> {
     index.ways.find(id)
 }
 
+/// The position in `Document.relations` of the relation with this id.
 pub fn Index.relation(index: Index, id: i64) -> Option<u64> {
     index.relations.find(id)
 }
@@ -101,6 +105,7 @@ pub fn Document.select(doc: Document, key: str, value: Option<str>) -> Document 
     out
 }
 
+/// A place on the Earth, in degrees (WGS84).
 @derive(Copy, Eq, Show)
 pub struct LatLon {
     pub lat: f64

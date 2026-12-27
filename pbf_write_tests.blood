@@ -1,0 +1,128 @@
+namespace osm_xml
+
+priv fn pbf_write_word(mut t: std.Tape) -> str {
+    let words: Vec<str> = ["", "a", "name", "highway", "Λεμεσός", "a b", "<&\"'>", "role"]
+    words[t.pick(words.len())].clone()
+}
+
+priv fn pbf_write_number(mut t: std.Tape) -> i64 {
+    if t.pick(10) == 0 {
+        if t.pick(2) == 0 { std.i64.MIN } else { std.i64.MAX }
+    } else {
+        t.pick(2001).cast_signed() - 1000
+    }
+}
+
+priv fn pbf_write_random_tags(mut t: std.Tape) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    for _ in 0..t.pick(4) {
+        out.push(Tag { key: pbf_write_word(mut t), value: pbf_write_word(mut t) })
+    }
+    out
+}
+
+priv fn pbf_write_random_info(mut t: std.Tape) -> Info {
+    if t.pick(2) == 0 {
+        return Info {}
+    }
+    let times: Vec<str> = ["", "2020-01-31T12:00:00Z", "1969-12-31T23:59:59Z", "2000-02-29T00:00:01Z"]
+    Info { version: t.pick(5).cast_signed(), changeset: pbf_write_number(mut t), timestamp: times[t.pick(times.len())].clone() }
+}
+
+/// Coordinates on the 100 nanodegree grid, or now and then on the finest one.
+priv fn pbf_write_degrees(mut t: std.Tape, limit: i64) -> f64 {
+    let unit: i64 = if t.pick(5) == 0 { 1 } else { 100 }
+    let span = limit * 1_000_000_000 / unit
+    pbf_degrees((t.uint_span(0, (2 * span).cast_unsigned()).cast_signed() - span) * unit)
+}
+
+priv fn pbf_write_random(mut t: std.Tape) -> Document {
+    let doc = Document {}
+    if t.pick(2) == 0 {
+        doc.bounds = .Some(Bounds {
+            min_lat: pbf_write_degrees(mut t, 90), min_lon: pbf_write_degrees(mut t, 180),
+            max_lat: pbf_write_degrees(mut t, 90), max_lon: pbf_write_degrees(mut t, 180),
+        })
+    }
+    for _ in 0..t.pick(6) {
+        let deleted = t.pick(5) == 0
+        doc.nodes.push(Node {
+            id: pbf_write_number(mut t),
+            lat: if deleted { 0.0 } else { pbf_write_degrees(mut t, 90) },
+            lon: if deleted { 0.0 } else { pbf_write_degrees(mut t, 180) },
+            deleted,
+            tags: pbf_write_random_tags(mut t),
+            info: pbf_write_random_info(mut t),
+        })
+    }
+    for _ in 0..t.pick(4) {
+        let refs: Vec<i64> = []
+        for _ in 0..t.pick(5) {
+            refs.push(pbf_write_number(mut t))
+        }
+        doc.ways.push(Way {
+            id: pbf_write_number(mut t), refs, deleted: t.pick(5) == 0,
+            tags: pbf_write_random_tags(mut t), info: pbf_write_random_info(mut t),
+        })
+    }
+    for _ in 0..t.pick(4) {
+        let members: Vec<Member> = []
+        for _ in 0..t.pick(4) {
+            let kinds: Vec<MemberKind> = [.Node, .Way, .Relation]
+            members.push(Member { role: pbf_write_word(mut t), kind: kinds[t.pick(3)], id: pbf_write_number(mut t) })
+        }
+        doc.relations.push(Relation {
+            id: pbf_write_number(mut t), members, deleted: t.pick(5) == 0,
+            tags: pbf_write_random_tags(mut t), info: pbf_write_random_info(mut t),
+        })
+    }
+    doc
+}
+
+test "what is written as PBF reads back the same" {
+    verify.property(seed: 11, trials: 400) { mut t =>
+        let doc = pbf_write_random(mut t)
+        parse_pbf(write_pbf(doc)?, Options {})? == doc
+    }
+}
+
+test "splits into blocks of 8000" {
+    let doc = Document {}
+    for i in 0..17_000 {
+        doc.nodes.push(Node { id: i.cast_signed(), lat: 1.5, lon: -2.5 })
+    }
+    for i in 0..8001 {
+        doc.ways.push(Way { id: i.cast_signed(), refs: [1, 2] })
+    }
+    assert parse_pbf(write_pbf(doc)?, Options {})? == doc
+}
+
+test "claims sorting and history only when true" {
+    let sorted = Document { nodes: [Node { id: -1, lat: 0.0, lon: 0.0 }, Node { id: 2, lat: 0.0, lon: 0.0 }] }
+    let header = pbf_write_header(sorted)?
+    assert pbf_write_has(header, "Sort.Type_then_ID") && !pbf_write_has(header, "HistoricalInformation")
+    let mixed = Document { ways: [Way { id: 2, refs: [] }, Way { id: 2, refs: [], deleted: true }] }
+    let other = pbf_write_header(mixed)?
+    assert !pbf_write_has(other, "Sort.Type_then_ID") && pbf_write_has(other, "HistoricalInformation")
+}
+
+priv fn pbf_write_has(bytes: Vec<u8>, word: str) -> bool {
+    std.bytes.find(bytes, 0, bytes.len(), word) < bytes.len()
+}
+
+priv fn pbf_write_refused(doc: Document) -> bool {
+    match try write_pbf(doc) {
+        .Ok(_) => false,
+        .Err(e) => e.kind is .BadValue,
+    }
+}
+
+test "refuses what the format cannot hold" {
+    for time in ["2020-01-31T12:00:00+00:00", "2020-02-30T12:00:00Z", "1970-01-01T00:00:00Z", "yesterday"] {
+        assert pbf_write_refused(Document { nodes: [Node { id: 1, lat: 0.0, lon: 0.0, info: Info { timestamp: time.clone() } }] })
+    }
+    assert pbf_write_refused(Document { nodes: [Node { id: 1, lat: 90.5, lon: 0.0 }] })
+    assert pbf_write_refused(Document { nodes: [Node { id: 1, lat: 0.0, lon: std.f64.NAN }] })
+    assert pbf_write_refused(Document { ways: [Way { id: 1, refs: [], info: Info { version: -1 } }] })
+    assert pbf_write_refused(Document { relations: [Relation { id: 1, members: [Member { role: "", kind: .Other, id: 2 }] }] })
+}

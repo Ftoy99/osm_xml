@@ -4,17 +4,17 @@
     uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
         python benchmark/compare.py build/bench MAP.osm.pbf [MAP.osm]
 
-Every run is a process of its own; the median of RUNS counts. For osm_xml the time is that of the
+Every run is a process of its own. The tools take turns and the fastest of RUNS counts, so that
+other work on the machine disturbs the result least. For osm_xml the time is that of the
 whole process. For Python it starts after the imports, which favours Python.
 """
 import json
 import re
-import statistics
 import subprocess
 import sys
 import time
 
-RUNS = 7
+RUNS = 10
 
 
 def osmium_read(path):
@@ -112,7 +112,7 @@ def report(name, runs, base):
     if isinstance(runs[0], str):
         print(f"  {name:8} failed: {runs[0]}")
         return base
-    seconds = statistics.median(r[0] for r in runs)
+    seconds = min(r[0] for r in runs)
     print(f"  {name:8} {seconds * 1000:7.0f} ms  {max(r[1] for r in runs):5.0f} MB  {seconds / (base or seconds):5.1f}x  {runs[0][2]}")
     return base or seconds
 
@@ -124,10 +124,15 @@ def main():
     for path in files:
         for job, tools in JOBS.items():
             print(f"{job} {path.split('/')[-1]}")
-            base = report("osm_xml", [ours(binary, job, path) for _ in range(RUNS)], None)
-            for tool in tools:
-                if not (tool == "pyrosm" and not path.endswith(".pbf")):
-                    report(tool, [python(job, tool, path) for _ in range(RUNS)], base)
+            names = [t for t in tools if t != "pyrosm" or path.endswith(".pbf")]
+            runs = {name: [] for name in ["osm_xml", *names]}
+            for _ in range(RUNS):
+                runs["osm_xml"].append(ours(binary, job, path))
+                for name in names:
+                    runs[name].append(python(job, name, path))
+            base = None
+            for name in runs:
+                base = report(name, runs[name], base)
 
 
 if __name__ == "__main__":

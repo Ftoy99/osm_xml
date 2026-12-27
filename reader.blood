@@ -25,6 +25,7 @@ pub struct Reader {
     priv members: Vec<Member>
 }
 
+/// A reader for one file. `push` bytes into it and call `next` until it gives `.Eof`.
 pub fn Reader.new(options: Options) -> Reader {
     Reader {
         opts: options,
