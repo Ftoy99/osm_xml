@@ -7,65 +7,104 @@
 
 **OpenStreetMap in [Blood](https://blood-lang.org). Reads a map 16× faster than `osmium` in Python, and builds its street network 38× faster than OSMnx.**
 
-Read and write map files, find places, measure areas, plan routes, and get the roads with their lanes, speeds and signs.
+Read and write map files, find places, measure areas, plan routes, check opening hours, and get the roads with their lanes, speeds and signs. No access to files or network (`caps: []`): you hand it bytes and get plain data back. Its only dependencies are Blood's own `xml` and `proto`.
 
-It needs no access to files or the network (`caps: []`): you hand it the bytes and get plain data back. It depends only on Blood's own `xml` and `proto`.
+[Start](#start) · [Recipes](#recipes) · [What is in it](#what-is-in-it) · [How fast](#how-fast) · [Good to know](#good-to-know) · [Roadmap](docs/ROADMAP.md)
 
-## Install
+## Start
 
 ```sh
 blood pkg add github:Ftoy99/osm_xml@v0.1.0
 ```
 
-Needs Blood 0.0.25.
-
-Why not just `osm`? That name is left free in case Blood gets an official package for it. This one is made by the community and does more than XML, despite its name.
-
-## Use
+It needs Blood 0.0.25. Then get a map, for example [Monaco from Geofabrik](https://download.geofabrik.de/europe/monaco.html), and put this into `main.blood` of a project named `app`:
 
 ```blood
-let doc = osm_xml.parse(text, osm_xml.Options {})?          // or parse_pbf(bytes, ...)
+namespace app
 
-// Everything with a tag.
-for cafe in doc.select("amenity", .Some("cafe")).nodes {
-    let name = osm_xml.value_of(cafe.tags, "name") ?? "no name"
+pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, osm_xml.Error } {
+    let doc = osm_xml.parse_pbf(std.sys.Fs.read("monaco-latest.osm.pbf")?, osm_xml.Options {})?
+    let casino = osm_xml.LatLon { lat: 43.7392, lon: 7.4283 }
+    let palace = osm_xml.LatLon { lat: 43.7314, lon: 7.4202 }
+
+    // The three cafés nearest to the casino.
+    let cafes = osm_xml.PlaceIndex.new(doc.places(doc.areas(), "amenity", ["cafe"]))
+    for found in cafes.nearest(casino, 3) {
+        std.sys.Stdio.write_out("${found.place.name}: ${std.f64.round(found.metres)} m\n")?
+    }
+
+    // The way to the palace, on foot.
+    let streets = doc.network(osm_xml.NetworkOptions { mode: .Foot })
+    if streets.route_between(casino, palace, .Time) is .Some(way) {
+        std.sys.Stdio.write_out("Palace: ${std.f64.round(way.length)} m, ${std.f64.round(way.time / 60.0)} min\n")?
+    }
 }
-
-// The five nearest shops, whether drawn as a point or as a building.
-let areas = doc.areas()
-let shops = osm_xml.PlaceIndex.new(doc.places(areas, "shop", []))
-let near = shops.nearest(osm_xml.LatLon { lat: 52.5, lon: 13.4 }, 5)
-
-// The quickest way by bike.
-let net = doc.network(osm_xml.NetworkOptions { mode: .Bicycle })
-let way = net.route_between(osm_xml.LatLon { lat: 52.5, lon: 13.4 }, osm_xml.LatLon { lat: 52.501, lon: 13.4 }, .Time)
-
-// Roads for cars, as a simulator or a map renderer needs them.
-let found = doc.roads(osm_xml.RoadOptions {})?
 ```
 
-A complete program is in [`examples/`](examples/main.blood). Run it in a clone of this repository:
+```console
+$ blood run
+Café de Paris: 56.0 m
+Veuve Clicquot Lounge Solaire: 182.0 m
+Le Palace Café: 285.0 m
+Palace: 1709.0 m, 22.0 min
+```
 
-```sh
-blood run town.main -- examples/town.osm
+Without a map at hand, clone this repository and run the [example](examples/main.blood), which brings an invented one: `blood run town.main -- examples/town.osm`.
+
+## Recipes
+
+Roads for cars, with lanes, speeds, signs and turn restrictions:
+
+```blood
+let found = doc.roads(osm_xml.RoadOptions {})?
+for road in found.roads {
+    let lanes = road.forward + road.backward + road.both_ways
+    let kmh = road.speed_forward * 3.6
+}
+```
+
+Is it open on Monday, 4 January 2027, at 12:30?
+
+```blood
+let hours = osm_xml.OpeningHours.parse("Mo-Fr 09:00-12:00,14:00-18:00; PH off")?
+let when = osm_xml.LocalTime { year: 2027, month: 1, day: 4, hour: 12, minute: 30 }
+let state = hours.state(when, osm_xml.Holidays {})       // .Some(.Closed)
+```
+
+Every park as a shape for a web map:
+
+```blood
+let shapes: Vec<str> = []
+for area in doc.areas().areas {
+    if osm_xml.value_of(area.tags, "leisure") == .Some("park") && area.geojson() is .Some(shape) {
+        shapes.push(shape)
+    }
+}
+let geojson = osm_xml.feature_collection(shapes)
+```
+
+Only the buildings, with the nodes they need, as a new file:
+
+```blood
+let buildings = doc.filter({ _, _, tags => osm_xml.value_of(tags, "building") is .Some(_) }, true)
+let bytes = osm_xml.write_pbf(buildings)?
 ```
 
 ## What is in it
 
-| | |
+| To | Use |
 |---|---|
-| **Read** | `parse` for `.osm`, `parse_pbf` for `.osm.pbf` (raw or zlib blocks). `Reader` and `PbfReader` give one element at a time from chunks of any size, for files you do not want in memory |
-| **Write** | `write` gives `.osm`, `write_pbf` gives `.osm.pbf`, `to_geojson` and `Area.geojson` give GeoJSON |
-| **Find** | `Document.index` by id, `select` by tag, `places` with `PlaceIndex` for what is near a point or in a box, `address` and `building` for the usual tags |
-| **Measure** | `coordinates`, `length_metres`, `bounding_box`, and `areas` with holes and islands: `square_metres`, `contains`, `center` |
-| **Roads for cars** | `Document.roads` or `read_roads`: lanes, widths, speeds, turn arrows, bridges, sidewalks and cycleways; signals, signs and crossings; turn restrictions; building outlines; and a count of what was not understood |
-| **Routes** | `Document.network` for cars, bikes or people on foot; `route` and `route_between` by length or time, with turn restrictions; `routes` for several to choose from, `table` from many to many, `reachable`, `nearest`, `largest_part`, `stats`, `bearing`, and `graphml` for other tools |
-| **Opening hours** | `OpeningHours.parse`, then `state` (open at this local time?) and `next_change`. What it does not know, such as sunrise or a year, it says so instead of guessing |
-| **Public transport** | `Document.transit`: lines with their number, operator and colour, stops in order, and shape |
-| **Sort out** | `filter` and `with_ids` with everything they refer to, `cut` to a box, `cut_polygon`, `cut_area`, `parents`, `missing_refs`, `sort`, `renumber`, `tag_counts`, `summary` |
-| **Change** | `parse_changes` and `write_changes` for `.osc`, `apply`, `changes_between` two documents, `merge`, `at_time` for history files |
+| **Read** | `parse` for `.osm`, `parse_pbf` for `.osm.pbf`; `Reader` and `PbfReader` for one element at a time, from files you do not want in memory |
+| **Write** | `write` for `.osm`, `write_pbf` for `.osm.pbf`, `to_geojson` and `Area.geojson` |
+| **Find** | `select`, `value_of`, `index`; `places` with `PlaceIndex`; `address`, `building` |
+| **Measure** | `areas` with holes and islands: `square_metres`, `contains`, `center`; `coordinates`, `length_metres`, `bounding_box` |
+| **Drive** | `roads`: lanes, widths, speeds, turn arrows, bridges, sidewalks, cycleways, signals, signs, crossings, turn restrictions |
+| **Route** | `network` for cars, bikes or people on foot; `route_between`, `routes`, `table`, `reachable`, `nearest`; `stats`, `largest_part`, `bearing`, `graphml` |
+| **Visit** | `OpeningHours`: `state`, `next_change`; `transit`: bus, tram and train lines with stops and shape |
+| **Cut and tidy** | `filter`, `with_ids`, `cut`, `cut_polygon`, `cut_area`, `parents`, `missing_refs`, `sort`, `renumber`, `tag_counts`, `summary` |
+| **Update** | `parse_changes`, `write_changes`, `apply`, `changes_between`, `merge`, `at_time` |
 
-Every public name has a comment that says what it does and where its limits are.
+Every one of them has a comment in the source that says what it does and where its limits are.
 
 ## How fast
 
@@ -79,9 +118,9 @@ All of Monaco, 48,636 map elements, on a Ryzen 9 7900. Best of ten runs.
 | Network and 200 routes | **47 ms**, 20 MB | OSMnx 1,688 ms, 1,216 MB | **35×** |
 | Build all areas | **39 ms**, 15 MB | osmium 64 ms, 33 MB | **1.6×** |
 
-Two things to know when reading it. `osmium` is C++ inside: it is slow when Python handles every element, and quick when C++ does the work, as for the areas. And the tools do not agree on what a walking network is, so their numbers of junctions differ (4,703 here, 3,345 in OSMnx, 3,956 in pyrosm).
+**Is that fair?** `osmium` is C++ inside. It is slow when Python handles every element, and quick when C++ does the work, as for the areas. The tools also differ in what they call a walking network: 4,703 junctions here, 3,345 in OSMnx, 3,956 in pyrosm.
 
-The results were compared as well: all 2,318 areas have the same size as in `osmium` (which makes 56 more, as it also counts closed lines whose tags do not mean an area), and 200 routes the same length as `networkx` finds on the same network.
+**Are the results right?** All 2,318 areas have the same size as in `osmium`, which makes 56 more because it also counts closed lines whose tags do not mean an area. 200 routes have the same length as `networkx` finds on the same network.
 
 Run it on your own map, for example one from [Geofabrik](https://download.geofabrik.de):
 
@@ -99,8 +138,9 @@ uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
 - **Lengths** are on a sphere, within 0.6 % of the true distance.
 - **The 180th meridian:** `cut` and GeoJSON do not split a shape there. An area around a pole is reported, not computed.
 - **User names** in a file are not read.
-- **How far it is tested:** with invented, random and damaged files, and with Monaco as `.osm` and `.osm.pbf`: nothing was lost by reading and writing, and the areas agree with those Python's Shapely computes. No country or large city has been tried yet.
-- **Not here:** downloading maps and drawing them. See [the roadmap](docs/ROADMAP.md).
+- **Opening hours** it does not understand, such as sunrise or a year, give an error, never a guess.
+- **Tested** with invented, random and damaged files, and with Monaco as `.osm` and `.osm.pbf`, where nothing got lost. Larger maps and systems other than Linux have not been tried yet.
+- **The name:** `osm` is left free in case Blood gets an official package. This one is made by the community, and does more than XML.
 
 ## Working on it
 
@@ -110,7 +150,7 @@ uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
 | `src/format/` | `.osm`, `.osm.pbf`, `.osc`, GeoJSON |
 | `src/map/` | areas, places, map tools, opening hours, public transport |
 | `src/streets/` | roads, networks, routes |
-| `tests/` | named after the file they test; `readme_tests` runs the code on this page |
+| `tests/` | named after the file they test; `readme_tests` runs the recipes above |
 | `examples/`, `benchmark/` | programs of their own, not part of the package |
 
 `blood check`, `blood lint` and `blood test` must pass; GitHub runs them on every push.

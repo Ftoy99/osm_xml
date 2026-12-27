@@ -22,3 +22,21 @@ test "the example of the README" {
     assert net.route_between(LatLon { lat: 52.5, lon: 13.4 }, LatLon { lat: 52.501, lon: 13.4 }, .Time) is .Some(_)
     assert doc.roads(RoadOptions {})?.roads == found.roads
 }
+
+test "the recipes of the README" {
+    let doc = parse("<osm><node id=\"1\" lat=\"0\" lon=\"0\"/><node id=\"2\" lat=\"0\" lon=\"0.01\"/><node id=\"3\" lat=\"0.01\" lon=\"0\"/><way id=\"4\"><nd ref=\"1\"/><nd ref=\"2\"/><nd ref=\"3\"/><nd ref=\"1\"/><tag k=\"leisure\" v=\"park\"/></way><way id=\"5\"><nd ref=\"1\"/><nd ref=\"2\"/><nd ref=\"3\"/><nd ref=\"1\"/><tag k=\"building\" v=\"yes\"/></way></osm>", Options {})?
+    let hours = OpeningHours.parse("Mo-Fr 09:00-12:00,14:00-18:00; PH off")?
+    let when = LocalTime { year: 2027, month: 1, day: 4, hour: 12, minute: 30 }
+    assert hours.state(when, Holidays {}) == .Some(.Closed)
+    let shapes: Vec<str> = []
+    for area in doc.areas().areas {
+        if value_of(area.tags, "leisure") == .Some("park") && area.geojson() is .Some(shape) {
+            shapes.push(shape)
+        }
+    }
+    let geojson = feature_collection(shapes)
+    assert geojson.contains("way/4") && !geojson.contains("way/5")
+    let buildings = doc.filter({ _, _, tags => value_of(tags, "building") is .Some(_) }, true)
+    let back = parse_pbf(write_pbf(buildings)?, Options {})?
+    assert back.ways.len() == 1 && back.nodes.len() == 3
+}
