@@ -1,0 +1,146 @@
+/// A made-up town, the same on every machine, for the benchmarks.
+namespace bench
+
+/// Crossings along each side of the town.
+const SIDE: i64 = 60
+/// Buildings in each block.
+const HOUSES: i64 = 8
+
+/// A number from 0 up to 1 that looks random but follows from `n`.
+priv fn jitter(n: i64) -> f64 {
+    ((n * 7919 + 104729) % 10007).to_f64() / 10007.0
+}
+
+priv fn tag(key: str, value: str) -> osm_xml.Tag {
+    osm_xml.Tag { key: key.clone(), value: value.clone() }
+}
+
+/// The point `x` blocks east and `y` blocks north of the south-west corner; a block is about
+/// 100 metres.
+priv fn node(id: i64, x: f64, y: f64, move tags: Vec<osm_xml.Tag>) -> osm_xml.Node {
+    // As many decimals as a file holds, so that what is written reads back the same.
+    osm_xml.Node {
+        id, lat: std.f64.round((50.0 + y * 0.0009) * 1.0e7) / 1.0e7,
+        lon: std.f64.round((6.0 + x * 0.0014) * 1.0e7) / 1.0e7, tags,
+    }
+}
+
+/// The node where street `x` meets street `y`.
+priv fn crossing(x: i64, y: i64) -> i64 {
+    1 + x * 1000 + y
+}
+
+/// One street from edge to edge, in ways of six blocks with a bend in each block.
+priv fn street(mut doc: osm_xml.Document, line: i64, north: bool) {
+    let main = line % 10 == 0
+    let name = if north { "Street ${line}" } else { "Avenue ${line}" }
+    let at: i64 = 0
+    while at < SIDE - 1 {
+        let id = 1 + doc.ways.len().to_i64()
+        let refs: Vec<i64> = []
+        let to = std.num.min(at + 6, SIDE - 1)
+        for k in at..to {
+            refs.push(if north { crossing(line, k) } else { crossing(k, line) })
+            let bend = 1_000_000 + (if north { 0 } else { 500_000 }) + line * 1000 + k
+            let off = line.to_f64() + 0.1 * jitter(bend)
+            let half = k.to_f64() + 0.5
+            doc.nodes.push(if north { node(bend, off, half, []) } else { node(bend, half, off, []) })
+            refs.push(bend)
+        }
+        refs.push(if north { crossing(line, to) } else { crossing(to, line) })
+        let tags: Vec<osm_xml.Tag> = [tag("highway", if main { "primary" } else { "residential" }), tag("name", name)]
+        tags.push(tag("maxspeed", if main { "50" } else { "30" }))
+        if line % 7 == 3 {
+            tags.push(tag("oneway", "yes"))
+        }
+        if main {
+            tags.push(tag("lanes", "4"))
+        }
+        doc.ways.push(osm_xml.Way { id, refs, tags })
+        at = to
+    }
+}
+
+/// The houses of one block, every tenth with a courtyard, and a shop on the corner.
+priv fn block(mut doc: osm_xml.Document, x: i64, y: i64) {
+    let number = x * SIDE + y
+    for h in 0..HOUSES {
+        let base = 10_000_000 + (number * HOUSES + h) * 100
+        let west = x.to_f64() + 0.2 + 0.18 * (h % 4).to_f64()
+        let south = y.to_f64() + (if h < 4 { 0.2 } else { 0.6 }) + 0.05 * jitter(base)
+        let corners: Vec<(f64, f64)> = [(0.0, 0.0), (0.12, 0.0), (0.12, 0.1), (0.08, 0.1), (0.08, 0.2), (0.0, 0.2)]
+        let refs: Vec<i64> = []
+        for i in 0..corners.len() {
+            let id = base + i.to_i64()
+            doc.nodes.push(node(id, west + corners[i].0, south + corners[i].1, []))
+            refs.push(id)
+        }
+        refs.push(base)
+        let way = 1_000_000 + number * HOUSES + h
+        let tags: Vec<osm_xml.Tag> = [
+            tag("building", "house"), tag("addr:street", "Street ${x}"),
+            tag("addr:housenumber", "${y * HOUSES + h + 1}"),
+        ]
+        if (number + h) % 10 != 0 {
+            doc.ways.push(osm_xml.Way { id: way, refs, tags })
+            continue
+        }
+        let hole: Vec<i64> = []
+        let yard: Vec<(f64, f64)> = [(0.02, 0.02), (0.06, 0.02), (0.06, 0.08), (0.02, 0.08)]
+        for i in 0..yard.len() {
+            let id = base + 50 + i.to_i64()
+            doc.nodes.push(node(id, west + yard[i].0, south + yard[i].1, []))
+            hole.push(id)
+        }
+        hole.push(base + 50)
+        doc.ways.push(osm_xml.Way { id: way, refs })
+        doc.ways.push(osm_xml.Way { id: way + 1_000_000, refs: hole })
+        tags.push(tag("type", "multipolygon"))
+        doc.relations.push(osm_xml.Relation {
+            id: way,
+            members: [
+                osm_xml.Member { role: "outer", kind: .Way, id: way },
+                osm_xml.Member { role: "inner", kind: .Way, id: way + 1_000_000 },
+            ],
+            tags,
+        })
+    }
+    doc.nodes.push(node(9_000_000 + number, x.to_f64() + 0.1, y.to_f64() + 0.1, [
+        tag("amenity", if number % 3 == 0 { "cafe" } else { "restaurant" }), tag("name", "Place ${number}"),
+        tag("opening_hours", "Mo-Fr 08:00-12:00,14:00-18:30; Sa 09:00-13:00; PH off"),
+    ]))
+}
+
+/// About 180,000 nodes and 32,000 ways: streets, buildings, addresses, shops and bus lines.
+priv fn town() -> osm_xml.Document {
+    let doc = osm_xml.Document {}
+    for x in 0..SIDE {
+        for y in 0..SIDE {
+            doc.nodes.push(node(crossing(x, y), x.to_f64(), y.to_f64(), []))
+        }
+    }
+    for line in 0..SIDE {
+        let first = doc.ways.len()
+        street(mut doc, line, true)
+        if line % 10 == 0 {
+            let members: Vec<osm_xml.Member> = []
+            for k in 0..SIDE / 6 {
+                members.push(osm_xml.Member { role: "stop", kind: .Node, id: crossing(line, k * 6) })
+            }
+            for w in first..doc.ways.len() {
+                members.push(osm_xml.Member { role: "", kind: .Way, id: doc.ways[w].id })
+            }
+            doc.relations.push(osm_xml.Relation {
+                id: 1 + line, members, tags: [tag("type", "route"), tag("route", "bus"), tag("ref", "${line}")],
+            })
+        }
+        street(mut doc, line, false)
+    }
+    for x in 0..SIDE - 1 {
+        for y in 0..SIDE - 1 {
+            block(mut doc, x, y)
+        }
+    }
+    doc.sort()
+    doc
+}
