@@ -381,6 +381,15 @@ priv fn Network.node_at(net: Network, state: u64) -> u64 {
     net.edges[path[path.len() - 1]].to
 }
 
+/// `Network.turn` and `Network.node_at` for other files: a `priv` method is only for its own.
+priv fn net_turn_of(net: Network, state: u64, edge: u64) -> Option<u64> {
+    net.turn(state, edge)
+}
+
+priv fn net_node_of_state(net: Network, state: u64) -> u64 {
+    net.node_at(state)
+}
+
 // The search: Dijkstra, led towards the goal by the straight line to it (A*).
 
 @derive(Copy, Eq, Ord)
