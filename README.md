@@ -9,7 +9,7 @@
 
 Read and write map files, find places, measure areas, plan routes, check opening hours, and get the roads with their lanes, speeds and signs. No access to files or network (`caps: []`): you hand it bytes and get plain data back. Its only dependencies are Blood's own `xml` and `proto`.
 
-[Start](#start) · [Recipes](#recipes) · [What is in it](#what-is-in-it) · [How fast](#how-fast) · [Good to know](#good-to-know) · [Roadmap](docs/ROADMAP.md)
+[Start](#start) · [Recipes](#recipes) · [What is in it](#what-is-in-it) · [How fast](#how-fast) · [Good to know](#good-to-know) · [Versions](#versions) · [Roadmap](docs/ROADMAP.md)
 
 ## Start
 
@@ -17,7 +17,7 @@ Read and write map files, find places, measure areas, plan routes, check opening
 blood pkg add github:Ftoy99/osm_xml@v0.1.0
 ```
 
-It needs Blood 0.0.25. Then get a map, for example [Monaco from Geofabrik](https://download.geofabrik.de/europe/monaco.html), and put this into `main.blood` of a project named `app`:
+It needs Blood 0.0.24 or newer. Get a map, for example [Monaco from Geofabrik](https://download.geofabrik.de/europe/monaco.html), and put this into `main.blood` of a project named `app`:
 
 ```blood
 namespace app
@@ -142,6 +142,16 @@ uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
 - **Tested** with invented, random and damaged files, and with Monaco as `.osm` and `.osm.pbf`, where nothing got lost. Larger maps and systems other than Linux have not been tried yet.
 - **The name:** `osm` is left free in case Blood gets an official package. This one is made by the community, and does more than XML.
 
+## Versions
+
+| osm_xml | Tested with Blood |
+|---|---|
+| 0.1 | 0.0.24, 0.0.25 |
+
+Your project's Blood counts, not the one this repository uses. Every change is tested on all versions in the table, and every night on the newest Blood.
+
+`0.1.1` only fixes. `0.2.0` adds something or may ask you to change your code. The [changelog](CHANGELOG.md) says what. Published versions never change, so if a new one does not suit your Blood, stay on the last one that does. Fixes go into the newest version only.
+
 ## Working on it
 
 | Folder | |
@@ -153,7 +163,7 @@ uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
 | `tests/` | named after the file they test; `readme_tests` runs the recipes above |
 | `examples/`, `benchmark/` | programs of their own, not part of the package |
 
-`blood check`, `blood lint` and `blood test` must pass; GitHub runs them on every push.
+`blood check`, `blood lint` and `blood test` must pass. How to release: [docs/RELEASING.md](docs/RELEASING.md).
 
 Found a mistake? Open an issue, best with a few lines of `.osm` that show it.
 
