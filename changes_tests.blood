@@ -77,3 +77,113 @@ test "apply: order, repeats, and deleting what is not there" {
     assert doc.nodes == [point(1, 8.0), point(3, 3.0), point(4, 9.0)]
     assert doc.ways.is_empty()
 }
+
+test "a Delete is written without coordinates, marked or not" {
+    let text = write_changes([Change { action: .Delete, element: .Node(point(1, 7.0)) }])?
+    assert parse_changes(text, Options {})? == [Change { action: .Delete, element: .Node(Node { id: 1, lat: 0.0, lon: 0.0, deleted: true }) }]
+}
+
+/// Few ids and values, so that they repeat and overlap.
+priv fn random_document(mut rng: std.rand.Rng) -> Document {
+    let doc = Document {}
+    for _ in 0..rng.range_u64(0, 8) {
+        let version = rng.range_u64(0, 3).to_i64()
+        doc.nodes.push(Node {
+            id: rng.range_u64(0, 6).to_i64(), lat: rng.range_u64(0, 3).to_f64(), lon: 0.0,
+            deleted: rng.range_u64(0, 6) == 0, info: Info { version },
+        })
+    }
+    for _ in 0..rng.range_u64(0, 4) {
+        doc.ways.push(Way { id: rng.range_u64(0, 4).to_i64(), refs: [rng.range_u64(0, 3).to_i64()] })
+    }
+    for _ in 0..rng.range_u64(0, 3) {
+        let id = rng.range_u64(0, 3).to_i64()
+        doc.relations.push(Relation { id, members: [Member { role: "", kind: .Node, id: rng.range_u64(0, 3).to_i64() }] })
+    }
+    doc
+}
+
+/// Whether the two hold the same elements that are there.
+priv fn same_elements(a: Document, b: Document) -> bool {
+    changes_between(a, b).is_empty() && changes_between(b, a).is_empty()
+}
+
+/// The node of that id that is there, found the slow way.
+priv fn current_node(doc: Document, id: i64) -> Option<Node> {
+    let best: Option<Node> = .None
+    for n in doc.nodes {
+        if n.id == id && n.info.version >= (if best is .Some(b) { b.info.version } else { 0 }) {
+            best = .Some(n.clone())
+        }
+    }
+    if best is .Some(b) && b.deleted { .None } else { best }
+}
+
+priv fn last_way(doc: Document, id: i64) -> Option<Way> {
+    let best: Option<Way> = .None
+    for w in doc.ways {
+        if w.id == id {
+            best = .Some(w.clone())
+        }
+    }
+    best
+}
+
+priv fn last_relation(doc: Document, id: i64) -> Option<Relation> {
+    let best: Option<Relation> = .None
+    for x in doc.relations {
+        if x.id == id {
+            best = .Some(x.clone())
+        }
+    }
+    best
+}
+
+test "applying the difference of two documents to the first gives the second" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let a = random_document(mut rng)
+        let b = random_document(mut rng)
+        let changes = changes_between(a, b)
+        let out = a.clone()
+        out.apply(changes)
+        for i in 0..6 {
+            let id = i.to_i64()
+            assert current_node(out, id) == current_node(b, id)
+            assert last_way(out, id) == last_way(b, id)
+            assert last_relation(out, id) == last_relation(b, id)
+        }
+        // And through the text of a change file.
+        let again = a.clone()
+        again.apply(parse_changes(write_changes(changes)?, Options {})?)
+        assert changes_between(again, b).is_empty()
+    }
+}
+
+test "the difference of equal documents is empty, and its order is safe" {
+    let doc = Document { nodes: [point(1, 1.0)], ways: [Way { id: 2, refs: [1] }] }
+    assert changes_between(doc, doc).is_empty()
+    assert changes_between(Document {}, doc) == [
+        Change { action: .Create, element: .Node(point(1, 1.0)) },
+        Change { action: .Create, element: .Way(Way { id: 2, refs: [1] }) },
+    ]
+    assert changes_between(doc, Document {}) == [
+        Change { action: .Delete, element: .Way(Way { id: 2, refs: [1], deleted: true }) },
+        Change { action: .Delete, element: .Node(Node { id: 1, lat: 0.0, lon: 0.0, deleted: true }) },
+    ]
+}
+
+priv fn versioned(id: i64, lat: f64, version: i64) -> Node {
+    Node { id, lat, lon: 0.0, info: Info { version } }
+}
+
+test "merge takes each id once" {
+    let box = Bounds { min_lat: 0.0, min_lon: 0.0, max_lat: 1.0, max_lon: 1.0 }
+    let a = Document { bounds: .Some(box), nodes: [versioned(2, 1.0, 3), versioned(1, 1.0, 1)] }
+    let b = Document { bounds: .Some(Bounds { min_lat: -1.0, min_lon: 0.5, max_lat: 0.5, max_lon: 2.0 }), nodes: [versioned(1, 2.0, 1), versioned(2, 2.0, 2), versioned(3, 2.0, 0)] }
+    let m = merge([a.clone(), b.clone()])
+    assert m.nodes == [versioned(2, 1.0, 3), versioned(1, 2.0, 1), versioned(3, 2.0, 0)]
+    assert m.bounds == .Some(Bounds { min_lat: -1.0, min_lon: 0.0, max_lat: 1.0, max_lon: 2.0 })
+    assert merge([a.clone(), Document {}]).bounds == .None
+    assert merge([]) == Document {}
+}

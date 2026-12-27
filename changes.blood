@@ -208,21 +208,48 @@ pub fn write_changes(changes: Vec<Change>) -> str fails { Error } {
 priv trait Versioned {
     fn ident(x: Self) -> i64
     fn version_of(x: Self) -> i64
+    fn gone(x: Self) -> bool
+    /// As a `Delete` change carries it.
+    fn removed(x: Self) -> Element
+    fn element(x: Self) -> Element
 }
 
 impl Versioned for Node {
     fn ident(x: Node) -> i64 { x.id }
     fn version_of(x: Node) -> i64 { x.info.version }
+    fn gone(x: Node) -> bool { x.deleted }
+    fn removed(x: Node) -> Element {
+        let c = x.clone()
+        c.deleted = true
+        c.lat = 0.0
+        c.lon = 0.0
+        Element.Node(move c)
+    }
+    fn element(x: Node) -> Element { .Node(x.clone()) }
 }
 
 impl Versioned for Way {
     fn ident(x: Way) -> i64 { x.id }
     fn version_of(x: Way) -> i64 { x.info.version }
+    fn gone(x: Way) -> bool { x.deleted }
+    fn removed(x: Way) -> Element {
+        let c = x.clone()
+        c.deleted = true
+        Element.Way(move c)
+    }
+    fn element(x: Way) -> Element { .Way(x.clone()) }
 }
 
 impl Versioned for Relation {
     fn ident(x: Relation) -> i64 { x.id }
     fn version_of(x: Relation) -> i64 { x.info.version }
+    fn gone(x: Relation) -> bool { x.deleted }
+    fn removed(x: Relation) -> Element {
+        let c = x.clone()
+        c.deleted = true
+        Element.Relation(move c)
+    }
+    fn element(x: Relation) -> Element { .Relation(x.clone()) }
 }
 
 /// Puts and deletes of one kind. `edits` holds the element and whether it is deleted.
@@ -308,4 +335,147 @@ pub fn Document.apply(mut doc: Document, changes: Vec<Change>) {
     apply_kind(mut doc.nodes, nodes)
     apply_kind(mut doc.ways, ways)
     apply_kind(mut doc.relations, relations)
+}
+
+/// One element per id, in the order the ids first appear: the highest version, and of those the
+/// last.
+priv fn latest<T: Versioned + std.Clone>(list: Vec<T>) -> Vec<T> {
+    let keys: Vec<(i64, i64, u64)> = []
+    for i in 0..list.len() {
+        keys.push((Versioned.ident(list[i]), Versioned.version_of(list[i]), i))
+    }
+    keys.sort_by { (a: (i64, i64, u64), b: (i64, i64, u64)) -> Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
+    // (where the id first appears, which element of it)
+    let picked: Vec<(u64, u64)> = []
+    let first: u64 = 0
+    for k in 0..keys.len() {
+        let id = keys[k].0
+        let at = keys[k].2
+        first = if k == 0 || keys[k - 1].0 != id || at < first { at } else { first }
+        if k + 1 == keys.len() || keys[k + 1].0 != id {
+            picked.push((first, at))
+        }
+    }
+    picked.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => a.0.cmp(b.0) }
+    let out: Vec<T> = Vec.with_capacity(picked.len())
+    for p in picked {
+        out.push(list[p.1].clone())
+    }
+    out
+}
+
+/// The elements that are there: the latest of each id, without the deleted ones.
+priv fn present<T: Versioned + std.Clone>(list: Vec<T>) -> Vec<T> {
+    let out: Vec<T> = []
+    for x in latest(list) {
+        if !Versioned.gone(x) {
+            out.push(x.clone())
+        }
+    }
+    out
+}
+
+/// Sorts the difference of one kind into the three lists.
+priv fn differ<T: Versioned + std.Clone + std.Eq>(
+    before: Vec<T>,
+    after: Vec<T>,
+    mut creates: Vec<Change>,
+    mut modifies: Vec<Change>,
+    mut deletes: Vec<Change>,
+) {
+    let old = present(before)
+    let new = present(after)
+    let order: Vec<(i64, u64)> = []
+    for i in 0..old.len() {
+        order.push((Versioned.ident(old[i]), i))
+    }
+    let old_ids = ids_of(move order)
+    let ids: Vec<i64> = []
+    for pair in old_ids.list {
+        ids.push(pair.0)
+    }
+    let kept = Vec.filled(ids.len(), false)
+    for x in new {
+        match position_of(ids, Versioned.ident(x)) {
+            .None => creates.push(Change { action: .Create, element: Versioned.element(x) }),
+            .Some(k) => {
+                kept[k] = true
+                if old[old_ids.list[k].1] != x {
+                    modifies.push(Change { action: .Modify, element: Versioned.element(x) })
+                }
+            },
+        }
+    }
+    for i in 0..old.len() {
+        if position_of(ids, Versioned.ident(old[i])) is .Some(k) && !kept[k] {
+            deletes.push(Change { action: .Delete, element: Versioned.removed(old[i]) })
+        }
+    }
+}
+
+/// The changes that turn `before` into `after`: after `before.apply(changes)` both hold the same
+/// elements, though maybe in another order. Of a repeated id the highest version counts, and a
+/// deleted element is one that is not there. Any difference in an element, its `info` included,
+/// is a `Modify`. Creates and modifies come nodes first, then ways, then relations; deletes come
+/// after them in the opposite order. `bounds` are not compared.
+pub fn changes_between(before: Document, after: Document) -> Vec<Change> {
+    let creates: Vec<Change> = []
+    let modifies: Vec<Change> = []
+    let relations: Vec<Change> = []
+    let ways: Vec<Change> = []
+    let nodes: Vec<Change> = []
+    differ(before.nodes, after.nodes, mut creates, mut modifies, mut nodes)
+    differ(before.ways, after.ways, mut creates, mut modifies, mut ways)
+    differ(before.relations, after.relations, mut creates, mut modifies, mut relations)
+    for c in modifies {
+        creates.push(c.clone())
+    }
+    for c in relations {
+        creates.push(c.clone())
+    }
+    for c in ways {
+        creates.push(c.clone())
+    }
+    for c in nodes {
+        creates.push(c.clone())
+    }
+    creates
+}
+
+/// Several documents as one, each id once: the highest version, and of equal versions the one
+/// from the later document. An element deleted in the version taken stays, marked `deleted`.
+/// Elements keep the order their ids first appear in. `bounds` is the box round all of them,
+/// and nothing if one document has none.
+pub fn merge(docs: Vec<Document>) -> Document {
+    let nodes: Vec<Node> = []
+    let ways: Vec<Way> = []
+    let relations: Vec<Relation> = []
+    let bounds: Option<Bounds> = .None
+    let all = true
+    for doc in docs {
+        for n in doc.nodes {
+            nodes.push(n.clone())
+        }
+        for w in doc.ways {
+            ways.push(w.clone())
+        }
+        for x in doc.relations {
+            relations.push(x.clone())
+        }
+        if doc.bounds is .Some(b) {
+            let u = bounds ?? b
+            bounds = .Some(Bounds {
+                min_lat: std.f64.min(u.min_lat, b.min_lat), min_lon: std.f64.min(u.min_lon, b.min_lon),
+                max_lat: std.f64.max(u.max_lat, b.max_lat), max_lon: std.f64.max(u.max_lon, b.max_lon),
+            })
+        } else {
+            all = false
+        }
+    }
+    if !all {
+        bounds = .None
+    }
+    Document { bounds, nodes: latest(nodes), ways: latest(ways), relations: latest(relations) }
 }
