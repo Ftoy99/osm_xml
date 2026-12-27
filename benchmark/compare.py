@@ -4,8 +4,7 @@
     uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
         python benchmark/compare.py build/bench MAP.osm.pbf [MAP.osm]
 
-Every run is a process of its own. The tools take turns and the fastest of RUNS counts, so that
-other work on the machine disturbs the result least. For osm_xml the time is that of the
+Every run is a process of its own. The tools take turns, and the fastest of RUNS counts. For osm_xml the time is that of the
 whole process. For Python it starts after the imports, which favours Python.
 """
 import json
