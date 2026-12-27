@@ -1,0 +1,23 @@
+name: Something is wrong
+description: A wrong result, or an error on a good file
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happens, and what should happen?
+    validations:
+      required: true
+  - type: textarea
+    id: map
+    attributes:
+      label: A few lines of .osm and code that show it
+      description: The smaller, the better. If it needs a big map, say which one and from where.
+      render: text
+  - type: input
+    id: versions
+    attributes:
+      label: Versions of osm_xml and Blood
+      placeholder: osm_xml 0.1.0, Blood 0.0.25
+    validations:
+      required: true

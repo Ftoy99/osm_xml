@@ -1,0 +1,11 @@
+name: Something is missing
+description: An idea for a feature
+labels: [enhancement]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What do you want to do with a map?
+      description: The task, not only the function. If another tool can do it, name it.
+    validations:
+      required: true
