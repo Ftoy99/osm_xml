@@ -65,7 +65,7 @@ Every public name has a comment that says what it does and where its limits are.
 - **Lengths** are on a sphere, within 0.6 % of the true distance.
 - **The 180th meridian:** `cut` and GeoJSON do not split a shape there. An area around a pole is reported, not computed.
 - **User names** in a file are not read.
-- **How far it is tested:** with small invented maps, random ones and damaged files. No large real extract has been tried yet.
+- **How far it is tested:** with invented, random and damaged files, and with Monaco as `.osm` and `.osm.pbf`: nothing was lost by reading and writing, and the areas agree with those Python's Shapely computes. No country or large city has been tried yet.
 - **Not here:** writing `.osm.pbf`, downloading maps, drawing them. See [ROADMAP.md](ROADMAP.md).
 
 Found a mistake? Open an issue, best with a few lines of `.osm` that show it.

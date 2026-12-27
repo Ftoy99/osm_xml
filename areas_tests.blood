@@ -89,6 +89,28 @@ test "open, crossing, missing and pole rings are reported, not built" {
     assert only_problem(square, []) == .Open
 }
 
+test "holes that share an edge are one hole" {
+    let doc = area_doc(
+        [
+            (0.0, 0.0), (0.0, 0.01), (0.01, 0.01), (0.01, 0.0),
+            (0.002, 0.002), (0.002, 0.004), (0.002, 0.006), (0.006, 0.006), (0.006, 0.004), (0.006, 0.002),
+        ],
+        [[1, 2, 3, 4, 1], [5, 6, 9, 10, 5], [6, 7, 8, 9, 6]],
+    )
+    let r = joined(doc, 9)
+    r.members[1].role = "inner"
+    r.members[2].role = "inner"
+    doc.relations.push(move r)
+    let found = doc.areas()
+    assert found.problems.len() == 0 && found.areas.len() == 1
+    let polygon = found.areas[0].polygons[0].clone()
+    assert polygon.holes.len() == 1 && polygon.holes[0].nodes.len() == 7
+    assert !found.areas[0].contains(LatLon { lat: 0.004, lon: 0.004 })
+    // With only one of them a hole it is still a fault.
+    doc.relations[0].members[2].role = "outer"
+    assert doc.areas().problems[0].what == .Crossing
+}
+
 test "rings that touch at a node are two rings" {
     let doc = area_doc([(0.0, 0.0), (0.0, 1.0), (1.0, 0.0), (0.0, -1.0), (-1.0, 0.0)], [[1, 2, 3, 1, 4, 5, 1]])
     let r = joined(doc, 1)

@@ -4,7 +4,7 @@ No dates. What is there today is in the [README](README.md).
 
 ## Next
 
-- Try real extracts, from a small town to a large city: speed, memory, and which tags `roads` does not understand there.
+- Try larger extracts, a city and a country: speed, memory, and which tags `roads` does not understand there.
 - Compare readings and routes with other OpenStreetMap tools on the same map.
 
 ## Later

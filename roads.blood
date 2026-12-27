@@ -200,7 +200,8 @@ pub fn read_roads(text: str, options: RoadOptions) -> Roads fails { Error } {
 }
 
 /// The same for a document that is already in memory, from any format. `options.read` is not
-/// used, and `Error.at` is 0.
+/// used, and `Error.at` is 0. `skipped` may come in another order if the file did not have nodes, ways
+/// and relations in that order.
 pub fn Document.roads(doc: Document, options: RoadOptions) -> Roads fails { Error } {
     let classes = classes_of(options)
     let out = no_roads()
