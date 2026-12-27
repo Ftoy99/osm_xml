@@ -25,7 +25,8 @@ pub struct NetworkOptions {
     /// Also use ways and gates tagged `private`, `customers` or `permit`.
     pub private: bool = false
     /// For cars a readable `maxspeed` still comes first; bikes and people on foot use these,
-    /// bikes no faster than `maxspeed`.
+    /// bikes no faster than `maxspeed`. They change speeds only, not which ways are used; lanes
+    /// and widths are in `RoadOptions.classes`.
     pub speeds: Vec<ClassSpeed> = []
 }
 

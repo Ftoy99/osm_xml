@@ -60,6 +60,7 @@ pub struct RoadOptions {
     /// coordinates onto a plane.
     pub max_lat: f64 = 90.0
     /// The `highway` values that are roads for cars. Empty means `default_road_classes()`.
+    /// `Document.network` does not use these: see `NetworkOptions.speeds`.
     pub classes: Vec<RoadClass> = []
 }
 
@@ -186,7 +187,8 @@ priv fn count(mut list: Vec<Skipped>, what: str) {
     }
 }
 
-/// Reads the roads for cars of a `.osm` file and what stands along them.
+/// Reads the roads for cars of a `.osm` file and what stands along them, without making a
+/// `Document`. Use `Document.roads` if you need the document as well, or have a `.osm.pbf` file.
 pub fn read_roads(text: str, options: RoadOptions) -> Roads fails { Error } {
     let classes = classes_of(options)
     let reader = Reader.new(options.read)
@@ -203,7 +205,7 @@ pub fn read_roads(text: str, options: RoadOptions) -> Roads fails { Error } {
     finish_roads(ways, classes, options, move out)
 }
 
-/// The same for a document that is already in memory, from any format. `options.read` is not
+/// The same as `read_roads` for a document that is already in memory, from any format. `options.read` is not
 /// used, and `Error.at` is 0. `skipped` may come in another order if the file did not have nodes, ways
 /// and relations in that order.
 pub fn Document.roads(doc: Document, options: RoadOptions) -> Roads fails { Error } {

@@ -33,7 +33,8 @@ pub struct Holidays {
     pub school: Vec<Date> = []
 }
 
-/// Why a value was not understood.
+/// Why a value was not understood. Not an `Error`, because a text of opening hours belongs to no
+/// file and no element.
 @derive(Eq, Show)
 pub struct HoursError {
     pub why: str
