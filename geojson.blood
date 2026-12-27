@@ -50,7 +50,7 @@ pub fn polygon_feature(id: str, tags: Vec<Tag>, rings: Vec<Vec<LatLon>>) -> Opti
     let geometry = "{\"type\":\"Polygon\",\"coordinates\":["
     let written: u64 = 0
     for i in 0..rings.len() {
-        if turned(rings[i], i == 0) is .Some(ring) {
+        if geojson_ring(rings[i], i == 0) is .Some(ring) {
             if written > 0 {
                 geometry.push(",")
             }
@@ -68,7 +68,7 @@ pub fn polygon_feature(id: str, tags: Vec<Tag>, rings: Vec<Vec<LatLon>>) -> Opti
 }
 
 /// `ring` closed, anticlockwise or not as asked.
-priv fn turned(ring: Vec<LatLon>, anticlockwise: bool) -> Option<Vec<LatLon>> {
+priv fn geojson_ring(ring: Vec<LatLon>, anticlockwise: bool) -> Option<Vec<LatLon>> {
     if ring.is_empty() || !all_finite(ring) {
         return .None
     }
