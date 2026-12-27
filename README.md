@@ -43,6 +43,7 @@ let out = osm_xml.write(doc)?
 | `Document.index`, `select`, `value_of` | elements by id, elements by tag, the value of a tag |
 | `Document.coordinates`, `bounding_box`, `length_metres`, `Way.is_closed` | geometry |
 | `read_roads` | roads with lanes, widths, speeds, turn arrows, bridges, sidewalks and cycleways; signals, signs, crossings, turning circles; turn restrictions; building outlines; and a count of what was not understood |
+| `Document.network`, `Network.route`, `route_between`, `reachable`, `nearest`, `largest_part`, `stats` | street networks for cars, bikes or people on foot, routes by length or time with turn restrictions, what lies within a limit, the nearest street |
 | `write` | the text of a `.osm` file that reads back as the same document |
 
 ## Good to know
@@ -52,7 +53,7 @@ let out = osm_xml.write(doc)?
 - Lengths are on a sphere, within 0.6 % of the true distance.
 - User names in a file are not read.
 - Tested only with small invented files and damaged versions of them. No large real extract has been tried yet.
-- Not here yet: `.osm.pbf`, areas from relations, routes, GeoJSON. See [ROADMAP.md](ROADMAP.md).
+- Not here yet: `.osm.pbf`, areas from relations, GeoJSON. See [ROADMAP.md](ROADMAP.md).
 
 OpenStreetMap data is © OpenStreetMap contributors, under the [ODbL](https://www.openstreetmap.org/copyright). If you use or share it, say so.
 
