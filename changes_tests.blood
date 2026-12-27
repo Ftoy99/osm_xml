@@ -51,6 +51,8 @@ test "bad change files are refused" {
     assert refused("<osmChange><create><node id=\"1\"/></create></osmChange>", all) == "ErrorKind.Missing"
     assert refused(OSC, Options { max_elements: 3 }) == "ErrorKind.Limit"
     assert refused(OSC, Options { max_bytes: 10 }) == "ErrorKind.Limit"
+    let tight = "<osmChange><delete><node id=\"1\"/><node id=\"2\"/></delete></osmChange>"
+    assert refused(tight, Options { max_bytes: tight.len() }) == "accepted"
     for cut in 0..OSC.len() - 14 {
         if OSC.is_char_boundary(cut) {
             assert refused(OSC[0..cut].clone(), all) != "accepted"

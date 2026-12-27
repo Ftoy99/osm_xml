@@ -5,7 +5,8 @@ const WRITTEN_HEAD: str = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<osm vers
 
 /// One `<create>`, `<modify>` or `<delete>` block: the elements between the two tags.
 priv fn block(mut out: Vec<Change>, action: Action, body: str, at: u64, options: Options) fails { Error } {
-    let reader = Reader.new(options)
+    // `parse_changes` has checked `max_bytes`; the wrapped and patched text may be longer.
+    let reader = Reader.new(Options { max_bytes: std.u64.MAX, ..options })
     let wrapped = "<osm>$body</osm>"
     let step = try {
         reader.push(wrapped)?
