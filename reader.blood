@@ -78,7 +78,7 @@ pub fn Reader.next(mut r: Reader) -> Step fails { Error } {
 }
 
 /// `next` over a text that is already in memory: feeds it as it is needed.
-priv fn Reader.next_from(mut r: Reader, bytes: [u8], mut sent: u64) -> Step fails { Error } {
+priv fn next_from(mut r: Reader, bytes: [u8], mut sent: u64) -> Step fails { Error } {
     while true {
         let step = r.next()?
         if !(step is .NeedMore) {
@@ -101,7 +101,7 @@ pub fn parse(text: str, options: Options) -> Document fails { Error } {
     let doc = Document {}
     let sent: u64 = 0
     while true {
-        match Reader.next_from(mut reader, text, mut sent)? {
+        match next_from(mut reader, text, mut sent)? {
             .Node(n) => doc.nodes.push(n.clone()),
             .Way(w) => doc.ways.push(w.clone()),
             .Relation(x) => doc.relations.push(x.clone()),
