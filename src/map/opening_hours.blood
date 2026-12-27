@@ -52,6 +52,8 @@ pub struct SunPlace {
 priv struct Span {
     from: u64
     to: u64
+    // After an open end: not known to be open.
+    open_end: bool = false
 }
 
 /// One end of a range of dates: `md` is month * 100 + day, unless it counts from Easter.
@@ -62,10 +64,12 @@ priv struct HoursEnd {
     md: u64 = 0
     easter: bool = false
     offset_days: i64 = 0
+    // The `nth` `weekday` of the month of `md`, counted from the end if negative; 0 for a day.
+    nth: i64 = 0
+    weekday: i64 = 0
 }
 
 /// Both ends in; without years, `from` after `to` goes over new year.
-@derive(Copy)
 priv struct Season {
     from: HoursEnd
     to: HoursEnd
@@ -93,17 +97,35 @@ priv struct HoursClock {
 @derive(Copy)
 priv struct HoursSunSpan {
     from: HoursClock
-    to: HoursClock
-    overnight: bool
+    // Nothing for an open end right after `from`.
+    to: Option<HoursClock>
+    overnight: bool = false
+    open_end: bool = false
+}
+
+/// One entry of the weekday selector. `kind` 0 to 6 is Monday to Sunday, 7 is PH, 8 is SH.
+/// `nth` has bit n - 1 for the nth of the month and bit n + 7 for the nth from its end, 0
+/// for every one. The day meant is `offset_days` after the one that matches.
+@derive(Copy)
+priv struct HoursDay {
+    kind: u64
+    nth: u64 = 0
+    offset_days: i64 = 0
 }
 
 priv struct Rule {
     additional: bool = false
+    // Joined by `||`: only where the rules before say nothing but closed.
+    fallback: bool = false
+    // Ends in a time, a state or a comment, after which `,` may start another rule.
+    ended: bool = false
     years: Vec<HoursSteps> = []
     seasons: Vec<Season> = []
     weeks: Vec<HoursSteps> = []
-    // Bits 0 to 6 are Monday to Sunday, 7 is PH, 8 is SH; 0 stands for every day.
-    days: u64 = 0
+    // Empty stands for every day.
+    days: Vec<HoursDay> = []
+    // The holidays of `PH Mo-Fr`, which must hold as well as `days`.
+    holidays: Vec<HoursDay> = []
     // Minutes from the start of the day, `to` up to two days. Empty stands for the whole day.
     spans: Vec<Span> = []
     sun: Vec<HoursSunSpan> = []
@@ -136,6 +158,26 @@ priv fn digit(b: u8) -> bool {
     b >= '0' && b <= '9'
 }
 
+/// Keywords are read in any case: `off`, `Off`, `mo-fr`, `ph`.
+priv fn hours_keyword(word: view str) -> str {
+    let known = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec", "Mo", "Tu",
+        "We", "Th", "Fr", "Sa", "Su", "PH", "SH", "off", "closed", "open", "unknown", "week", "easter",
+        "day", "days", "dawn", "sunrise", "sunset", "dusk",
+    ]
+    for k in known {
+        // Both are letters, where bit 32 is the case.
+        let same = k.len() == word.len()
+        for i in 0..word.len() {
+            same = same && (k.byte(i) | 32) == (word.byte(i) | 32)
+        }
+        if same {
+            return k.clone()
+        }
+    }
+    word.clone()
+}
+
 priv fn tokens(text: str) -> Vec<Token> fails { HoursError } {
     if text.len() > 1000 {
         fail refuse("longer than 1000 bytes")
@@ -145,7 +187,7 @@ priv fn tokens(text: str) -> Vec<Token> fails { HoursError } {
     while i < text.len() {
         let b = text.byte(i)
         let start = i
-        if b == ' ' {
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' {
             i += 1
         } else if digit(b) {
             let n: u64 = 0
@@ -158,7 +200,7 @@ priv fn tokens(text: str) -> Vec<Token> fails { HoursError } {
             while i < text.len() && letter(text.byte(i)) {
                 i += 1
             }
-            out.push(.Word(text[start..i].clone()))
+            out.push(.Word(hours_keyword(text[start..i])))
         } else if b == '"' {
             i += 1
             while i < text.len() && text.byte(i) != '"' {
@@ -170,13 +212,17 @@ priv fn tokens(text: str) -> Vec<Token> fails { HoursError } {
             i += 1
             out.push(.Comment)
         } else if b == ':' || b == '-' || b == ',' || b == ';' || b == '/' || b == '+' || b == '(' ||
-            b == ')' {
+            b == ')' || b == '[' || b == ']' || b == '.' {
             out.push(.Mark(b))
             i += 1
-        } else if b == '[' {
-            fail refuse("nth weekday of a month ([..])")
-        } else if b == '|' {
-            fail refuse("fallback rule (||)")
+        } else if b == '|' && i + 1 < text.len() && text.byte(i + 1) == '|' {
+            out.push(.Mark(b))
+            i += 2
+        } else if b == 0xE2 && i + 2 < text.len() && ((text.byte(i + 1) == 0x80 && (text.byte(i + 2) == 0x93 ||
+            text.byte(i + 2) == 0x94)) || (text.byte(i + 1) == 0x88 && text.byte(i + 2) == 0x92)) {
+            // An en dash, an em dash or a minus sign.
+            out.push(.Mark(45))
+            i += 3
         } else {
             fail refuse("a character outside the syntax")
         }
@@ -239,7 +285,16 @@ priv fn hours_leap(year: u64) -> bool {
 
 /// Whether `hh:mm` starts here; `31: 10:00` is a day and a time.
 priv fn Scan.is_time(s: Scan, ahead: u64) -> bool {
-    s.number(ahead).is_some() && s.mark(ahead + 1, ':') && s.number(ahead + 2).is_some() && !s.mark(ahead + 3, ':')
+    s.number(ahead).is_some() && s.colon(ahead + 1) && !s.mark(ahead + 3, ':')
+}
+
+/// Whether the hours and minutes are split here. A dot only counts before 00, 15, 30 and 45:
+/// `01.04` may be a date.
+priv fn Scan.colon(s: Scan, ahead: u64) -> bool {
+    let .Some(m) = s.number(ahead + 1) else {
+        return false
+    }
+    s.mark(ahead, ':') || (s.mark(ahead, '.') && m.1 == 2 && m.0 % 15 == 0)
 }
 
 /// A day of the month after a month name, if one is there: a number that is not a time.
@@ -267,19 +322,161 @@ priv fn Scan.starts_date(s: Scan, ahead: u64) -> bool {
     s.names_date(ahead) || (s.year(ahead).is_some() && s.names_date(ahead + 1))
 }
 
-/// `easter`, perhaps with `+1 day` or `-2 days`.
-priv fn Scan.easter(mut s: Scan, year: u64) -> HoursEnd fails { HoursError } {
-    s.at += 1
-    let end = HoursEnd { year, easter: true }
+/// `+1 day` or `-2 days`, if it is there.
+priv fn Scan.day_offset(mut s: Scan, limit: u64) -> i64 fails { HoursError } {
     let later = s.mark(0, '+')
     if (later || s.mark(0, '-')) && s.number(1) is .Some(n) && (s.word(2) == "day" || s.word(2) == "days") {
-        // Up to 80 days Easter stays in its own year.
-        if n.0 > 80 {
-            fail refuse("more than 80 days from easter")
+        if n.0 > limit {
+            fail refuse("an offset of too many days")
         }
-        end.offset_days = if later { n.0.cast_signed() } else { -n.0.cast_signed() }
         s.at += 3
+        return if later { n.0.cast_signed() } else { -n.0.cast_signed() }
     }
+    0
+}
+
+/// The inside of `[1]`, `[1,3]`, `[-1]` or `[1-2]`, as the bits of `HoursDay.nth`.
+priv fn Scan.nth(mut s: Scan) -> u64 fails { HoursError } {
+    s.at += 1
+    let out: u64 = 0
+    while true {
+        let back = s.mark(0, '-')
+        if back {
+            s.at += 1
+        }
+        let from = s.nth_one()?
+        let to = from
+        if !back && s.mark(0, '-') {
+            s.at += 1
+            to = s.nth_one()?
+        }
+        if to < from {
+            fail refuse("a range of weekdays of the month that runs backwards")
+        }
+        for n in from..=to {
+            out |= 1u64 << (if back { n + 7 } else { n - 1 })
+        }
+        if !s.mark(0, ',') {
+            break
+        }
+        s.at += 1
+    }
+    if !s.mark(0, ']') {
+        fail refuse("a [ without its ]")
+    }
+    s.at += 1
+    out
+}
+
+priv fn Scan.nth_one(mut s: Scan) -> u64 fails { HoursError } {
+    if s.number(0) is .Some(n) && n.1 == 1 && n.0 >= 1 && n.0 <= 5 {
+        s.at += 1
+        return n.0
+    }
+    fail refuse("a weekday of the month that is not 1 to 5")
+}
+
+/// Whether `Su[..]` here is an end of a date range, as in `Mar Su[-1]-Oct Su[-1]`. Alone,
+/// `Mar Su[-1]` is the month and then the weekday, which means the same.
+priv fn Scan.nth_range(s: Scan) -> bool {
+    if !(day_of(s.word(0)) < 7 && s.mark(1, '[')) {
+        return false
+    }
+    let i: u64 = 2
+    while s.number(i).is_some() || s.mark(i, ',') || s.mark(i, '-') {
+        i += 1
+    }
+    i += 1
+    if (s.mark(i, '+') || s.mark(i, '-')) && (s.word(i + 2) == "day" || s.word(i + 2) == "days") {
+        i += 3
+    }
+    s.mark(i, '-')
+}
+
+/// `Su[1]` or `Su[-1]` after a month, as part of a date.
+priv fn Scan.nth_date(mut s: Scan, year: u64, month: u64) -> HoursEnd fails { HoursError } {
+    let weekday = day_of(s.word(0)).cast_signed()
+    s.at += 1
+    let bits = s.nth()?
+    let nth = 0i64
+    for n in 1..=4i64 {
+        if bits == 1u64 << (n - 1).cast_unsigned() {
+            nth = n
+        } else if bits == 1u64 << (n + 7).cast_unsigned() {
+            nth = -n
+        }
+    }
+    if nth == 0 {
+        fail refuse("a date that is not one weekday of the month, 1 to 4 from either end")
+    }
+    HoursEnd { year, md: month * 100, nth, weekday }
+}
+
+priv fn hours_md(day: i64) -> u64 {
+    let date = date_of(day)
+    (date.month * 100 + date.day).cast_unsigned()
+}
+
+priv fn HoursEnd.moves(e: HoursEnd) -> bool {
+    e.easter || e.nth != 0 || e.offset_days != 0
+}
+
+/// The first and last month * 100 + day this end can be. Refused if its offset can leave the
+/// year.
+priv fn HoursEnd.window(e: HoursEnd) -> (u64, u64) fails { HoursError } {
+    if !e.moves() {
+        return (e.md, e.md)
+    }
+    let month = (e.md / 100).cast_signed()
+    // 2001 is not a leap year and 2000 is.
+    let low = if e.easter {
+        day_number(Date { year: 2001, month: 3, day: 22 })
+    } else if e.nth > 0 {
+        day_number(Date { year: 2001, month, day: 7 * e.nth - 6 })
+    } else if e.nth < 0 {
+        let length = if month == 2 { 28 } else { month_length(month.cast_unsigned()).cast_signed() }
+        day_number(Date { year: 2001, month, day: length + 7 * e.nth + 1 })
+    } else {
+        day_number(Date { year: 2001, month, day: (e.md % 100).cast_signed() })
+    }
+    let high = if e.easter {
+        day_number(Date { year: 2000, month: 4, day: 25 })
+    } else if e.nth > 0 {
+        day_number(Date { year: 2000, month, day: 7 * e.nth })
+    } else if e.nth < 0 {
+        day_number(Date { year: 2000, month, day: month_length(month.cast_unsigned()).cast_signed() + 7 * e.nth + 7 })
+    } else {
+        day_number(Date { year: 2000, month, day: (e.md % 100).cast_signed() })
+    }
+    if date_of(low + e.offset_days).year != 2001 || date_of(high + e.offset_days).year != 2000 {
+        fail refuse("an offset that leaves the year")
+    }
+    // `Feb 28 +1 day` is earlier in a leap year, so either may be the smaller.
+    let a = hours_md(low + e.offset_days)
+    let b = hours_md(high + e.offset_days)
+    (std.num.min(a, b), std.num.max(a, b))
+}
+
+/// One end of a date range after its month, with what may follow: a day, a weekday of the
+/// month, and an offset in days.
+priv fn Scan.point(mut s: Scan, year: u64, month: u64, day: u64) -> HoursEnd fails { HoursError } {
+    let end = if month == 0 {
+        s.at += 1
+        HoursEnd { year, easter: true }
+    } else if day == 0 {
+        s.nth_date(year, month)?
+    } else {
+        if !hours_exists(year, month * 100 + day) {
+            fail refuse("Feb 29 in a year that has none")
+        }
+        HoursEnd { year, md: month * 100 + day }
+    }
+    // Up to 80 days Easter stays in its own year.
+    end.offset_days = s.day_offset(80)?
+    if end.offset_days != 0 && end.md == 229 {
+        fail refuse("an offset from Feb 29")
+    }
+    let _ = end.window()?
     end
 }
 
@@ -298,19 +495,27 @@ priv fn Scan.season(mut s: Scan) -> Season fails { HoursError } {
     let to = HoursEnd { year }
     let has_day = true
     if month == 0 {
-        from = s.easter(year)?
+        from = s.point(year, 0, 0)?
         to = from
     } else {
         s.at += 1
-        let first = s.date(month)?
-        has_day = first.is_some()
-        from.md = month * 100 + (first ?? 1)
-        to.md = month * 100 + (first ?? 31)
-        if !hours_exists(year, month * 100 + (first ?? 1)) {
-            fail refuse("Feb 29 in a year that has none")
+        if s.nth_range() {
+            from = s.point(year, month, 0)?
+            to = from
+        } else if s.date(month)? is .Some(first) {
+            from = s.point(year, month, first)?
+            to = from
+        } else {
+            has_day = false
+            from.md = month * 100 + 1
+            to.md = month * 100 + 31
         }
     }
-    if s.mark(0, '-') {
+    // `2026 Oct 19+`: from then on. Without a year that would say nothing.
+    if year != 0 && has_day && s.mark(0, '+') {
+        s.at += 1
+        to = HoursEnd { year: 9999, md: 1231 }
+    } else if s.mark(0, '-') {
         s.at += 1
         let to_year = s.year(0) ?? 0
         if to_year != 0 && !s.names_date(1) {
@@ -323,13 +528,13 @@ priv fn Scan.season(mut s: Scan) -> Season fails { HoursError } {
             s.at += 1
         }
         let end_year = if to_year == 0 { year } else { to_year }
+        let other = month_of(s.word(0))
         if s.word(0) == "easter" {
             if !has_day {
                 fail refuse("a date range with a day at one end only")
             }
-            to = s.easter(end_year)?
+            to = s.point(end_year, 0, 0)?
         } else {
-            let other = month_of(s.word(0))
             if other != 0 {
                 s.at += 1
             }
@@ -337,28 +542,26 @@ priv fn Scan.season(mut s: Scan) -> Season fails { HoursError } {
             if end == 0 {
                 fail refuse("easter followed by a day without a month")
             }
-            let last = s.date(end)?
-            // `Jan-` alone has always read as January; not so before the newer syntax.
-            if other == 0 && last.is_none() && (year != 0 || s.word(0) == "week" || hours_event_of(s.word(0)) != 0 || s.mark(0, '(')) {
-                fail refuse("a range without an end")
-            }
-            if last.is_some() != has_day {
-                fail refuse("a date range with a day at one end only")
-            }
-            to = HoursEnd { year: end_year, md: end * 100 + (last ?? 31) }
-            if last.is_some() && !hours_exists(end_year, to.md) {
-                fail refuse("Feb 29 in a year that has none")
+            if has_day && other != 0 && day_of(s.word(0)) < 7 && s.mark(1, '[') {
+                to = s.point(end_year, end, 0)?
+            } else if s.date(end)? is .Some(last) {
+                if !has_day {
+                    fail refuse("a date range with a day at one end only")
+                }
+                to = s.point(end_year, end, last)?
+            } else {
+                if has_day || other == 0 {
+                    fail refuse("a date range with a day at one end only, or without an end")
+                }
+                to = HoursEnd { year: end_year, md: end * 100 + 31 }
             }
         }
-        // Easter is between Mar 22 and Apr 25. A fixed date near it would swap ends in some years.
-        if from.easter != to.easter {
-            let near = if from.easter { from.offset_days } else { to.offset_days }
-            let fixed = if from.easter { to } else { from }
-            // Any year that is not a leap year: Easter is after February.
-            let day = day_number(Date { year: 2001, month: (fixed.md / 100).cast_signed(), day: (fixed.md % 100).cast_signed() })
-            let early = day_number(Date { year: 2001, month: 3, day: 22 }) + near
-            if day >= early && day <= early + 34 && year == 0 {
-                fail refuse("a range with easter whose ends swap in some years")
+        // Two ends that move together keep their order; others must never meet.
+        if (from.moves() || to.moves()) && !(from.easter && to.easter) && year == 0 {
+            let a = from.window()?
+            let b = to.window()?
+            if a.0 <= b.1 && b.0 <= a.1 {
+                fail refuse("a range whose ends swap in some years")
             }
         }
         if year != 0 && from.year * 10000 + from.on(from.year) > to.year * 10000 + to.on(to.year) {
@@ -442,11 +645,35 @@ priv fn Scan.wide(mut s: Scan, mut rule: Rule) fails { HoursError } {
                 fail refuse("years with dates that go over new year")
             }
         }
+        // `Jan 01,06,24-26`: more days of the month named last.
+        let last = season.to
+        let months = season.from.md % 100 == 1 && season.to.md % 100 == 31
         rule.seasons.push(season)
+        while s.mark(0, ',') && s.number(1).is_some() && s.year(1).is_none() {
+            if last.moves() || months || last.year == 9999 || s.is_time(1) {
+                fail refuse("a number after a comma that is not a day of a month")
+            }
+            s.at += 1
+            let month = last.md / 100
+            let .Some(first) = s.date(month)? else {
+                fail refuse("a number after a comma that is not a day of a month")
+            }
+            let from = s.point(last.year, month, first)?
+            let to = from
+            if s.mark(0, '-') && s.number(1).is_some() {
+                s.at += 1
+                let .Some(end) = s.date(month)? else {
+                    fail refuse("a range of days without an end")
+                }
+                to = s.point(last.year, month, end)?
+                if to.md < from.md {
+                    fail refuse("a range of days that runs backwards")
+                }
+            }
+            rule.seasons.push(Season { from, to })
+        }
         if s.mark(0, ',') && s.starts_date(1) {
             s.at += 1
-        } else if s.mark(0, ',') && s.number(1).is_some() && s.year(1).is_none() {
-            fail refuse("a list of days in a month")
         }
     }
     if s.word(0) == "week" {
@@ -458,38 +685,50 @@ priv fn Scan.wide(mut s: Scan, mut rule: Rule) fails { HoursError } {
     }
 }
 
-priv fn Scan.weekdays(mut s: Scan) -> u64 fails { HoursError } {
-    let days: u64 = 0
+priv fn Scan.weekdays(mut s: Scan, mut rule: Rule) fails { HoursError } {
     while day_of(s.word(0)) < 9 {
         let from = day_of(s.word(0))
         s.at += 1
-        let to = from
-        if s.mark(0, '-') {
-            s.at += 1
-            to = day_of(s.word(0))
+        if s.mark(0, '-') && day_of(s.word(1)) < 9 {
+            let to = day_of(s.word(1))
             if from > 6 || to > 6 {
                 fail refuse("a day range that is not from weekday to weekday")
             }
-            s.at += 1
-        }
-        if from > 6 {
-            days |= 1u64 << from
-        } else {
+            s.at += 2
             loop (d: u64 = from) {
-                days |= 1u64 << d
+                rule.days.push(HoursDay { kind: d })
                 if d == to {
                     break
                 }
                 continue((d + 1) % 7)
             }
+        } else {
+            let day = HoursDay { kind: from }
+            if from < 7 && s.mark(0, '[') {
+                day.nth = s.nth()?
+                day.offset_days = s.day_offset(31)?
+            } else if from == 7 {
+                day.offset_days = s.day_offset(31)?
+            }
+            rule.days.push(day)
         }
         if s.mark(0, ',') && day_of(s.word(1)) < 9 {
             s.at += 1
         } else if day_of(s.word(0)) < 9 {
-            fail refuse("holiday and weekday that must both hold")
+            // `PH Mo-Fr`: a holiday that falls on one of these days.
+            if !rule.holidays.is_empty() || std.slice.any(rule.days, { d => d.kind < 7 }) || day_of(s.word(0)) > 6 {
+                fail refuse("holiday and weekday that must both hold, in another order than `PH Mo`")
+            }
+            rule.holidays = std.mem.replace(mut rule.days, [])
         }
     }
-    days
+    // Meant as a date or as a day of the week: the two differ at the end of a month.
+    if !rule.seasons.is_empty() && std.slice.any(rule.days, { d => d.nth != 0 && d.offset_days != 0 }) {
+        fail refuse("a month and then a weekday of the month with an offset")
+    }
+    if !rule.days.is_empty() && s.mark(0, ':') && s.starts_time(1) {
+        s.at += 1
+    }
 }
 
 priv fn hours_event_of(w: str) -> u64 {
@@ -508,7 +747,7 @@ priv fn Scan.hhmm(mut s: Scan) -> u64 fails { HoursError } {
     if s.number(0) is .Some(y) && y.1 == 4 {
         fail refuse("a year")
     }
-    if s.number(0) is .Some(h) && s.mark(1, ':') && s.number(2) is .Some(m) {
+    if s.number(0) is .Some(h) && s.colon(1) && s.number(2) is .Some(m) {
         if h.1 <= 2 && m.1 == 2 && m.0 < 60 && h.0 * 60 + m.0 <= 2880 {
             s.at += 3
             return h.0 * 60 + m.0
@@ -545,43 +784,105 @@ priv fn Scan.starts_time(s: Scan, ahead: u64) -> bool {
     (s.number(ahead).is_some() && s.year(ahead).is_none()) || hours_event_of(s.word(ahead)) != 0 || s.mark(ahead, '(')
 }
 
+/// Where the guess of an open end stops, for one that starts at `from`: midnight before
+/// 17:00, else 10 hours on, and 8 hours on from 22:00. As opening_hours.js does.
+priv fn hours_open_end(from: u64) -> Span {
+    let to = if from >= 1320 { from + 480 } else if from >= 1020 { from + 600 } else { 1440 }
+    Span { from, to: std.num.min(to, 2880), open_end: true }
+}
+
+priv fn Scan.plus(mut s: Scan) -> bool {
+    let found = s.mark(0, '+')
+    if found {
+        s.at += 1
+    }
+    found
+}
+
 priv fn Scan.times(mut s: Scan, mut rule: Rule) fails { HoursError } {
     while s.number(0).is_some() || s.starts_time(0) {
         let from = s.clock()?
-        if !s.mark(0, '-') {
-            fail refuse("a time without an end")
-        }
-        s.at += 1
-        let to = s.clock()?
         if from.event == 0 && from.minutes >= 1440 {
             fail refuse("a time range longer than the next day")
         }
-        if from.event != 0 || to.event != 0 {
-            rule.sun.push(HoursSunSpan { from, to, overnight: hours_usual(to) <= hours_usual(from) })
-        } else {
-            let end = if to.minutes <= from.minutes { to.minutes + 1440 } else { to.minutes }
-            if end > 2880 {
-                fail refuse("a time range longer than the next day")
+        if s.plus() {
+            if from.event == 0 {
+                rule.spans.push(hours_open_end(from.minutes.cast_unsigned()))
+            } else {
+                rule.sun.push(HoursSunSpan { from, to: Option.None, open_end: true })
             }
-            rule.spans.push(Span { from: from.minutes.cast_unsigned(), to: end.cast_unsigned() })
+        } else {
+            if !s.mark(0, '-') {
+                fail refuse("a time without an end")
+            }
+            s.at += 1
+            let to = s.clock()?
+            let open_end = s.plus()
+            if from.event != 0 || to.event != 0 {
+                // A clock time that meets the usual time of an event is on the same day.
+                let overnight = if from.event != 0 && to.event != 0 {
+                    hours_usual(to) <= hours_usual(from)
+                } else {
+                    hours_usual(to) < hours_usual(from)
+                }
+                rule.sun.push(HoursSunSpan { from, to: Option.Some(to), overnight, open_end })
+            } else {
+                let end = if to.minutes <= from.minutes { to.minutes + 1440 } else { to.minutes }
+                if end > 2880 {
+                    fail refuse("a time range longer than the next day")
+                }
+                rule.spans.push(Span { from: from.minutes.cast_unsigned(), to: end.cast_unsigned() })
+                if open_end {
+                    rule.spans.push(hours_open_end(end.cast_unsigned()))
+                }
+            }
         }
         if s.mark(0, ',') && s.starts_time(1) {
             s.at += 1
         }
     }
+    // `07:00+,12:00-16:00`: a range inside an open end is where it stops.
+    for i in 0..rule.spans.len() {
+        let open = rule.spans[i]
+        if !open.open_end {
+            continue
+        }
+        let stop: u64 = 0
+        for other in rule.spans {
+            if !other.open_end && other.from >= open.from && other.to <= open.to {
+                stop = std.num.max(stop, other.to)
+            }
+        }
+        if stop > 0 {
+            rule.spans[i].to = stop
+        }
+    }
+}
+
+priv fn Scan.is_always(s: Scan, ahead: u64) -> bool {
+    if s.number(ahead) is .Some(n) && s.mark(ahead + 1, '/') && s.number(ahead + 2) is .Some(m) {
+        return n.0 == 24 && m.0 == 7
+    }
+    false
 }
 
 priv fn Scan.rule(mut s: Scan, additional: bool) -> Rule fails { HoursError } {
     let rule = Rule { additional }
     let start = s.at
     let always = false
-    if s.number(0) is .Some(n) && n.0 == 24 && s.mark(1, '/') && s.number(2) is .Some(m) && m.0 == 7 {
+    if s.is_always(0) {
         s.at += 3
         always = true
     } else {
         s.wide(mut rule)?
-        rule.days = s.weekdays()?
-        s.times(mut rule)?
+        s.weekdays(mut rule)?
+        // `Apr-Oct: 24/7`: round the clock on those days.
+        if s.is_always(0) {
+            s.at += 3
+            always = true
+        } else {
+            s.times(mut rule)?
+        }
     }
     let said = true
     let word = s.word(0)
@@ -603,15 +904,13 @@ priv fn Scan.rule(mut s: Scan, additional: bool) -> Rule fails { HoursError } {
             rule.state = .Unknown
         }
     }
+    rule.ended = said || always || s.list[s.at - std.num.min(s.at, 1)] is .Comment || !rule.spans.is_empty() || !rule.sun.is_empty()
     // `1900-2200` alone is more likely a time without colons.
-    let bare = !said && rule.seasons.is_empty() && rule.weeks.is_empty() && rule.days == 0 && rule.spans.is_empty() && rule.sun.is_empty()
+    let bare = !said && rule.seasons.is_empty() && rule.weeks.is_empty() && rule.days.is_empty() && rule.holidays.is_empty() && rule.spans.is_empty() && rule.sun.is_empty()
     if bare && std.slice.any(rule.years, { y => y.from != y.to && y.to != 9999 }) {
         fail refuse("years with nothing else, or times without a colon")
     }
-    if s.at == start || (always && (rule.spans.len() > 0 || rule.sun.len() > 0)) || !(s.mark(0, ';') || s.mark(0, ',') || s.list[s.at] is .End) {
-        if s.mark(0, '+') {
-            fail refuse("open end (+)")
-        }
+    if s.at == start || (always && (rule.spans.len() > 0 || rule.sun.len() > 0)) || !(s.mark(0, ';') || s.mark(0, ',') || s.mark(0, '|') || s.list[s.at] is .End) {
         if s.number(0).is_some() {
             fail refuse("a number where none belongs")
         }
@@ -626,21 +925,40 @@ priv fn Scan.rule(mut s: Scan, additional: bool) -> Rule fails { HoursError } {
 /// either way; ISO week numbers (`week 1-10`, `week 2-52/2`); weekdays, `PH`, `SH`; times as
 /// `hh:mm-hh:mm`, also past midnight; `dawn`, `sunrise`, `sunset`, `dusk` and offsets such as
 /// `(sunset-01:00)` (see `with_place`); `open`, `closed`, `off`, `unknown`, comments; rules
-/// joined by `;` and `,`. A year or a week is that of the day asked about: `2026 week 53`
-/// does not reach into January 2027. Anything else is refused, not guessed, as are values
-/// over 1000 bytes or 64 rules.
+/// joined by `;`, `,` and `||`. A year or a week is that of the day asked about: `2026 week 53`
+/// does not reach into January 2027.
+///
+/// An open end, `17:00+` or `17:00-22:00+`, is never `Open`: from the `+` time on the state is
+/// `Unknown`, up to a guess of the end (midnight, or 10 hours on from 17:00 and 8 from 22:00),
+/// then `Closed`. A rule after `||` counts only where the rules before leave the place closed,
+/// by `off` too. `Su[1]`, `Fr[-1]`, `Sa[1] +1 day` and `PH -1 day` are days of the month and
+/// around holidays; `Mar Su[-1]-Oct Su[-1]` is a range of dates. `PH Su` is a holiday that is a
+/// Sunday, `PH,Su` is either. `Jan 01,06` lists days of one month, and `2026 Oct 19+` is every
+/// day from then on.
+///
+/// Also read: keywords in any case, an en dash for `-`, `10.00` for `10:00` (minutes 00, 15, 30
+/// or 45), `Mo: 10:00-12:00`. Anything else is refused, not guessed, as are values over 1000
+/// bytes or 64 rules.
 pub fn OpeningHours.parse(text: str) -> OpeningHours fails { HoursError } {
     let s = Scan { list: tokens(text)? }
     let rules: Vec<Rule> = []
     let additional = false
+    let fallback = false
     while true {
-        rules.push(s.rule(additional)?)
+        let rule = s.rule(additional)?
+        rule.fallback = fallback
+        let ended = rule.ended
+        rules.push(rule)
         if s.list[s.at] is .End {
             break
         }
         additional = s.mark(0, ',')
+        if additional && !ended {
+            fail refuse("a comma after days or dates alone")
+        }
+        fallback = s.mark(0, '|')
         s.at += 1
-        if s.list[s.at] is .End && !additional {
+        if s.list[s.at] is .End && !additional && !fallback {
             break
         }
         if rules.len() >= 64 {
@@ -697,11 +1015,27 @@ priv fn hours_easter_day(y: i64) -> i64 {
 
 /// The month * 100 + day of this end in `year`.
 priv fn HoursEnd.on(e: HoursEnd, year: u64) -> u64 {
-    if !e.easter {
+    if !e.moves() {
         return e.md
     }
-    let date = date_of(hours_easter_day(year.cast_signed()) + e.offset_days)
-    (date.month * 100 + date.day).cast_unsigned()
+    let y = year.cast_signed()
+    let month = (e.md / 100).cast_signed()
+    let day = if e.easter {
+        hours_easter_day(y)
+    } else if e.nth == 0 {
+        day_number(Date { year: y, month, day: (e.md % 100).cast_signed() })
+    } else {
+        // 1970-01-01 was a Thursday, weekday 3.
+        let first = day_number(Date { year: y, month, day: 1 })
+        let start = first + (e.weekday - (first + 3) % 7 + 14) % 7
+        if e.nth > 0 {
+            start + 7 * (e.nth - 1)
+        } else {
+            let next = day_number(Date { year: if month == 12 { y + 1 } else { y }, month: if month == 12 { 1 } else { month + 1 }, day: 1 })
+            start + 7 * ((next - 1 - start) / 7 + e.nth + 1)
+        }
+    }
+    hours_md(day + e.offset_days)
 }
 
 /// The ISO 8601 week, 1 to 53: the week belongs to the year of its Thursday.
@@ -767,41 +1101,61 @@ priv fn hours_clock_on(c: HoursClock, place: SunPlace, day: i64) -> Option<i64> 
 /// sunrise that day, or a start outside the day), the whole day is `Unknown`, and the night
 /// after it as far as the rule may reach.
 priv fn Rule.timed(r: Rule, place: Option<SunPlace>, day: i64) -> Rule {
-    let out = Rule { additional: r.additional, state: r.state, spans: r.spans.clone() }
+    let out = Rule { additional: r.additional, fallback: r.fallback, state: r.state, spans: r.spans.clone() }
     let known = true
     let reach = 1440u64
     for s in r.sun {
-        if s.overnight {
+        let past = if s.open_end {
+            2160
+        } else if s.to is .Some(to) && to.event == 0 {
+            if s.overnight { 1440 + to.minutes.cast_unsigned() } else { to.minutes.cast_unsigned() }
+        } else if s.overnight {
             // Without the sun, an end by the sun is taken to be before noon.
-            let end = if s.to.event == 0 { s.to.minutes.cast_unsigned() } else { 720 }
-            reach = std.num.max(reach, std.num.min(1440 + end, 2880))
-        } else if s.to.event == 0 {
-            reach = std.num.max(reach, s.to.minutes.cast_unsigned())
+            2160
+        } else {
+            1440
         }
+        reach = std.num.max(reach, std.num.min(past, 2880))
         let .Some(p) = place else {
             known = false
             continue
         }
-        match (hours_clock_on(s.from, p, day), hours_clock_on(s.to, p, day)) {
-            (.Some(from), .Some(to)) if from >= 0 && from < 1440 && to >= 0 => {
-                // Past midnight the end is by the next day's sun.
-                let end = if to > from {
-                    to
-                } else if !s.overnight {
-                    from
-                } else if hours_clock_on(s.to, p, day + 1) is .Some(next) {
-                    next + 1440
-                } else {
-                    2881
-                }
-                if end > 2880 {
-                    known = false
-                } else {
-                    // An empty range is kept: no ranges at all would mean the whole day.
-                    out.spans.push(Span { from: from.cast_unsigned(), to: std.num.max(from, end).cast_unsigned() })
-                }
-            },
-            _ => known = false,
+        let .Some(from) = hours_clock_on(s.from, p, day) else {
+            known = false
+            continue
+        }
+        if from < 0 || from >= 1440 {
+            known = false
+            continue
+        }
+        let .Some(clock) = s.to else {
+            out.spans.push(hours_open_end(from.cast_unsigned()))
+            continue
+        }
+        let .Some(to) = hours_clock_on(clock, p, day) else {
+            known = false
+            continue
+        }
+        // Past midnight the end is by the next day's sun.
+        let end = if to < 0 {
+            2881
+        } else if to > from {
+            to
+        } else if !s.overnight {
+            from
+        } else if hours_clock_on(clock, p, day + 1) is .Some(next) {
+            next + 1440
+        } else {
+            2881
+        }
+        if end > 2880 {
+            known = false
+        } else {
+            // An empty range is kept: no ranges at all would mean the whole day.
+            out.spans.push(Span { from: from.cast_unsigned(), to: std.num.max(from, end).cast_unsigned() })
+            if s.open_end && end > from {
+                out.spans.push(hours_open_end(end.cast_unsigned()))
+            }
         }
     }
     if !known {
@@ -840,13 +1194,32 @@ priv fn Rule.covers(r: Rule, day: i64, holidays: Holidays) -> bool {
             return false
         }
     }
-    if r.days == 0 {
-        return true
+    (r.holidays.is_empty() || std.slice.any(r.holidays, { d => d.matches(day, holidays) })) &&
+        (r.days.is_empty() || std.slice.any(r.days, { d => d.matches(day, holidays) }))
+}
+
+priv fn HoursDay.matches(d: HoursDay, day: i64, holidays: Holidays) -> bool {
+    let base = day - d.offset_days
+    let date = date_of(base)
+    if d.kind == 7 {
+        return holidays.public.contains(date)
+    }
+    if d.kind == 8 {
+        return holidays.school.contains(date)
     }
     // 1970-01-01 was a Thursday.
-    let weekday = ((day + 3) % 7 + 7).cast_unsigned() % 7
-    (r.days & (1u64 << weekday)) != 0 || ((r.days & 128) != 0 && holidays.public.contains(date)) ||
-        ((r.days & 256) != 0 && holidays.school.contains(date))
+    if ((base + 3) % 7 + 7).cast_unsigned() % 7 != d.kind {
+        return false
+    }
+    if d.nth == 0 {
+        return true
+    }
+    let length: i64 = if date.month == 2 && !hours_leap(date.year.cast_unsigned()) { 28 } else {
+        month_length(date.month.cast_unsigned()).cast_signed()
+    }
+    let first = ((date.day - 1) / 7).cast_unsigned()
+    let last = ((length - date.day) / 7).cast_unsigned()
+    (d.nth & (1u64 << first)) != 0 || (d.nth & (1u64 << (last + 8))) != 0
 }
 
 priv const UNSET: u64 = 3
@@ -873,7 +1246,11 @@ priv fn OpeningHours.day(h: OpeningHours, day: i64, holidays: Holidays) -> Vec<u
     let before = Vec.filled(2880u64, UNSET)
     let owner = Vec.filled(2880u64, 0u64)
     for i in 0..h.rules.len() {
-        if h.rules[i].covers(day - 1, holidays) {
+        if h.rules[i].fallback {
+            if h.rules[i].covers(day - 1, holidays) {
+                hours_fill(prev[i], mut before, mut owner, i)
+            }
+        } else if h.rules[i].covers(day - 1, holidays) {
             apply(prev[i], mut before)
             for s in prev[i].spans {
                 for m in s.from..s.to {
@@ -885,7 +1262,7 @@ priv fn OpeningHours.day(h: OpeningHours, day: i64, holidays: Holidays) -> Vec<u
     let own = Vec.filled(2880u64, UNSET)
     for i in 0..h.rules.len() {
         // An `off` that began yesterday also ends what earlier rules say of today.
-        if prev[i].state == .Closed && h.rules[i].covers(day - 1, holidays) {
+        if !h.rules[i].fallback && prev[i].state == .Closed && h.rules[i].covers(day - 1, holidays) {
             for s in prev[i].spans {
                 for m in 1440..s.to {
                     if own[m - 1440] != UNSET {
@@ -895,6 +1272,17 @@ priv fn OpeningHours.day(h: OpeningHours, day: i64, holidays: Holidays) -> Vec<u
             }
         }
         if !h.rules[i].covers(day, holidays) {
+            continue
+        }
+        if h.rules[i].fallback {
+            let said = Vec.filled(2880u64, UNSET)
+            hours_fill(now[i], mut said, mut owner, i)
+            for m in 0..1440 {
+                let so_far = if own[m] != UNSET { own[m] } else { before[m + 1440] }
+                if said[m] != UNSET && (so_far == UNSET || so_far == 0) {
+                    own[m] = said[m]
+                }
+            }
             continue
         }
         if !now[i].additional && now[i].state != .Closed {
@@ -921,6 +1309,21 @@ priv fn OpeningHours.day(h: OpeningHours, day: i64, holidays: Holidays) -> Vec<u
     out
 }
 
+/// A rule after `||`: it says its piece only where the cells are unset or closed.
+priv fn hours_fill(r: Rule, mut cells: Vec<u64>, mut owner: Vec<u64>, i: u64) {
+    if r.state == .Closed {
+        return
+    }
+    let said = Vec.filled(2880u64, UNSET)
+    apply(r, mut said)
+    for m in 0..2880 {
+        if said[m] != UNSET && (cells[m] == UNSET || cells[m] == 0) {
+            cells[m] = said[m]
+            owner[m] = i
+        }
+    }
+}
+
 priv fn apply(r: Rule, mut cells: Vec<u64>) {
     // `;` starts the day afresh, but `off` for some hours takes away only those.
     if !r.additional && !(r.state == .Closed && r.spans.len() > 0) {
@@ -938,9 +1341,20 @@ priv fn apply(r: Rule, mut cells: Vec<u64>) {
             cells[m] = value
         }
     }
+    // Open ends first: a range that is sure wins over a guess.
     for s in r.spans {
-        for m in s.from..s.to {
-            cells[m] = value
+        if s.open_end {
+            let guess = if r.state == .Closed { value } else { code(.Unknown) }
+            for m in s.from..s.to {
+                cells[m] = guess
+            }
+        }
+    }
+    for s in r.spans {
+        if !s.open_end {
+            for m in s.from..s.to {
+                cells[m] = value
+            }
         }
     }
 }
@@ -980,7 +1394,8 @@ pub fn OpeningHours.state(h: OpeningHours, when: LocalTime, holidays: Holidays) 
 }
 
 /// When the state next differs from the state at `when`, and what it is then. Nothing if it
-/// stays the same for 400 days, or `when` does not exist.
+/// stays the same for 3000 days, over 8 years, which finds `Feb 29` and `week 53`; with sun
+/// times at a place, for 400 days. Nothing too if `when` does not exist.
 pub fn OpeningHours.next_change(h: OpeningHours, when: LocalTime, holidays: Holidays) -> Option<(LocalTime, OpenState)> {
     let .Some(first) = checked_day(when) else {
         return .None
@@ -988,7 +1403,15 @@ pub fn OpeningHours.next_change(h: OpeningHours, when: LocalTime, holidays: Holi
     let minute = (when.hour * 60 + when.minute).cast_unsigned()
     let now = h.day(first, holidays)[minute]
     let from = minute + 1
-    for day in first..first + 401 {
+    // Without sun times a day is told apart by which rules cover it and the day before, so
+    // each such kind of day is looked at once.
+    let moving = h.place.is_some() && std.slice.any(h.rules, { r => !r.sun.is_empty() })
+    let seen: Vec<(u64, u64)> = []
+    for day in first..first + (if moving { 401 } else { 3001 }) {
+        let kind = (h.covering(day - 1, holidays), h.covering(day, holidays))
+        if !moving && seen.contains(kind) {
+            continue
+        }
         let cells = h.day(day, holidays)
         for m in from..1440 {
             if cells[m] != now {
@@ -1000,7 +1423,22 @@ pub fn OpeningHours.next_change(h: OpeningHours, when: LocalTime, holidays: Holi
                 return .Some((at, state_of(cells[m])))
             }
         }
+        // The first day is only looked at from `when` on.
+        if from == 0 {
+            seen.push(kind)
+        }
         from = 0
     }
     .None
+}
+
+/// A bit for each rule that covers `day`; there are 64 rules at most.
+priv fn OpeningHours.covering(h: OpeningHours, day: i64, holidays: Holidays) -> u64 {
+    let out: u64 = 0
+    for i in 0..h.rules.len() {
+        if h.rules[i].covers(day, holidays) {
+            out |= 1u64 << i
+        }
+    }
+    out
 }

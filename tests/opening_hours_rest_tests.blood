@@ -66,7 +66,7 @@ test "ISO week numbers, leap years and the turn of the year" {
     hours_open_on("week 2-52/2", [20260105, 20260119, 20261221], [20260101, 20260112, 20261228])?
     hours_open_on("week 1-10,20: Mo", [20260105, 20260511], [20260504, 20260106])?
     hours_open_on("week 52-02", [20261221, 20261228, 20270111], [20261214, 20270118])?
-    hours_open_on("week 1, 2027 Jun 01", [20260101, 20270601], [20260601])?
+    hours_open_on("week 1 open, 2027 Jun 01", [20260101, 20270601], [20260601])?
     // The year is the calendar's, the week is ISO's.
     hours_open_on("2026 week 53", [20261231], [20270101])?
     hours_open_on("2026 Dec week 53", [20261231], [20261227])?
@@ -100,8 +100,8 @@ test "new syntax that is refused" {
         "2026 Jan 01,Feb 01", "Jan 01,2026 Feb 01", "2027 Feb 29", "2026 Feb 20-2027 Feb 29",
         "week", "week 0", "week 54", "week 001", "week 10-20/0", "week 50-02/2", "week 5/2", "week 1-",
         "easter +81 days", "easter +1", "easter+", "easter-10", "Mar-easter", "easter-Jun", "Apr 05-easter",
-        "Mar 22-easter", "easter-Apr 25", "2026 easter-Jan 01", "2026-2027 Jun 01-easter", "2026 Jan 05+",
-        "sunrise", "sunrise-sunset+", "(sunset)-22:00", "(sunset-1)-22:00", "(sunset-13:00)-22:00",
+        "Mar 22-easter", "easter-Apr 25", "2026 easter-Jan 01", "2026-2027 Jun 01-easter",
+        "sunrise", "sunrise-sunset++", "(sunset)-22:00", "(sunset-1)-22:00", "(sunset-13:00)-22:00",
         "2026 Jan-", "Jan- week 1", "Jan- sunrise-sunset", "(sunset-01:00-22:00", "(noon-01:00)-22:00", "10:00-(12:00)", "24/7 sunrise-sunset",
     ])
 }
@@ -218,7 +218,13 @@ test "next_change of hours that are over, or far off" {
         Option.Some((hours_when(20261231, 1000), OpenState.Open))
     // Week 53 comes back only after six years here.
     let rare = OpeningHours.parse("week 53")?
-    assert rare.next_change(hours_when(20270104, 0), none).is_none()
+    assert rare.next_change(hours_when(20270104, 0), none) ==
+        Option.Some((hours_when(20321227, 0), OpenState.Open))
+    let leap = OpeningHours.parse("Feb 29")?
+    assert leap.next_change(hours_when(20240301, 0), none) == Option.Some((hours_when(20280229, 0), OpenState.Open))
+    // 3000 days and no more.
+    assert OpeningHours.parse("2040")?.next_change(hours_when(20260101, 0), none).is_none()
+    assert OpeningHours.parse("24/7")?.next_change(hours_when(20260101, 0), none).is_none()
 }
 
 /// The next change found by asking every minute.
