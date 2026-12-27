@@ -1,0 +1,197 @@
+namespace osm_xml
+
+priv const POLY_SAMPLE: str = "australia_v\r\n1\r\n\t1.0E+01\t 0.0E+00\r\n   2.0E+01   0.0E+00\r\n   2.0E+01   1.0E+01\r\n\r\n   1.0E+01   1.0E+01\r\nEND\r\n!2\r\n 12 2\r\n 18 2\r\n 18 8\r\n 12 8\r\n 12 2\r\nEND\r\nEND\r\n\r\n"
+
+/// The kind `text` fails with, or "read".
+priv fn poly_outcome(text: str, options: Options) -> str {
+    try {
+        let _ = parse_poly(text, options)?
+        "read"
+    } catch {
+        Error { kind, .. } => "$kind".replace("ErrorKind.", ""),
+    }
+}
+
+priv fn poly_at(lat: f64, lon: f64) -> LatLon {
+    LatLon { lat, lon }
+}
+
+test "a .poly file is read and cuts with its hole" {
+    let sections = parse_poly(POLY_SAMPLE, Options {})?
+    assert sections.len() == 2 && !sections[0].hole && sections[1].hole
+    // Longitude first; not closed here, closed in the hole.
+    assert sections[0].points == [poly_at(0.0, 10.0), poly_at(0.0, 20.0), poly_at(10.0, 20.0), poly_at(10.0, 10.0)]
+    let hole = sections[1].points
+    assert hole.len() == 5 && hole[0] == hole[4] && hole[1] == poly_at(2.0, 18.0)
+    let doc = Document { nodes: [
+        Node { id: 1, lat: 1.0, lon: 11.0 },
+        Node { id: 2, lat: 5.0, lon: 15.0 },
+        Node { id: 3, lat: 15.0, lon: 5.0 },
+    ] }
+    let cut = doc.cut_poly(sections, false)
+    assert cut.nodes.len() == 1 && cut.nodes[0].id == 1
+    assert parse_poly("\u{FEFF}x\n1\n0 0\n1 0\n1 1\nEND\nEND", Options {})?.len() == 1
+}
+
+test "damaged and cut off .poly files are errors" {
+    // Every proper beginning of a file, up to the last END, fails.
+    let whole = "n\n1\n0 0\n1 0\n1 1\nEND\n!2\n0.1 0.1\n0.2 0.1\n0.2 0.2\nEND\nEND"
+    for i in 0..whole.len() {
+        assert poly_outcome(whole[0..i].clone(), Options {}) != "read"
+    }
+    assert poly_outcome(whole, Options {}) == "read"
+    assert poly_outcome("$whole\nx", Options {}) == "Syntax"
+    assert poly_outcome("n\n1\n0 0\n1 0\nEND\nEND", Options {}) == "BadValue"
+    assert poly_outcome("n\n1\n0 0\n1 0\n0 0\nEND\nEND", Options {}) == "BadValue"
+    assert poly_outcome("n\n!1\n0 0\n1 0\n1 1\nEND\nEND", Options {}) == "Missing"
+    assert poly_outcome("n\nEND", Options {}) == "Missing"
+    for line in ["0", "0 0 0"] {
+        assert poly_outcome("n\n1\n$line\n1 0\n1 1\n0 1\nEND\nEND", Options {}) == "Syntax"
+    }
+    for line in ["a 0", "NaN 0", "inf 0", "361 0", "0 91", "-361 0", "0 -91"] {
+        assert poly_outcome("n\n1\n$line\n1 0\n1 1\n0 1\nEND\nEND", Options {}) == "BadValue"
+    }
+    // 360 degrees wide is the whole Earth, more is not.
+    assert poly_outcome("n\n1\n-180 0\n180 0\n0 9\nEND\nEND", Options {}) == "read"
+    assert poly_outcome("n\n1\n-180 0\n181 0\n0 9\nEND\nEND", Options {}) == "BadValue"
+    assert poly_outcome(whole, Options { max_bytes: whole.len() }) == "read"
+    assert poly_outcome(whole, Options { max_bytes: whole.len() - 1 }) == "Limit"
+    // Two sections and six positions.
+    assert poly_outcome(whole, Options { max_elements: 8 }) == "read"
+    assert poly_outcome(whole, Options { max_elements: 7 }) == "Limit"
+    let at: u64 = try {
+        let _ = parse_poly("n\n1\nx y\nEND\nEND", Options {})?
+        0
+    } catch {
+        Error { at, .. } => at,
+    }
+    assert at == 7
+}
+
+/// A closed square with its lower corner at (`south`, `west`).
+priv fn poly_square(south: f64, west: f64, side: f64) -> Ring {
+    let east = if west + side > 180.0 { west + side - 360.0 } else { west + side }
+    let points: Vec<LatLon> = [
+        poly_at(south, west), poly_at(south, east), poly_at(south + side, east),
+        poly_at(south + side, west), poly_at(south, west),
+    ]
+    Ring { nodes: [], points }
+}
+
+priv fn poly_written(area: Area) -> str {
+    try { write_poly(area)? } catch {
+        Error { kind, id, .. } => "$kind $id".replace("ErrorKind.", ""),
+    }
+}
+
+test "an area is written, larger polygons first" {
+    let area = Area { kind: .Relation, id: 7, tags: [], polygons: [
+        Polygon { outer: poly_square(2.0, 2.0, 1.0), holes: [] },
+        Polygon { outer: poly_square(0.0, 0.0, 9.0), holes: [poly_square(1.0, 1.0, 5.0)] },
+    ] }
+    let text = write_poly(area)?
+    assert text.starts_with("relation_7\n1\n   0.0   0.0\n   9.0   0.0\n")
+    assert text.contains("END\n!2\n   1.0   1.0\n") && text.contains("END\n3\n   2.0   2.0\n")
+    assert text.ends_with("END\nEND\n")
+    assert parse_poly(text, Options {})? == [
+        PolySection { hole: false, points: area.polygons[1].outer.points.clone() },
+        PolySection { hole: true, points: area.polygons[1].holes[0].points.clone() },
+        PolySection { hole: false, points: area.polygons[0].outer.points.clone() },
+    ]
+    // Across the 180th meridian the box is narrow, not the whole Earth.
+    let wrapped = Area { kind: .Way, id: 3, tags: [], polygons: [
+        Polygon { outer: poly_square(0.0, 179.0, 2.0), holes: [] },
+        Polygon { outer: poly_square(0.0, 0.0, 3.0), holes: [] },
+    ] }
+    assert write_poly(wrapped)?.starts_with("way_3\n1\n   0.0   0.0\n")
+}
+
+test "what parse_poly would refuse is not written" {
+    assert poly_written(Area { kind: .Way, id: 4, tags: [], polygons: [] }) == "BadValue 4"
+    for ring in [
+        Ring { nodes: [], points: [poly_at(0.0, 0.0), poly_at(1.0, 0.0), poly_at(0.0, 0.0)] },
+        Ring { nodes: [], points: [poly_at(91.0, 0.0), poly_at(1.0, 0.0), poly_at(1.0, 1.0)] },
+        Ring { nodes: [], points: [poly_at(0.0, std.f64.NAN), poly_at(1.0, 0.0), poly_at(1.0, 1.0)] },
+    ] {
+        assert poly_written(Area { kind: .Way, id: 4, tags: [], polygons: [Polygon { outer: ring.clone(), holes: [] }] }) == "BadValue 4"
+    }
+}
+
+/// The ids 1, 2, ... of the places that `text` keeps.
+priv fn poly_kept(text: str, places: Vec<(f64, f64)>) -> Vec<i64> fails { Error } {
+    let doc = Document {}
+    for p in places {
+        doc.nodes.push(Node { id: doc.nodes.len().to_i64() + 1, lat: p.0, lon: p.1 })
+    }
+    let out: Vec<i64> = []
+    for n in doc.cut_poly(parse_poly(text, Options {})?, false).nodes {
+        out.push(n.id)
+    }
+    out
+}
+
+test "sections are added and taken away in file order" {
+    let places: Vec<(f64, f64)> = [(5.0, 2.0), (5.0, 7.0), (5.0, 12.0), (5.0, 20.0)]
+    let left = "0 0\n10 0\n10 10\n0 10\nEND\n"
+    let right = "5 0\n15 0\n15 10\n5 10\nEND\n"
+    // Overlapping: the middle is in both and still inside.
+    assert poly_kept("n\n1\n${left}2\n${right}END", places)? == [1, 2, 3]
+    // A hole that reaches out of its polygon takes away only what is there.
+    assert poly_kept("n\n1\n${left}!2\n${right}END", places)? == [1]
+    // The same two the other way round: what comes after the hole is added again.
+    assert poly_kept("n\n!2\n${right}1\n${left}END", places)? == [1, 2]
+}
+
+test "edges go the way they are written" {
+    let places: Vec<(f64, f64)> = [(-70.0, -179.0), (-70.0, 0.0), (-70.0, 179.0), (-50.0, 0.0), (-70.0, 180.0)]
+    // All round the Earth, as an outline of Antarctica does.
+    assert poly_kept("n\n1\n-180 -90\n180 -90\n180 -60\n-180 -60\nEND\nEND", places)? == [1, 2, 3, 5]
+    // Whichever corner comes first, here one at the top.
+    assert poly_kept("n\n1\n0 10\n0 0\n10 0\n10 10\nEND\nEND", [(5.0, 5.0), (9.0, 1.0), (5.0, 11.0)])? == [1, 2]
+    // Beyond 180, east and west, is the other side.
+    let far: Vec<(f64, f64)> = [(1.0, 175.0), (1.0, -175.0), (1.0, 165.0), (1.0, -165.0)]
+    assert poly_kept("n\n1\n170 0\n190 0\n190 2\n170 2\nEND\nEND", far)? == [1, 2]
+    assert poly_kept("n\n1\n-190 0\n-170 0\n-170 2\n-190 2\nEND\nEND", far)? == [1, 2]
+}
+
+test "a ring across the 180th meridian is written as two sections" {
+    let area = Area { kind: .Way, id: 3, tags: [], polygons: [
+        Polygon { outer: poly_square(0.0, 176.0, 8.0), holes: [poly_square(2.0, 178.0, 4.0)] },
+    ] }
+    let text = write_poly(area)?
+    let sections = parse_poly(text, Options {})?
+    assert sections.len() == 4 && !sections[1].hole && sections[2].hole && sections[3].hole
+    // No edge is wide, so readers that know nothing of the meridian are right too.
+    for s in sections {
+        let (west, east) = poly_west_east(s.points)
+        assert east - west < 5.0 && west >= -180.0 && east <= 180.0
+    }
+    assert poly_kept(text, [(1.0, 177.0), (1.0, -177.0), (4.0, 179.0), (4.0, -179.0), (4.0, 170.0), (4.0, -170.0)])? == [1, 2]
+}
+
+test "written and read back, then cut, is the same as cut_area" {
+    verify.property(seed: 3, trials: 300) { mut t =>
+        // Squares in cells of a grid that starts anywhere, also across the 180th meridian.
+        let start = -180.0 + t.pick(360).to_f64()
+        let polygons: Vec<Polygon> = []
+        for cell in 0..3 {
+            let west = turn(start + cell.to_f64() * 10.0 + t.pick(3).to_f64())
+            let side = 3.0 + t.pick(5).to_f64()
+            let holes: Vec<Ring> = []
+            if t.pick(2) == 1 {
+                holes.push(poly_square(1.0, turn(west + 1.0), side - 2.0))
+            }
+            polygons.push(Polygon { outer: poly_square(0.0, west, side), holes: move holes })
+        }
+        // Half degrees are never on an edge.
+        let doc = Document {}
+        for i in 0..40 {
+            doc.nodes.push(Node { id: i.to_i64(), lat: t.pick(10).to_f64() - 0.5, lon: turn(start + t.pick(32).to_f64() - 0.5) })
+        }
+        let area = Area { kind: .Relation, id: 1, tags: [], polygons }
+        let sections = try { parse_poly(write_poly(area)?, Options {})? } catch {
+            Error { .. } => return false,
+        }
+        doc.cut_poly(sections, false) == doc.cut_area(area, false)
+    }
+}
