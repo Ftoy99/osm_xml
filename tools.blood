@@ -1,0 +1,502 @@
+/// Jobs on a whole `Document`: picking elements with what they refer to, cutting to a polygon,
+/// checking references, sorting, renumbering and counting.
+namespace osm_xml
+
+/// Ids of the relation members, ways and nodes still to be taken, and which relations are.
+priv struct Picked {
+    nodes: Vec<i64>
+    ways: Vec<i64>
+    relations: Vec<bool>
+}
+
+/// The elements `keep` says yes to; it is asked once for each that is not deleted. With
+/// `referenced` also what they name: the nodes of ways and the members of relations, and so on
+/// down. Order and `bounds` stay. What is named but not in the document is passed over.
+pub fn Document.filter(doc: Document, keep: (MemberKind, i64, Vec<Tag>) -> bool, referenced: bool) -> Document {
+    let picked = Picked { nodes: [], ways: [], relations: Vec.filled(doc.relations.len(), false) }
+    let queue: Vec<u64> = []
+    for i in 0..doc.relations.len() {
+        if !doc.relations[i].deleted && keep(.Relation, doc.relations[i].id, doc.relations[i].tags) {
+            picked.relations[i] = true
+            queue.push(i)
+        }
+    }
+    if referenced {
+        let order: Vec<(i64, u64)> = []
+        for i in 0..doc.relations.len() {
+            order.push((doc.relations[i].id, i))
+        }
+        let by_id = ids_of(move order)
+        // Each id is looked up once, so relations that hold each other end the walk.
+        let followed = Vec.filled(doc.relations.len(), false)
+        let done: u64 = 0
+        while done < queue.len() {
+            let at = queue[done]
+            done += 1
+            for m in doc.relations[at].members {
+                match m.kind {
+                    .Node => picked.nodes.push(m.id),
+                    .Way => picked.ways.push(m.id),
+                    .Relation => {
+                        let first = std.slice.partition_point(by_id.list) { pair => pair.0 < m.id }
+                        if first < followed.len() && !followed[first] && by_id.list[first].0 == m.id {
+                            followed[first] = true
+                            let k = first
+                            while k < by_id.list.len() && by_id.list[k].0 == m.id {
+                                let child = by_id.list[k].1
+                                if !picked.relations[child] && !doc.relations[child].deleted {
+                                    picked.relations[child] = true
+                                    queue.push(child)
+                                }
+                                k += 1
+                            }
+                        }
+                    },
+                    .Other => {},
+                }
+            }
+        }
+    }
+    let out = Document { bounds: doc.bounds }
+    picked.ways.sort()
+    for w in doc.ways {
+        if !w.deleted && (keep(.Way, w.id, w.tags) || position_of(picked.ways, w.id) is .Some(_)) {
+            out.ways.push(w.clone())
+            if referenced {
+                for r in w.refs {
+                    picked.nodes.push(r)
+                }
+            }
+        }
+    }
+    picked.nodes.sort()
+    for n in doc.nodes {
+        if !n.deleted && (keep(.Node, n.id, n.tags) || position_of(picked.nodes, n.id) is .Some(_)) {
+            out.nodes.push(n.clone())
+        }
+    }
+    for i in 0..doc.relations.len() {
+        if picked.relations[i] {
+            out.relations.push(doc.relations[i].clone())
+        }
+    }
+    out
+}
+
+/// The elements with the given ids, and with `referenced` what they name, as `filter` does.
+pub fn Document.with_ids(doc: Document, nodes: Vec<i64>, ways: Vec<i64>, relations: Vec<i64>, referenced: bool) -> Document {
+    let n = nodes.clone()
+    let w = ways.clone()
+    let r = relations.clone()
+    n.sort()
+    w.sort()
+    r.sort()
+    doc.filter({ kind, id, _ =>
+        match kind {
+            .Node => position_of(n, id) is .Some(_),
+            .Way => position_of(w, id) is .Some(_),
+            .Relation => position_of(r, id) is .Some(_),
+            .Other => false,
+        }
+    }, referenced)
+}
+
+/// The ways and relations that name the element itself: ways with that node, relations with
+/// that member. One step up only.
+pub fn Document.parents(doc: Document, kind: MemberKind, id: i64) -> Document {
+    let out = Document { bounds: doc.bounds }
+    if kind is .Node {
+        for w in doc.ways {
+            if !w.deleted && (std.slice.any(w.refs) { r => r == id }) {
+                out.ways.push(w.clone())
+            }
+        }
+    }
+    for x in doc.relations {
+        if !x.deleted && (std.slice.any(x.members) { m => m.kind == kind && m.id == id }) {
+            out.relations.push(x.clone())
+        }
+    }
+    out
+}
+
+/// The part of `doc` inside the rings, by the rules of `cut`. A point is inside if it is
+/// inside an odd number of rings, so a ring in a ring is a hole. A ring may be closed or not.
+/// Edges are straight in latitude and longitude and take the short way round, as in `areas`;
+/// which side a node exactly on an edge falls is not defined. `bounds` is left empty.
+pub fn Document.cut_polygon(doc: Document, rings: Vec<Vec<LatLon>>, complete_ways: bool) -> Document {
+    // (latitude, position of the node), south to north, so that an edge only meets the nodes
+    // level with it.
+    let level: Vec<(f64, u64)> = []
+    for i in 0..doc.nodes.len() {
+        let n = doc.nodes[i].clone()
+        if !n.deleted && std.f64.abs(n.lat) <= 90.0 && std.f64.abs(n.lon) <= 180.0 {
+            level.push((n.lat, i))
+        }
+    }
+    level.sort_by { (a: (f64, u64), b: (f64, u64)) -> Ordering =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) }
+    }
+    let odd = Vec.filled(doc.nodes.len(), false)
+    for ring in rings {
+        if ring.is_empty() {
+            continue
+        }
+        let closed = ring.clone()
+        closed.push(ring[0])
+        let x = unwrapped(closed)
+        let west = x[0]
+        for v in x {
+            west = std.f64.min(west, v)
+        }
+        for i in 1..closed.len() {
+            let y1 = closed[i - 1].lat
+            let y2 = closed[i].lat
+            let low = std.f64.min(y1, y2)
+            let high = std.f64.max(y1, y2)
+            let k = std.slice.partition_point(level) { pair => pair.0 < low }
+            while k < level.len() && level[k].0 < high {
+                let at = level[k].1
+                let px = west + std.f64.rem_euclid(doc.nodes[at].lon - west, 360.0)
+                if x[i - 1] + (level[k].0 - y1) / (y2 - y1) * (x[i] - x[i - 1]) > px {
+                    odd[at] = !odd[at]
+                }
+                k += 1
+            }
+        }
+    }
+    let inside: Vec<i64> = []
+    for i in 0..doc.nodes.len() {
+        if odd[i] {
+            inside.push(doc.nodes[i].id)
+        }
+    }
+    inside.sort()
+    cut_around(doc, inside, complete_ways)
+}
+
+/// `cut_polygon` with the outer rings and holes of an area from `areas`.
+pub fn Document.cut_area(doc: Document, area: Area, complete_ways: bool) -> Document {
+    let rings: Vec<Vec<LatLon>> = []
+    for p in area.polygons {
+        rings.push(p.outer.points.clone())
+        for h in p.holes {
+            rings.push(h.points.clone())
+        }
+    }
+    doc.cut_polygon(rings, complete_ways)
+}
+
+/// Ids that are named but not there, each once, ascending.
+@derive(Eq, Show)
+pub struct MissingRefs {
+    pub nodes: Vec<i64> = []
+    pub ways: Vec<i64> = []
+    pub relations: Vec<i64> = []
+}
+
+/// What the ways and relations name and the document does not have. A deleted element is not
+/// there, and what it names is not asked for.
+pub fn Document.missing_refs(doc: Document) -> MissingRefs {
+    let nodes: Vec<i64> = []
+    let ways: Vec<i64> = []
+    let relations: Vec<i64> = []
+    for w in doc.ways {
+        if !w.deleted {
+            for r in w.refs {
+                nodes.push(r)
+            }
+        }
+    }
+    for x in doc.relations {
+        if !x.deleted {
+            for m in x.members {
+                match m.kind {
+                    .Node => nodes.push(m.id),
+                    .Way => ways.push(m.id),
+                    .Relation => relations.push(m.id),
+                    .Other => {},
+                }
+            }
+        }
+    }
+    let have_nodes: Vec<i64> = []
+    for n in doc.nodes {
+        if !n.deleted {
+            have_nodes.push(n.id)
+        }
+    }
+    let have_ways: Vec<i64> = []
+    for w in doc.ways {
+        if !w.deleted {
+            have_ways.push(w.id)
+        }
+    }
+    let have_relations: Vec<i64> = []
+    for x in doc.relations {
+        if !x.deleted {
+            have_relations.push(x.id)
+        }
+    }
+    MissingRefs { nodes: absent(move nodes, move have_nodes), ways: absent(move ways, move have_ways), relations: absent(move relations, move have_relations) }
+}
+
+priv fn absent(move named: Vec<i64>, move have: Vec<i64>) -> Vec<i64> {
+    named.sort()
+    have.sort()
+    let out: Vec<i64> = []
+    for id in named {
+        if position_of(have, id) is .None && (out.is_empty() || out[out.len() - 1] != id) {
+            out.push(id)
+        }
+    }
+    out
+}
+
+/// (id, version, where it is now), ascending.
+priv fn sorted_order(move keys: Vec<(i64, i64, u64)>) -> Vec<(i64, i64, u64)> {
+    keys.sort_by { (a: (i64, i64, u64), b: (i64, i64, u64)) -> Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
+    keys
+}
+
+/// Puts nodes, ways and relations each in ascending order of id (negative ids first), the
+/// versions of one id from old to new.
+pub fn Document.sort(mut doc: Document) {
+    let keys: Vec<(i64, i64, u64)> = []
+    for i in 0..doc.nodes.len() {
+        keys.push((doc.nodes[i].id, doc.nodes[i].info.version, i))
+    }
+    let nodes: Vec<Node> = Vec.with_capacity(doc.nodes.len())
+    for k in sorted_order(move keys) {
+        nodes.push(doc.nodes[k.2].clone())
+    }
+    let way_keys: Vec<(i64, i64, u64)> = []
+    for i in 0..doc.ways.len() {
+        way_keys.push((doc.ways[i].id, doc.ways[i].info.version, i))
+    }
+    let ways: Vec<Way> = Vec.with_capacity(doc.ways.len())
+    for k in sorted_order(move way_keys) {
+        ways.push(doc.ways[k.2].clone())
+    }
+    let relation_keys: Vec<(i64, i64, u64)> = []
+    for i in 0..doc.relations.len() {
+        relation_keys.push((doc.relations[i].id, doc.relations[i].info.version, i))
+    }
+    let relations: Vec<Relation> = Vec.with_capacity(doc.relations.len())
+    for k in sorted_order(move relation_keys) {
+        relations.push(doc.relations[k.2].clone())
+    }
+    doc.nodes = move nodes
+    doc.ways = move ways
+    doc.relations = move relations
+}
+
+/// Old ids, ascending, each with its new one.
+priv struct Renumbering { old: Vec<i64>, new: Vec<i64> }
+
+/// Numbers the ids of `list` from `start` in the order they first appear.
+priv fn renumbering(list: Vec<i64>, start: i64) -> Renumbering fails { Error } {
+    let order: Vec<(i64, u64)> = []
+    for i in 0..list.len() {
+        order.push((list[i], i))
+    }
+    let by_id = ids_of(move order)
+    // (first appearance, place in `old`)
+    let firsts: Vec<(u64, u64)> = []
+    let old: Vec<i64> = []
+    for pair in by_id.list {
+        if old.is_empty() || old[old.len() - 1] != pair.0 {
+            firsts.push((pair.1, old.len()))
+            old.push(pair.0)
+        }
+    }
+    if old.len() > 0 && start > std.i64.MAX - (old.len() - 1).to_i64() {
+        fail bad(.BadValue, start, "not enough ids after the start")
+    }
+    firsts.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => a.0.cmp(b.0) }
+    let new = Vec.filled(old.len(), start)
+    for i in 0..firsts.len() {
+        new[firsts[i].1] = start + i.to_i64()
+    }
+    Renumbering { old: move old, new: move new }
+}
+
+/// Every id in `list` is in the renumbering.
+priv fn Renumbering.of(r: Renumbering, id: i64) -> i64 {
+    if position_of(r.old, id) is .Some(k) { r.new[k] } else { id }
+}
+
+/// The document with nodes, ways and relations each numbered `start`, `start + 1`, ... in the
+/// order they are in (`sort` first for the order of the old ids). References follow. Ids that
+/// are named but missing get the numbers after the last, so that they stay missing. Versions of
+/// one id keep sharing it. Members of kind `Other` are not touched. Fails with `.BadValue` if
+/// the ids after `start` run out.
+pub fn Document.renumber(doc: Document, start: i64) -> Document fails { Error } {
+    let nodes: Vec<i64> = []
+    let ways: Vec<i64> = []
+    let relations: Vec<i64> = []
+    for n in doc.nodes {
+        nodes.push(n.id)
+    }
+    for w in doc.ways {
+        ways.push(w.id)
+    }
+    for x in doc.relations {
+        relations.push(x.id)
+    }
+    for w in doc.ways {
+        for r in w.refs {
+            nodes.push(r)
+        }
+    }
+    for x in doc.relations {
+        for m in x.members {
+            match m.kind {
+                .Node => nodes.push(m.id),
+                .Way => ways.push(m.id),
+                .Relation => relations.push(m.id),
+                .Other => {},
+            }
+        }
+    }
+    let node_ids = renumbering(nodes, start)?
+    let way_ids = renumbering(ways, start)?
+    let relation_ids = renumbering(relations, start)?
+    let out = doc.clone()
+    for n in mut out.nodes {
+        n.id = node_ids.of(n.id)
+    }
+    for w in mut out.ways {
+        w.id = way_ids.of(w.id)
+        for r in mut w.refs {
+            r = node_ids.of(r)
+        }
+    }
+    for x in mut out.relations {
+        x.id = relation_ids.of(x.id)
+        for m in mut x.members {
+            m.id = match m.kind {
+                .Node => node_ids.of(m.id),
+                .Way => way_ids.of(m.id),
+                .Relation => relation_ids.of(m.id),
+                .Other => m.id,
+            }
+        }
+    }
+    out
+}
+
+/// How often a key, or a key with one value, is used. `value` is empty when keys are counted.
+@derive(Eq, Show)
+pub struct TagCount {
+    pub key: str
+    pub value: str
+    pub count: u64
+}
+
+/// The tags of all elements that are not deleted, counted by key, or with `by_value` by key
+/// and value. Sorted by key, then value.
+pub fn Document.tag_counts(doc: Document, by_value: bool) -> Vec<TagCount> {
+    let all: Vec<(str, str)> = []
+    for n in doc.nodes {
+        if !n.deleted {
+            collect(mut all, n.tags, by_value)
+        }
+    }
+    for w in doc.ways {
+        if !w.deleted {
+            collect(mut all, w.tags, by_value)
+        }
+    }
+    for x in doc.relations {
+        if !x.deleted {
+            collect(mut all, x.tags, by_value)
+        }
+    }
+    all.sort_by { (a: (str, str), b: (str, str)) -> Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    }
+    let out: Vec<TagCount> = []
+    for pair in all {
+        if !out.is_empty() && out[out.len() - 1].key == pair.0 && out[out.len() - 1].value == pair.1 {
+            out[out.len() - 1].count += 1
+        } else {
+            out.push(TagCount { key: pair.0.clone(), value: pair.1.clone(), count: 1 })
+        }
+    }
+    out
+}
+
+priv fn collect(mut all: Vec<(str, str)>, tags: Vec<Tag>, by_value: bool) {
+    for t in tags {
+        all.push((t.key.clone(), if by_value { t.value.clone() } else { "" }))
+    }
+}
+
+/// What is in a document. The counts take every element in the lists, deleted ones and each
+/// version too.
+@derive(Eq, Show)
+pub struct Summary {
+    pub nodes: u64 = 0
+    pub ways: u64 = 0
+    pub relations: u64 = 0
+    /// Round the nodes, as `bounding_box`, not what the file says.
+    pub bounds: Option<Bounds> = .None
+    /// The oldest and newest timestamp, empty where no element has one.
+    pub oldest: str = ""
+    pub newest: str = ""
+    pub max_node_id: Option<i64> = .None
+    pub max_way_id: Option<i64> = .None
+    pub max_relation_id: Option<i64> = .None
+    /// Whether `sort` would change nothing.
+    pub sorted: bool = true
+}
+
+pub fn Document.summary(doc: Document) -> Summary {
+    let s = Summary { nodes: doc.nodes.len(), ways: doc.ways.len(), relations: doc.relations.len(), bounds: doc.bounding_box() }
+    let node_last = (std.i64.MIN, std.i64.MIN)
+    for n in doc.nodes {
+        s.max_node_id = .Some(std.num.max(s.max_node_id ?? n.id, n.id))
+        let key = (n.id, n.info.version)
+        if key.0 < node_last.0 || (key.0 == node_last.0 && key.1 < node_last.1) {
+            s.sorted = false
+        }
+        node_last = key
+        see_time(mut s, n.info.timestamp)
+    }
+    let way_last = (std.i64.MIN, std.i64.MIN)
+    for w in doc.ways {
+        s.max_way_id = .Some(std.num.max(s.max_way_id ?? w.id, w.id))
+        let key = (w.id, w.info.version)
+        if key.0 < way_last.0 || (key.0 == way_last.0 && key.1 < way_last.1) {
+            s.sorted = false
+        }
+        way_last = key
+        see_time(mut s, w.info.timestamp)
+    }
+    let relation_last = (std.i64.MIN, std.i64.MIN)
+    for x in doc.relations {
+        s.max_relation_id = .Some(std.num.max(s.max_relation_id ?? x.id, x.id))
+        let key = (x.id, x.info.version)
+        if key.0 < relation_last.0 || (key.0 == relation_last.0 && key.1 < relation_last.1) {
+            s.sorted = false
+        }
+        relation_last = key
+        see_time(mut s, x.info.timestamp)
+    }
+    s
+}
+
+/// Times of one fixed form sort as text.
+priv fn see_time(mut s: Summary, stamp: str) {
+    if !stamp.is_empty() {
+        if s.oldest.is_empty() || stamp.cmp(s.oldest) == .Less {
+            s.oldest = stamp.clone()
+        }
+        if s.newest.is_empty() || stamp.cmp(s.newest) == .Greater {
+            s.newest = stamp.clone()
+        }
+    }
+}
