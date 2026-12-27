@@ -1,0 +1,592 @@
+namespace osm_xml
+
+/// Metres per degree at the equator.
+const MATCH_DEGREE: f64 = 111195.08
+
+fn match_at(east: f64, north: f64) -> LatLon {
+    LatLon { lat: north / MATCH_DEGREE, lon: east / MATCH_DEGREE }
+}
+
+fn match_node(mut doc: Document, id: i64, east: f64, north: f64) {
+    let at = match_at(east, north)
+    doc.nodes.push(Node { id, lat: at.lat, lon: at.lon })
+}
+
+fn match_way(mut doc: Document, id: i64, refs: Vec<i64>, oneway: bool) {
+    let tags: Vec<Tag> = [Tag { key: "highway", value: "residential" }]
+    if oneway {
+        tags.push(Tag { key: "oneway", value: "yes" })
+    }
+    doc.ways.push(Way { id, refs: refs.clone(), tags })
+}
+
+/// A grid of `size` by `size` two-way streets, 100 m apart; node `1 + x + 100 y`.
+fn match_grid(size: i64) -> Document {
+    let doc = Document {}
+    for y in 0..size {
+        for x in 0..size {
+            match_node(mut doc, 1 + x + 100 * y, 100.0 * x.to_f64(), 100.0 * y.to_f64())
+        }
+    }
+    for i in 0..size {
+        let row: Vec<i64> = []
+        let column: Vec<i64> = []
+        for k in 0..size {
+            row.push(1 + k + 100 * i)
+            column.push(1 + i + 100 * k)
+        }
+        match_way(mut doc, 1000 + i, row, false)
+        match_way(mut doc, 2000 + i, column, false)
+    }
+    doc
+}
+
+/// A number in -1..1 that depends on `seed` and `i` only.
+fn match_noise(seed: u64, i: u64) -> f64 {
+    let x: u64 = (seed * 1009 + i) % 1_000_003
+    let y: u64 = (x * 2654435761 + 12345) % 4294967291
+    let z: u64 = (y * y) % 4294967291
+    (z % 2001).to_f64() / 1000.0 - 1.0
+}
+
+/// A point every `spacing` metres along the straight stretches between the corners.
+fn match_walk(corners: Vec<(f64, f64)>, spacing: f64, noise: f64, seed: u64) -> Vec<LatLon> {
+    let out: Vec<LatLon> = []
+    let n: u64 = 0
+    for c in 1..corners.len() {
+        let a = corners[c - 1]
+        let b = corners[c]
+        let length = std.f64.sqrt((b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1))
+        let along = 0.0
+        while along < length {
+            let t = along / length
+            out.push(match_at(a.0 + (b.0 - a.0) * t + noise * match_noise(seed, 2 * n), a.1 + (b.1 - a.1) * t + noise * match_noise(seed, 2 * n + 1)))
+            n += 1
+            along += spacing
+        }
+    }
+    out
+}
+
+/// The OpenStreetMap ids of the nodes passed by the edges of a part.
+fn match_ids(net: Network, part: MatchedPart) -> Vec<i64> {
+    let out: Vec<i64> = [net.nodes[net.edges[part.edges[0]].from].id]
+    for e in part.edges {
+        out.push(net.nodes[net.edges[e].to].id)
+    }
+    out
+}
+
+test "a noisy track gives back the route it was made from" (seed: u64) {
+    let net = match_grid(5).network(.{})
+    let track = match_walk([(50.0, 100.0), (200.0, 100.0), (200.0, 300.0), (350.0, 300.0)], 23.0, 6.0, seed)
+    let found = net.match_track(track, .{})
+    assert found.parts.len() == 1
+    assert match_ids(net, found.parts[0]) == [101, 102, 103, 203, 303, 304, 305]
+    assert std.f64.abs(found.parts[0].metres - 500.0) < 25.0
+    assert found.parts[0].first == 0 && found.parts[0].last == track.len() - 1
+    assert found.points.len() == track.len()
+    let shape = found.parts[0].points
+    assert std.f64.abs(length_metres(shape) - found.parts[0].metres) < 0.1
+}
+
+test "of parallel streets the track stays on one" (seed: u64) {
+    let doc = Document {}
+    match_node(mut doc, 1, 0.0, 0.0)
+    match_node(mut doc, 2, 600.0, 0.0)
+    match_node(mut doc, 3, 0.0, 14.0)
+    match_node(mut doc, 4, 600.0, 14.0)
+    match_way(mut doc, 10, [1, 2], false)
+    match_way(mut doc, 11, [3, 4], false)
+    let net = doc.network(.{})
+    let found = net.match_track(match_walk([(20.0, 12.0), (500.0, 12.0)], 15.0, 6.0, seed), .{})
+    assert found.parts.len() == 1 && found.parts[0].edges.len() == 1
+    let e = net.edges[found.parts[0].edges[0]]
+    assert e.way == 11 && net.nodes[e.from].id == 3
+}
+
+test "one-way streets are only travelled their way" {
+    let doc = Document {}
+    match_node(mut doc, 1, 0.0, 0.0)
+    match_node(mut doc, 2, 600.0, 0.0)
+    match_node(mut doc, 3, 0.0, 12.0)
+    match_node(mut doc, 4, 600.0, 12.0)
+    match_way(mut doc, 10, [1, 2], true)
+    match_way(mut doc, 11, [4, 3], true)
+    let both = doc.network(.{})
+    // Heading west, nearer to the street that goes east.
+    let west = match_walk([(500.0, 4.0), (100.0, 4.0)], 30.0, 0.0, 0)
+    let found = both.match_track(west, .{})
+    assert found.parts.len() == 1 && both.edges[found.parts[0].edges[0]].way == 11
+    // With the eastbound street alone there is no such way, and no pretending to stand still.
+    doc.ways.truncate(1)
+    let one = doc.network(.{})
+    let wrong = one.match_track(west, .{})
+    assert wrong.parts.len() > 3
+    for part in wrong.parts {
+        assert part.metres == 0.0
+    }
+}
+
+test "standing still, small steps back and repeated points" {
+    let net = match_grid(2).network(.{})
+    let track: Vec<LatLon> = [match_at(20.0, 1.0), match_at(40.0, -1.0), match_at(40.0, -1.0), match_at(43.0, 2.0), match_at(24.0, 0.0), match_at(60.0, 0.0), match_at(61.0, 0.0)]
+    let found = net.match_track(track, .{ gps_metres: 5.0 })
+    assert found.parts.len() == 1 && found.parts[0].edges.len() == 1
+    assert match_ids(net, found.parts[0]) == [1, 2]
+    // From 20 to 61, the step back to 24 adds nothing.
+    assert std.f64.abs(found.parts[0].metres - 41.0) < 0.1
+    assert found.points[2].is_none() && found.points[3].is_none()
+    assert found.points[4] is .Some(s) && std.f64.abs(s.fraction - 0.24) < 0.001
+    // The last point is used however near.
+    assert found.points[6] is .Some(t) && std.f64.abs(t.fraction - 0.61) < 0.001 && std.f64.abs(t.metres) < 0.001
+}
+
+test "a gap starts a new part" {
+    let doc = Document {}
+    match_node(mut doc, 1, 0.0, 0.0)
+    match_node(mut doc, 2, 200.0, 0.0)
+    match_node(mut doc, 3, 260.0, 0.0)
+    match_node(mut doc, 4, 500.0, 0.0)
+    match_way(mut doc, 10, [1, 2], false)
+    match_way(mut doc, 11, [3, 4], false)
+    let net = doc.network(.{})
+    // No way between the two streets.
+    let apart = net.match_track(match_walk([(20.0, 0.0), (480.0, 0.0)], 40.0, 0.0, 0), .{ radius_metres: 25.0 })
+    assert apart.parts.len() == 2
+    assert net.edges[apart.parts[0].edges[0]].way == 10 && net.edges[apart.parts[1].edges[0]].way == 11
+    assert apart.parts[1].first == apart.parts[0].last + 1
+    // Up to three points far from every street are passed over; with four a new part starts.
+    for far in [1u64, 3, 4] {
+        let lost: Vec<LatLon> = [match_at(20.0, 0.0), match_at(60.0, 0.0)]
+        for i in 0..far {
+            lost.push(match_at(100.0, 300.0))
+        }
+        lost.push(match_at(140.0, 0.0))
+        lost.push(match_at(180.0, 0.0))
+        let found = net.match_track(lost, .{})
+        assert found.points[2].is_none() && found.points[1 + far].is_none() && found.points[2 + far].is_some()
+        if far <= 3 {
+            assert found.parts.len() == 1 && std.f64.abs(found.parts[0].metres - 160.0) < 0.1
+        } else {
+            assert found.parts.len() == 2 && found.parts[0].last == 1 && found.parts[1].first == 2 + far
+        }
+    }
+    // A good point in between starts the count again.
+    let often: Vec<LatLon> = [match_at(20.0, 0.0)]
+    for x in [60.0f64, 100.0, 140.0] {
+        for i in 0..2 {
+            often.push(match_at(100.0, 300.0))
+        }
+        often.push(match_at(x, 0.0))
+    }
+    assert net.match_track(often, .{}).parts.len() == 1
+    // The track is lost for good: the new part begins at the first point on the other street.
+    let over = net.match_track([match_at(20.0, 0.0), match_at(60.0, 0.0), match_at(300.0, 0.0), match_at(340.0, 0.0), match_at(380.0, 0.0), match_at(420.0, 0.0), match_at(460.0, 0.0)], .{})
+    assert over.parts.len() == 2 && over.parts[0].last == 1 && over.parts[1].first == 2 && over.parts[1].last == 6
+    // Far apart in a straight line: not joined, even on one street.
+    let long = Document {}
+    match_node(mut long, 1, 0.0, 0.0)
+    match_node(mut long, 2, 5000.0, 0.0)
+    match_way(mut long, 10, [1, 2], false)
+    let jump: Vec<LatLon> = [match_at(0.0, 0.0), match_at(2100.0, 0.0)]
+    assert long.network(.{}).match_track(jump, .{}).parts.len() == 2
+}
+
+test "turn restrictions hold, also between points" {
+    let doc = Document {}
+    match_node(mut doc, 1, 0.0, 0.0)
+    match_node(mut doc, 2, -100.0, 0.0)
+    match_node(mut doc, 3, 0.0, 100.0)
+    match_way(mut doc, 12, [2, 1], false)
+    match_way(mut doc, 13, [1, 3], false)
+    let track = match_walk([(-80.0, 0.0), (0.0, 0.0), (0.0, 90.0)], 20.0, 0.0, 0)
+    let free = doc.network(.{})
+    assert free.match_track(track, .{}).parts.len() == 1
+    doc.relations.push(Relation {
+        id: 100,
+        tags: [Tag { key: "type", value: "restriction" }, Tag { key: "restriction", value: "no_left_turn" }],
+        members: [
+            Member { role: "from", kind: .Way, id: 12 },
+            Member { role: "via", kind: .Node, id: 1 },
+            Member { role: "to", kind: .Way, id: 13 },
+        ],
+    })
+    let bound = doc.network(.{})
+    assert bound.ignored_restrictions == 0
+    let found = bound.match_track(track, .{})
+    assert found.parts.len() == 2
+}
+
+test "damaged tracks, options and networks" {
+    let net = match_grid(2).network(.{})
+    assert net.match_track([], .{}).parts.is_empty()
+    assert Document {}.network(.{}).match_track([match_at(0.0, 0.0)], .{}).points[0].is_none()
+    let track: Vec<LatLon> = [LatLon { lat: std.f64.NAN, lon: 0.0 }, match_at(20.0, 0.0), LatLon { lat: 91.0, lon: 0.0 }, LatLon { lat: 0.0, lon: std.f64.INFINITY }, match_at(60.0, 0.0)]
+    let found = net.match_track(track, .{ gps_metres: std.f64.NAN, radius_metres: -1.0 })
+    assert found.parts.len() == 1 && found.points[0].is_none() && found.points[2].is_none()
+    assert std.f64.abs(found.parts[0].metres - 40.0) < 0.1
+    let odd = net.match_track(track, .{ gps_metres: std.f64.INFINITY, radius_metres: std.f64.INFINITY })
+    assert odd == found
+    // One point alone.
+    let one = net.match_track([match_at(50.0, 3.0)], .{})
+    assert one.parts.len() == 1 && one.parts[0].edges.len() == 1 && one.parts[0].metres == 0.0
+    assert one.parts[0].points.len() == 1
+}
+
+test "ten thousand points" {
+    let net = match_grid(20).network(.{})
+    let corners: Vec<(f64, f64)> = [(0.0, 0.0)]
+    for i in 0..66 {
+        let y = 100.0 * (i % 19).to_f64()
+        corners.push((1900.0, y))
+        corners.push((1900.0, y + 100.0))
+        corners.push((0.0, y + 100.0))
+        if i % 19 == 18 {
+            corners.push((0.0, 0.0))
+        }
+    }
+    let track = match_walk(corners, 25.0, 5.0, 3)
+    assert track.len() > 10_000
+    let found = net.match_track(track, .{})
+    assert found.parts.len() == 1 && found.parts[0].last == track.len() - 1
+}
+
+// The slow way: every sequence of candidates, with route lengths by relaxing all edges until
+// nothing changes.
+
+/// Whether edge `b` may follow edge `a`: turning back only where there is no other way on.
+fn match_slow_turn(net: Network, a: u64, b: u64) -> bool {
+    let from = net.edges[a]
+    let to = net.edges[b]
+    if from.to != to.from {
+        return false
+    }
+    if from.way != to.way || from.from != to.to {
+        return true
+    }
+    for i in 0..net.edges.len() {
+        if i != b && net.edges[i].from == from.to {
+            return false
+        }
+    }
+    true
+}
+
+/// What turning from edge `a` into edge `b` costs: 4 for right round, less by the angle.
+fn match_slow_bend(net: Network, a: u64, b: u64) -> f64 {
+    // The edges here are straight, and near the equator.
+    let p = net.edges[a].points.view_of()
+    let q = net.edges[b].points.view_of()
+    let x = p[1].lon - p[0].lon
+    let y = p[1].lat - p[0].lat
+    let u = q[1].lon - q[0].lon
+    let v = q[1].lat - q[0].lat
+    let turn = std.f64.abs(std.f64.atan2(x * v - y * u, x * u + y * v)) * 180.0 / std.f64.PI
+    4.0 * std.f64.exp((turn - 180.0) / 45.0)
+}
+
+/// The shortest way from the point at `a` on to the point at `b`, over whole edges, and what
+/// its turns cost.
+fn match_slow_route(net: Network, a: Snap, b: Snap) -> (f64, f64) {
+    // The metres to the end of each edge, and the turns.
+    let at: Vec<(f64, f64)> = Vec.filled(net.edges.len(), (std.f64.INFINITY, 0.0))
+    at[a.edge] = ((1.0 - a.fraction) * net.edges[a.edge].metres, 0.0)
+    for round in 0..net.edges.len() {
+        for e in 0..net.edges.len() {
+            for f in 0..net.edges.len() {
+                if match_slow_turn(net, e, f) && at[e].0 + net.edges[f].metres < at[f].0 {
+                    at[f] = (at[e].0 + net.edges[f].metres, at[e].1 + match_slow_bend(net, e, f))
+                }
+            }
+        }
+    }
+    let best: (f64, f64) = (std.f64.INFINITY, 0.0)
+    for e in 0..net.edges.len() {
+        let metres = at[e].0 + b.fraction * net.edges[b.edge].metres
+        if match_slow_turn(net, e, b.edge) && metres < best.0 {
+            best = (metres, at[e].1 + match_slow_bend(net, e, b.edge))
+        }
+    }
+    best
+}
+
+/// The cost of a sequence of candidates, infinite if it cannot be travelled.
+fn match_slow_cost(net: Network, track: Vec<LatLon>, snaps: Vec<Snap>) -> f64 {
+    let cost = 0.0
+    let head = snaps[0].fraction
+    for i in 0..snaps.len() {
+        let off = snaps[i].metres / 5.0
+        cost += off * off / 2.0
+        if i == 0 {
+            continue
+        }
+        let a = snaps[i - 1]
+        let b = snaps[i]
+        let straight = length_metres([track[i - 1], track[i]])
+        let metres = net.edges[b.edge].metres
+        if a.edge == b.edge && (head - b.fraction) * metres <= 20.0 {
+            let step = (b.fraction - a.fraction) * metres
+            cost += (std.f64.abs(std.f64.abs(step) - straight) + std.f64.max(-step, 0.0)) / 5.0
+            head = std.f64.max(head, b.fraction)
+        } else {
+            let route = match_slow_route(net, a, b)
+            if route.0 > 5.0 * straight + 200.0 {
+                return std.f64.INFINITY
+            }
+            cost += std.f64.abs(route.0 - straight) / 5.0 + route.1
+            head = b.fraction
+        }
+    }
+    cost
+}
+
+test "as cheap as trying every sequence" (seed: u64) {
+    for round in 0..6u64 {
+        let base = seed * 100 + round
+        let doc = Document {}
+        for n in 0..6u64 {
+            let x = 60.0 * (n % 3).to_f64() + 15.0 * match_noise(base, n)
+            let y = 60.0 * (n / 3).to_f64() + 15.0 * match_noise(base, n + 6)
+            match_node(mut doc, n.to_i64() + 1, x, y)
+        }
+        let links: [(i64, i64); 7] = [(1, 2), (2, 3), (4, 5), (5, 6), (1, 4), (2, 5), (3, 6)]
+        for i in 0..7u64 {
+            match_way(mut doc, i.to_i64() + 10, [links[i].0, links[i].1], match_noise(base, 20 + i) > 0.3)
+        }
+        let net = doc.network(.{})
+        let track: Vec<LatLon> = []
+        for i in 0..3u64 {
+            track.push(match_at(20.0 + 40.0 * i.to_f64() + 10.0 * match_noise(base, 30 + i), 30.0 + 35.0 * match_noise(base, 40 + i)))
+        }
+        let choices: Vec<Vec<Snap>> = []
+        for at in track {
+            choices.push(match_candidates(net, at, 50.0))
+        }
+        if choices[0].is_empty() || choices[1].is_empty() || choices[2].is_empty() {
+            continue
+        }
+        let best = std.f64.INFINITY
+        for a in choices[0] {
+            for b in choices[1] {
+                for c in choices[2] {
+                    best = std.f64.min(best, match_slow_cost(net, track, [a, b, c]))
+                }
+            }
+        }
+        let found = net.match_track(track, .{ gps_metres: 5.0 })
+        let whole = found.parts.len() == 1 && found.parts[0].first == 0 && found.parts[0].last == 2
+        assert whole == std.f64.is_finite(best)
+        if whole {
+            let chosen: Vec<Snap> = []
+            for s in found.points {
+                if s is .Some(snap) {
+                    chosen.push(snap)
+                }
+            }
+            assert chosen.len() == 3
+            assert std.f64.abs(match_slow_cost(net, track, chosen) - best) < 0.000001
+        }
+    }
+}
+
+test "candidates are the edges within the radius, nearest first" (seed: u64) {
+    let net = match_grid(6).network(.{})
+    let at = match_at(250.0 + 200.0 * match_noise(seed, 1), 250.0 + 200.0 * match_noise(seed, 2))
+    let got = match_candidates(net, at, 60.0)
+    let within: u64 = 0
+    for i in 0..net.edges.len() {
+        let one = net.edges[i].points
+        let a = one[0]
+        let b = one[1]
+        let vx = (b.lon - a.lon) * MATCH_DEGREE
+        let vy = (b.lat - a.lat) * MATCH_DEGREE
+        let ax = (a.lon - at.lon) * MATCH_DEGREE
+        let ay = (a.lat - at.lat) * MATCH_DEGREE
+        let t = std.f64.clamp(-(ax * vx + ay * vy) / (vx * vx + vy * vy), 0.0, 1.0)
+        let x = ax + t * vx
+        let y = ay + t * vy
+        if std.f64.sqrt(x * x + y * y) <= 60.0 {
+            within += 1
+        }
+    }
+    assert got.len() == std.num.min(within, 16)
+    for i in 1..got.len() {
+        assert got[i - 1].metres <= got[i].metres
+    }
+}
+
+test "out and back on a dead end" {
+    let doc = Document {}
+    match_node(mut doc, 1, 0.0, 0.0)
+    match_node(mut doc, 2, 200.0, 0.0)
+    match_way(mut doc, 10, [1, 2], false)
+    let net = doc.network(.{})
+    let found = net.match_track(match_walk([(10.0, 0.0), (200.0, 0.0), (5.0, 0.0)], 30.0, 0.0, 0), .{})
+    assert found.parts.len() == 1
+    assert match_ids(net, found.parts[0]) == [1, 2, 1]
+    // 190 m out, from 10 to the node, and 180 back to 20.
+    assert std.f64.abs(found.parts[0].metres - 370.0) < 0.1
+}
+
+test "a step back counts against the direction it would be back in" {
+    let net = match_grid(2).network(.{})
+    // Westward: on the eastward edge this would be a step back, on its twin a step on.
+    let found = net.match_track([match_at(60.0, 0.0), match_at(45.0, 0.0)], .{})
+    assert match_ids(net, found.parts[0]) == [2, 1]
+}
+
+/// A street that goes up `height` metres, 80 across and down again, and the parts of a track
+/// with one point on each side of it.
+fn match_round(height: f64) -> u64 {
+    let doc = Document {}
+    match_node(mut doc, 1, 0.0, 0.0)
+    match_node(mut doc, 2, 0.0, height)
+    match_node(mut doc, 3, 80.0, height)
+    match_node(mut doc, 4, 80.0, 0.0)
+    match_way(mut doc, 10, [1, 2], false)
+    match_way(mut doc, 11, [2, 3], false)
+    match_way(mut doc, 12, [3, 4], false)
+    doc.network(.{}).match_track([match_at(0.0, 50.0), match_at(80.0, 50.0)], .{}).parts.len()
+}
+
+test "a way much longer than the straight line is not taken" {
+    // 80 metres apart: a way of up to 5 x 80 + 4 x 50 = 600 is taken.
+    assert match_round(280.0) == 1
+    assert match_round(350.0) == 2
+}
+
+test "by default points less than 30 metres apart are one" {
+    let net = match_grid(2).network(.{})
+    let found = net.match_track([match_at(10.0, 0.0), match_at(38.0, 0.0), match_at(66.0, 0.0)], .{})
+    assert found.points[1].is_none() && found.points[2].is_some()
+}
+
+test "points close together count as their mean" {
+    // On a street, every second point 12 metres to the side and the others 12 to the other.
+    let net = match_grid(2).network(.{})
+    let track: Vec<LatLon> = []
+    for i in 0..40u64 {
+        track.push(match_at(10.0 + 2.0 * i.to_f64(), if i % 2 == 0 { 12.0 } else { -12.0 }))
+    }
+    let found = net.match_track(track, .{})
+    let used: u64 = 0
+    for i in 1..39u64 {
+        if found.points[i] is .Some(s) {
+            used += 1
+            assert s.metres < 3.0
+        }
+    }
+    assert used == 2
+    // Far apart, at the ends, and beside a point that is no place, it is the point itself.
+    let far: Vec<LatLon> = [match_at(0.0, 0.0), match_at(15.0, 9.0), match_at(30.0, 0.0), LatLon { lat: std.f64.NAN, lon: 0.0 }]
+    for i in 0..3u64 {
+        assert match_mean(far, i, 20.0) == far[i]
+    }
+    assert std.f64.abs(match_mean(far, 1, 31.0).lat * MATCH_DEGREE - 3.0) < 0.001
+    // A stray point is not drawn to the others, and does not draw them.
+    let stray: Vec<LatLon> = [match_at(0.0, 0.0), match_at(1.0, 0.0), match_at(2.0, 60.0), match_at(3.0, 0.0), match_at(4.0, 0.0)]
+    for i in 1..4u64 {
+        assert match_mean(stray, i, 20.0) == stray[i]
+    }
+    let line: Vec<LatLon> = [LatLon { lat: 0.0, lon: 179.9999 }, LatLon { lat: 0.0, lon: -179.9999 }, LatLon { lat: 0.0, lon: -179.9998 }]
+    assert match_mean(line, 1, 1000.0) == line[1]
+}
+
+test "a stray point does not lead into a side street and back" {
+    let doc = Document {}
+    match_node(mut doc, 1, 0.0, 0.0)
+    match_node(mut doc, 2, 100.0, 0.0)
+    match_node(mut doc, 3, 200.0, 0.0)
+    match_node(mut doc, 4, 100.0, 26.0)
+    match_way(mut doc, 10, [1, 2, 3], false)
+    match_way(mut doc, 11, [2, 4], false)
+    let net = doc.network(.{})
+    // By place and length alone the dead end fits a little better: 4.1 to 4.5.
+    let found = net.match_track([match_at(40.0, 0.0), match_at(100.0, 26.0), match_at(160.0, 0.0)], .{})
+    assert found.parts.len() == 1 && match_ids(net, found.parts[0]) == [1, 2, 3]
+}
+
+test "a restriction over a via way holds across the points on it" {
+    let doc = Document {}
+    let places: [(i64, f64, f64); 6] = [(1, 0.0, 0.0), (6, 100.0, 0.0), (2, 0.0, -100.0), (7, 100.0, -100.0), (4, 0.0, 100.0), (8, 100.0, 100.0)]
+    for p in places {
+        match_node(mut doc, p.0, p.1, p.2)
+    }
+    match_way(mut doc, 12, [2, 1], false)
+    match_way(mut doc, 14, [1, 4], false)
+    match_way(mut doc, 20, [1, 6], false)
+    match_way(mut doc, 17, [6, 7], false)
+    match_way(mut doc, 18, [6, 8], false)
+    let track = match_walk([(0.0, -90.0), (0.0, 0.0), (100.0, 0.0), (100.0, -90.0)], 20.0, 0.0, 0)
+    assert doc.network(.{}).match_track(track, .{ radius_metres: 20.0 }).parts.len() == 1
+    doc.relations.push(Relation {
+        id: 100,
+        tags: [Tag { key: "type", value: "restriction" }, Tag { key: "restriction", value: "no_u_turn" }],
+        members: [
+            Member { role: "from", kind: .Way, id: 12 },
+            Member { role: "via", kind: .Way, id: 20 },
+            Member { role: "to", kind: .Way, id: 17 },
+        ],
+    })
+    let net = doc.network(.{})
+    assert net.ignored_restrictions == 0
+    let held = net.match_track(track, .{ radius_metres: 20.0 })
+    // The only way left is on to the dead end in the north and back.
+    assert held.parts.len() == 1 && match_ids(net, held.parts[0]) == [2, 1, 6, 8, 6, 7]
+}
+
+test "each part is one unbroken way, as long as its shape" (seed: u64) {
+    let net = map_random(seed, 6).network(.{})
+    let rng = std.rand.seeded(seed)
+    let checked: u64 = 0
+    for _ in 0..20 {
+        let from: LatLon = LatLon { lat: rng.unit() * 0.05, lon: rng.unit() * 0.05 }
+        let to: LatLon = LatLon { lat: rng.unit() * 0.05, lon: rng.unit() * 0.05 }
+        let .Some(route) = net.route_between(from, to, .Length) else {
+            continue
+        }
+        let track: Vec<LatLon> = []
+        for p in route.points {
+            track.push(LatLon { lat: p.lat + (rng.unit() - 0.5) * 0.0002, lon: p.lon + (rng.unit() - 0.5) * 0.0002 })
+        }
+        for part in net.match_track(track, .{}).parts {
+            assert std.f64.abs(length_metres(part.points) - part.metres) < 0.5
+            for i in 1..part.edges.len() {
+                assert net.edges[part.edges[i - 1]].to == net.edges[part.edges[i]].from
+            }
+            checked += 1
+        }
+    }
+    assert checked > 5
+}
+
+test "a street that comes near twice is tried at both places" {
+    // A hairpin of one one-way edge: out along y 0, back along y 30.
+    let doc = Document {}
+    match_node(mut doc, 1, 0.0, 0.0)
+    match_node(mut doc, 2, 300.0, 0.0)
+    match_node(mut doc, 3, 300.0, 30.0)
+    match_node(mut doc, 4, 0.0, 30.0)
+    match_way(mut doc, 10, [1, 2, 3, 4], true)
+    let net = doc.network(.{})
+    assert net.edges.len() == 1
+    let both = match_candidates(net, match_at(100.0, 14.0), 50.0)
+    assert both.len() == 2
+    assert std.f64.abs(both[0].fraction - 100.0 / 630.0) < 0.001 && std.f64.abs(both[1].fraction - 530.0 / 630.0) < 0.001
+    // Heading west nearer to the leg that goes east: only the other leg goes that way.
+    let found = net.match_track(match_walk([(250.0, 14.0), (50.0, 14.0)], 40.0, 0.0, 0), .{})
+    assert found.parts.len() == 1
+    assert found.points[0] is .Some(s) && s.fraction > 0.5
+    assert std.f64.abs(found.parts[0].metres - 160.0) < 1.0
+}
+
+test "a vertex is one candidate, not two" {
+    let doc = Document {}
+    match_node(mut doc, 1, 0.0, 0.0)
+    match_node(mut doc, 2, 100.0, 0.0)
+    match_node(mut doc, 3, 100.0, 100.0)
+    match_way(mut doc, 10, [1, 2, 3], true)
+    let net = doc.network(.{})
+    assert match_candidates(net, match_at(130.0, -30.0), 50.0).len() == 1
+}

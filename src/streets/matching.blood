@@ -1,0 +1,529 @@
+/// Map matching: which streets of a `Network` a recorded GPS track went along, by the hidden
+/// Markov model of Newson and Krumm (2009).
+namespace osm_xml
+
+/// Places on streets looked at for one point, the nearest ones; a two-way one counts once.
+const MATCH_PLACES: u64 = 8
+
+/// A larger search radius is cut to this.
+const MATCH_MAX_RADIUS: f64 = 500.0
+
+/// A way between two points may be this many times their straight distance, plus four radii.
+const MATCH_DETOUR: f64 = 5.0
+
+/// Points further apart than this in a straight line are not joined.
+const MATCH_MAX_STEP: f64 = 2000.0
+
+/// A point is the mean of those around it that lie within this many `gps_metres`.
+const MATCH_MEAN: f64 = 2.0
+
+/// How many times further a point may be from one that is averaged with it.
+const MATCH_STRAY: f64 = 2.5
+
+/// At most this many points before and after go into a mean.
+const MATCH_MEAN_POINTS: u64 = 30
+
+/// Points closer than this many `gps_metres` to the last one used are left out.
+const MATCH_SPACING: f64 = 3.0
+
+/// What turning right round costs, as Valhalla does it; a right angle costs a seventh of it
+/// and going straight on nearly nothing. Without it noise gives a zigzag through side streets.
+const MATCH_TURN: f64 = 4.0
+
+/// So many points in a row that lead nowhere are passed over before a new part starts.
+const MATCH_MISSED: u64 = 3
+
+/// How `Network.match_track` reads a track. A value that is not above 0 takes its default.
+@derive(Copy, Eq, Show)
+pub struct MatchOptions {
+    /// How far a recorded point is from the truth as a rule: the standard deviation of the GPS.
+    /// 10 suits a telephone in a town. Raise it for a bad signal, as between high houses: with
+    /// a value far below the real noise the way gets loops round the block.
+    pub gps_metres: f64 = 10.0
+    /// A street further from a point than this is not looked at. At most 500. Five times
+    /// `gps_metres` is a good value.
+    pub radius_metres: f64 = 50.0
+}
+
+/// A stretch of a track that stayed on the network without a break.
+@derive(Eq, Show)
+pub struct MatchedPart {
+    /// Position in the track of the first point of the part.
+    pub first: u64
+    /// Position in the track of the last one.
+    pub last: u64
+    /// Positions in `Network.edges`, in the order travelled. The first and last are travelled
+    /// in part.
+    pub edges: Vec<u64>
+    /// The shape travelled.
+    pub points: Vec<LatLon>
+    /// The length of the shape.
+    pub metres: f64
+}
+
+/// What `Network.match_track` found.
+@derive(Eq, Show)
+pub struct Match {
+    /// In the order of the track.
+    pub parts: Vec<MatchedPart>
+    /// One for each point of the track: where on the network it was put (`metres` is how far
+    /// that is from the mean that stands for the point), or nothing if it was left out.
+    pub points: Vec<Option<Snap>>
+}
+
+/// One candidate of one point, with the best way found to it.
+priv struct MatchCell {
+    snap: Snap
+    cost: f64
+    /// The furthest share of the edge travelled; noise may put a point a little behind it.
+    head: f64
+    /// The search state after the edge, so that turn restrictions hold across points.
+    state: u64
+    /// Position in the layer before.
+    prev: u64
+    /// The edges entered since that cell; empty if the edge is the same.
+    via: Vec<u64>
+}
+
+priv struct MatchLayer { input: u64, cells: Vec<MatchCell> }
+
+/// The point of a straight piece nearest to `at`, on a flat map around `at`: the squared metres
+/// to it and its share of the piece.
+priv fn match_project(a: LatLon, b: LatLon, at: LatLon) -> (f64, f64) {
+    let degree = 6371008.8 * std.f64.PI / 180.0
+    let wide = degree * std.f64.cos(at.lat * std.f64.PI / 180.0)
+    let ax = (a.lon - at.lon) * wide
+    let ay = (a.lat - at.lat) * degree
+    let vx = (b.lon - a.lon) * wide
+    let vy = (b.lat - a.lat) * degree
+    let length = vx * vx + vy * vy
+    let t = if length > 0.0 { std.f64.clamp(-(ax * vx + ay * vy) / length, 0.0, 1.0) } else { 0.0 }
+    let x = ax + t * vx
+    let y = ay + t * vy
+    (x * x + y * y, t)
+}
+
+/// A place where an edge comes near a point: squared metres, edge, piece, share of the piece.
+@derive(Copy)
+priv struct MatchNear { square: f64, edge: u64, piece: u64, share: f64 }
+
+/// The places within `radius` where an edge comes near `at`, nearest first. One edge may have
+/// several, as at a hairpin: more than `radius` apart along it.
+priv fn match_candidates(net: Network, at: LatLon, radius: f64) -> Vec<Snap> {
+    let out: Vec<Snap> = []
+    if net.tree.levels.is_empty() {
+        return out
+    }
+    let degree = 6371008.8 * std.f64.PI / 180.0
+    let wide = degree * std.f64.cos(at.lat * std.f64.PI / 180.0)
+    let limit = radius * radius
+    let near: Vec<MatchNear> = []
+    let stack: Vec<(u64, u64)> = [(net.tree.levels.len() - 1, 0)]
+    while !stack.is_empty() {
+        let (level, i) = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let b = net.tree.levels[level][i]
+        let dx = std.f64.max(std.f64.max(b.min_lon - at.lon, at.lon - b.max_lon), 0.0) * wide
+        let dy = std.f64.max(std.f64.max(b.min_lat - at.lat, at.lat - b.max_lat), 0.0) * degree
+        if dx * dx + dy * dy > limit {
+            continue
+        }
+        if level > 0 {
+            let end = std.num.min((i + 1) * NET_LEAF, net.tree.levels[level - 1].len())
+            for child in i * NET_LEAF..end {
+                stack.push((level - 1, child))
+            }
+            continue
+        }
+        for p in i * NET_LEAF..std.num.min((i + 1) * NET_LEAF, net.tree.pieces.len()) {
+            let (edge, k) = net.tree.pieces[p]
+            let line = net.edges[edge].points.view_of()
+            let (square, share) = match_project(line[k - 1], line[k], at)
+            if square > limit {
+                continue
+            }
+            near.push(MatchNear { square, edge, piece: k, share })
+        }
+    }
+    near.sort_by { (a: MatchNear, b: MatchNear) -> Ordering =>
+        if a.square < b.square { .Less } else if a.square > b.square { .Greater } else if a.edge != b.edge { a.edge.cmp(b.edge) } else { a.piece.cmp(b.piece) }
+    }
+    // Per edge, the metres along it of the places taken.
+    let taken: Map<u64, Vec<f64>> = Map.new()
+    let count: u64 = 0
+    for x in near {
+        if count == MATCH_PLACES {
+            break
+        }
+        let e = net.edges[x.edge]
+        let place = net_between(e.points[x.piece - 1], e.points[x.piece], x.share)
+        let along = 0.0
+        for i in 1..x.piece {
+            along += net_straight(e.points[i - 1], e.points[i])
+        }
+        along += net_straight(e.points[x.piece - 1], place)
+        let others = taken.lookup(x.edge) ?? []
+        let close = for o in others {
+            if std.f64.abs(o - along) <= radius {
+                break true
+            }
+        } else {
+            false
+        }
+        if close {
+            continue
+        }
+        others.push(along)
+        taken.insert(x.edge, move others)
+        count += 1
+        let fraction = if e.metres > 0.0 { std.f64.clamp(along / e.metres, 0.0, 1.0) } else { 0.0 }
+        let metres = std.f64.sqrt(x.square)
+        out.push(Snap { edge: x.edge, fraction, place, metres })
+        if net.twin[x.edge] is .Some(t) {
+            out.push(Snap { edge: t, fraction: 1.0 - fraction, place, metres })
+        }
+    }
+    out
+}
+
+/// The best way from a cell to a candidate.
+@derive(Copy)
+priv struct MatchArrival { metres: f64, before: u64, state: u64 }
+
+@derive(Copy)
+priv struct MatchLabel { metres: f64, state: u64, edge: u64 }
+
+/// For each of `goals` the shortest way from the point of `from`, of at most `limit` metres:
+/// its length and the edges entered. Like the search of `Network.route`, but its labels are
+/// only as many as it reaches, so that a long track does not cost the network each step.
+priv fn Network.match_search(net: Network, from: MatchCell, goals: Vec<Snap>, wanted: Vec<bool>, limit: f64) -> Vec<Option<(f64, Vec<u64>, u64)>> {
+    let found: Vec<Option<MatchArrival>> = Vec.filled(goals.len(), Option.None)
+    let labels: Map<u64, MatchLabel> = Map.new()
+    let queue: std.BinaryHeap<std.Reverse<Queued>> = std.BinaryHeap.new()
+    let ahead = (1.0 - from.snap.fraction) * net.edges[from.snap.edge].metres
+    labels.insert(from.state, MatchLabel { metres: ahead, state: std.u64.MAX, edge: std.u64.MAX })
+    queue.push(std.Reverse.new(Queued { key: ahead.to_bits(), state: from.state }))
+    while queue.pop() is .Some(top) {
+        let q = top.into_inner()
+        let .Some(label) = labels.lookup(q.state) else {
+            continue
+        }
+        if q.key > label.metres.to_bits() {
+            continue
+        }
+        if label.metres > limit {
+            break
+        }
+        // Nothing further on can be shorter than what every goal has.
+        let done = for j in 0..goals.len() {
+            if wanted[j] && !(found[j] is .Some(a) && a.metres <= label.metres) {
+                break false
+            }
+        } else {
+            true
+        }
+        if done {
+            break
+        }
+        let at = net_node_of_state(net, q.state)
+        if net.blocked[at] {
+            continue
+        }
+        for k in net.first[at]..net.first[at + 1] {
+            let arc = net.out[k]
+            let .Some(next) = net_turn_of(net, q.state, arc.edge) else {
+                continue
+            }
+            for j in 0..goals.len() {
+                if wanted[j] && goals[j].edge == arc.edge {
+                    let metres = label.metres + goals[j].fraction * arc.length
+                    if metres <= limit && !(found[j] is .Some(a) && a.metres <= metres) {
+                        found[j] = .Some(MatchArrival { metres, before: q.state, state: next })
+                    }
+                }
+            }
+            let metres = label.metres + arc.length
+            if metres <= limit && !(labels.lookup(next) is .Some(old) && old.metres <= metres) {
+                labels.insert(next, MatchLabel { metres, state: q.state, edge: arc.edge })
+                queue.push(std.Reverse.new(Queued { key: metres.to_bits(), state: next }))
+            }
+        }
+    }
+    let out: Vec<Option<(f64, Vec<u64>, u64)>> = []
+    for j in 0..goals.len() {
+        let .Some(a) = found[j] else {
+            out.push(.None)
+            continue
+        }
+        let via: Vec<u64> = [goals[j].edge]
+        let state = a.before
+        while labels.lookup(state) is .Some(l) && l.edge != std.u64.MAX {
+            via.push(l.edge)
+            state = l.state
+        }
+        via.reverse()
+        out.push(.Some((a.metres, move via, a.state)))
+    }
+    out
+}
+
+/// A cell that starts a part.
+priv fn Network.match_start(net: Network, snap: Snap) -> MatchCell {
+    let state = net_entered(net, snap.edge)
+    let cost: f64 = 0.0
+    MatchCell { snap, cost, head: snap.fraction, state, prev: 0, via: [] }
+}
+
+/// The mean of the points around `n`, as many before as after it, while the two outer ones are
+/// within `reach` metres of each other. Where points are far apart it is the point itself, as
+/// it is for a stray point: one more than `MATCH_STRAY` times `reach` from its neighbours.
+priv fn match_mean(track: Vec<LatLon>, n: u64, reach: f64) -> LatLon {
+    let lat = track[n].lat
+    let lon = track[n].lon
+    let count: f64 = 1.0
+    for w in 1..=MATCH_MEAN_POINTS {
+        if w > n || n + w >= track.len() {
+            break
+        }
+        let a = track[n - w]
+        let b = track[n + w]
+        let stray = MATCH_STRAY * reach
+        if !(net_straight(track[n], a) <= stray && net_straight(track[n], b) <= stray) {
+            break
+        }
+        // Also at a point that is no place on the Earth, and across the 180th meridian.
+        if !(net_straight(a, b) <= reach && std.f64.abs(a.lon - track[n].lon) < 180.0 && std.f64.abs(b.lon - track[n].lon) < 180.0) {
+            break
+        }
+        lat += a.lat + b.lat
+        lon += a.lon + b.lon
+        count += 2.0
+    }
+    LatLon { lat: lat / count, lon: lon / count }
+}
+
+/// The cost of the turns on the way from `edge` over `via`.
+priv fn match_turns(net: Network, edge: u64, via: Vec<u64>) -> f64 {
+    let cost = 0.0
+    let last = edge
+    for e in via {
+        let turn = std.f64.abs(step_angle(step_heading(net.edges[last], true), step_heading(net.edges[e], false)))
+        cost += MATCH_TURN * std.f64.exp((turn - 180.0) / 45.0)
+        last = e
+    }
+    cost
+}
+
+/// One step of Viterbi: the cells of the next point that can be reached from `before`.
+priv fn Network.match_step(net: Network, before: Vec<MatchCell>, goals: Vec<Snap>, straight: f64, options: MatchOptions) -> Vec<MatchCell> {
+    let sigma = options.gps_metres
+    let limit = MATCH_DETOUR * straight + 4.0 * options.radius_metres
+    let best: Vec<MatchCell> = []
+    for snap in goals {
+        let cell = net.match_start(snap)
+        cell.cost = std.f64.INFINITY
+        best.push(move cell)
+    }
+    for i in 0..before.len() {
+        let wanted: Vec<bool> = Vec.filled(goals.len(), true)
+        for j in 0..goals.len() {
+            let goal = goals[j]
+            if goal.edge != before[i].snap.edge {
+                continue
+            }
+            // On along the same edge, or a little back, which costs double.
+            let metres = net.edges[goal.edge].metres
+            let step = (goal.fraction - before[i].snap.fraction) * metres
+            if (before[i].head - goal.fraction) * metres <= 4.0 * sigma {
+                wanted[j] = false
+                let off = std.f64.abs(std.f64.abs(step) - straight) + std.f64.max(-step, 0.0)
+                let cost = before[i].cost + off / sigma
+                if cost < best[j].cost {
+                    best[j] = MatchCell { snap: goal, cost, head: std.f64.max(before[i].head, goal.fraction), state: before[i].state, prev: i, via: [] }
+                }
+            }
+        }
+        if !wanted.contains(true) {
+            continue
+        }
+        let ways = net.match_search(before[i], goals, wanted, limit)
+        for j in 0..goals.len() {
+            if ways[j] is .Some(way) {
+                let cost = before[i].cost + std.f64.abs(way.0 - straight) / sigma
+                // Turns only add to it.
+                if cost < best[j].cost {
+                    cost += match_turns(net, before[i].snap.edge, way.1)
+                }
+                if cost < best[j].cost {
+                    best[j] = MatchCell { snap: goals[j], cost, head: goals[j].fraction, state: way.2, prev: i, via: way.1.clone() }
+                }
+            }
+        }
+    }
+    let out: Vec<MatchCell> = []
+    for cell in move best {
+        if std.f64.is_finite(cell.cost) {
+            let off = cell.snap.metres / sigma
+            cell.cost += off * off / 2.0
+            out.push(move cell)
+        }
+    }
+    out
+}
+
+priv fn match_append(mut shape: Vec<LatLon>, points: Vec<LatLon>) {
+    for p in points {
+        if shape.is_empty() || shape[shape.len() - 1] != p {
+            shape.push(p)
+        }
+    }
+}
+
+/// Goes back through the layers of a part, writes where its points are into `placed` and
+/// returns the part.
+priv fn Network.match_part(net: Network, layers: Vec<MatchLayer>, mut placed: Vec<Option<Snap>>) -> MatchedPart {
+    let last = layers.len() - 1
+    let pick: u64 = 0
+    for i in 1..layers[last].cells.len() {
+        if layers[last].cells[i].cost < layers[last].cells[pick].cost {
+            pick = i
+        }
+    }
+    let chosen: Vec<u64> = Vec.filled(layers.len(), 0)
+    for back in 0..layers.len() {
+        let l = last - back
+        chosen[l] = pick
+        placed[layers[l].input] = .Some(layers[l].cells[pick].snap)
+        pick = layers[l].cells[pick].prev
+    }
+    let start = layers[0].cells[chosen[0]].snap
+    let edges: Vec<u64> = [start.edge]
+    let shape: Vec<LatLon> = [start.place]
+    let edge = start.edge
+    let head = start.fraction
+    let metres = 0.0
+    for l in 1..layers.len() {
+        let cell = layers[l].cells[chosen[l]]
+        let e = net.edges[edge]
+        let cut: Vec<LatLon> = []
+        if cell.via.is_empty() {
+            if cell.head > head {
+                net_cut(e, head, cell.head, mut cut)
+                metres += (cell.head - head) * e.metres
+                match_append(mut shape, cut)
+            }
+        } else {
+            net_cut(e, head, 1.0, mut cut)
+            metres += (1.0 - head) * e.metres
+            match_append(mut shape, cut)
+            for v in 0..cell.via.len() {
+                edge = cell.via[v]
+                edges.push(edge)
+                if v + 1 < cell.via.len() {
+                    match_append(mut shape, net.edges[edge].points)
+                    metres += net.edges[edge].metres
+                }
+            }
+            let tail: Vec<LatLon> = []
+            net_cut(net.edges[edge], 0.0, cell.head, mut tail)
+            match_append(mut shape, tail)
+            metres += cell.head * net.edges[edge].metres
+        }
+        head = cell.head
+    }
+    // An edge only touched at its end or start is not travelled.
+    if edges.len() > 1 && head * net.edges[edge].metres < 0.01 {
+        edges.truncate(edges.len() - 1)
+    }
+    if edges.len() > 1 && (1.0 - start.fraction) * net.edges[start.edge].metres < 0.01 {
+        let rest = edges.view_of()[1..edges.len()].to_vec()
+        edges = rest
+    }
+    MatchedPart { first: layers[0].input, last: layers[last].input, edges, points: shape, metres }
+}
+
+/// The streets a recorded track went along. A point leads nowhere if it has no street within
+/// `radius_metres`, or no way to it from the point before: none that one-way streets and turn
+/// restrictions allow and that is at most five times the straight distance plus four radii, or
+/// a straight distance above 2000 metres. Up to three such points in a row are passed over;
+/// with more, a new part starts.
+///
+/// Points close together are smoothed: each counts as the mean of those around it within twice
+/// `gps_metres`. Left out are points that are no place on the Earth, points passed over, and
+/// points less than three times `gps_metres` from the last one used (standing still tells
+/// nothing; the last point of the track is always used). On one street a point up to four times
+/// `gps_metres` behind the furthest one is noise, not a turn back, and of two ways that fit
+/// alike the one with fewer sharp turns is taken. Times are not read. Where the track cannot
+/// tell (between parallel streets closer than the noise, or the direction of a single point on
+/// a two-way street) the answer is a guess. The time is linear in the length of the track; each
+/// step costs up to 16 searches of the streets within its bound.
+pub fn Network.match_track(net: Network, track: Vec<LatLon>, options: MatchOptions) -> Match {
+    let usual = MatchOptions {}
+    let sigma = if options.gps_metres > 0.0 && std.f64.is_finite(options.gps_metres) { options.gps_metres } else { usual.gps_metres }
+    let radius = if options.radius_metres > 0.0 { std.f64.min(options.radius_metres, MATCH_MAX_RADIUS) } else { usual.radius_metres }
+    let used = MatchOptions { gps_metres: sigma, radius_metres: radius }
+    let placed: Vec<Option<Snap>> = Vec.filled(track.len(), Option.None)
+    let parts: Vec<MatchedPart> = []
+    let layers: Vec<MatchLayer> = []
+    // The last point used.
+    let previous: Option<LatLon> = .None
+    // Points passed over since then, and the first of them.
+    let missed: u64 = 0
+    let first_missed: u64 = 0
+    let next: u64 = 0
+    while next < track.len() {
+        let n = next
+        next += 1
+        if !(std.f64.abs(track[n].lat) <= 90.0 && std.f64.abs(track[n].lon) <= 180.0) {
+            continue
+        }
+        let at = match_mean(track, n, MATCH_MEAN * sigma)
+        let straight = 0.0
+        if previous is .Some(p) {
+            straight = net_straight(p, at)
+            if straight < MATCH_SPACING * sigma && n + 1 < track.len() {
+                continue
+            }
+        }
+        let goals = match_candidates(net, at, radius)
+        let cells: Vec<MatchCell> = []
+        if !layers.is_empty() && !goals.is_empty() && straight <= MATCH_MAX_STEP {
+            cells = net.match_step(layers[layers.len() - 1].cells, goals, straight, used)
+        }
+        if cells.is_empty() && !layers.is_empty() {
+            if missed == 0 {
+                first_missed = n
+            }
+            missed += 1
+            if missed <= MATCH_MISSED && n + 1 < track.len() {
+                continue
+            }
+            // A new part starts where the track was lost.
+            parts.push(net.match_part(layers, mut placed))
+            layers.clear()
+            previous = .None
+            missed = 0
+            next = first_missed
+            continue
+        }
+        if cells.is_empty() {
+            for snap in goals {
+                let cell = net.match_start(snap)
+                let off = snap.metres / sigma
+                cell.cost = off * off / 2.0
+                cells.push(move cell)
+            }
+        }
+        if cells.is_empty() {
+            previous = .None
+        } else {
+            previous = .Some(at)
+            missed = 0
+            layers.push(MatchLayer { input: n, cells })
+        }
+    }
+    if !layers.is_empty() {
+        parts.push(net.match_part(layers, mut placed))
+    }
+    Match { parts, points: placed }
+}
