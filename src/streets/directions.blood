@@ -7,8 +7,12 @@ const STEP_LOOK_METRES: f64 = 20.0
 /// A first or last edge travelled less than this is no part of the way.
 const STEP_SLIVER_METRES: f64 = 1.0
 
+/// The longest way across, between the carriageways, of a U-turn told as one step.
+const STEP_MEDIAN_METRES: f64 = 40.0
+
 /// What to do at a step. Turns by the angle between the old and the new heading: under 20
-/// degrees straight, under 60 slight, under 135 a turn, under 170 sharp, else back.
+/// degrees straight, under 45 slight, under 135 a turn, else sharp. `UTurn` is for going back
+/// along the same street.
 @derive(Copy, Eq, Show)
 pub enum Maneuver {
     /// Set off.
@@ -21,7 +25,8 @@ pub enum Maneuver {
     SlightRight,
     Right,
     SharpRight,
-    /// Turn back.
+    /// Turn back: along the same way, at 170 degrees or more onto a street of the same name,
+    /// or onto the other carriageway by two turns to the same side.
     UTurn,
     /// Enter a roundabout and leave it by the exit of this number, the first is 1. Only roads
     /// the network's mode may leave by count, so a one-way street into the roundabout does
@@ -51,9 +56,14 @@ pub struct RouteStep {
 /// add up to those of the route. There is a step where the street changes its name, where
 /// one turns back, at a roundabout, and where one could take the wrong road: turning off,
 /// following a street round a corner, or at a fork. A bend with no other road gets none.
+/// A new name is not one if the `ref` stays and either side has only the `ref`, and going on
+/// onto a street without a name is none. For cars a service road or track is no rival of a street nor a roundabout exit;
+/// a link road beside a street does not make going straight on a fork.
 /// Nothing for a route without points or whose edges are not a chain of this network's
-/// edges. Only roads in the network are seen; a turn made in two parts, as across a dual
-/// carriageway, comes as two steps; `junction=circular` is not taken for a roundabout.
+/// edges. Only roads in the network are seen. `junction=circular` counts as a roundabout; a
+/// `highway=mini_roundabout` node is a junction like any other, told by its angle. A U-turn
+/// across a median is one step if both carriageways are one-way, have the same name and are
+/// at most 40 m apart along the way across.
 pub fn Network.directions(net: Network, route: Route) -> Option<Vec<RouteStep>> {
     let count = route.edges.len()
     if route.points.is_empty() {
@@ -118,7 +128,11 @@ pub fn Network.directions(net: Network, route: Route) -> Option<Vec<RouteStep>> 
     // The step of the roundabout we are on, and the exits passed.
     let ring: u64 = 0
     let exits: u64 = 0
-    if low < high && net.step_round(route.edges[low]) {
+    // The last name travelled: a stretch without one does not end it.
+    let current: str = ""
+    // Nodes up to this one belong to a U-turn already told.
+    let turned: u64 = 0
+    if low < high && net.step_mark(route.edges[low]).round {
         ring = 1
         steps.push(RouteStep { maneuver: .Roundabout { exit: .None }, name, place: start, metres: 0.0, seconds: 0.0 })
     }
@@ -127,14 +141,20 @@ pub fn Network.directions(net: Network, route: Route) -> Option<Vec<RouteStep>> 
             let a = route.edges[i - 1]
             let b = route.edges[i]
             let node = net.edges[b].from
-            let was = net.step_round(a)
-            let is = net.step_round(b)
+            let was = net.step_mark(a).round
+            let is = net.step_mark(b).round
+            if !net.edges[a].name.is_empty() {
+                current = net.edges[a].name.clone()
+            }
             if was {
+                // The exit taken counts whatever it is.
+                let exit = !is && net.step_mark(b).minor
                 for k in net.first[node]..net.first[node + 1] {
-                    if !net.step_round(net.out[k].edge) {
-                        exits += 1
-                        break
-                    }
+                    let other = net.step_mark(net.out[k].edge)
+                    exit = exit || (!other.round && !other.minor)
+                }
+                if exit {
+                    exits += 1
                 }
             }
             let place = net.nodes[node].place
@@ -145,8 +165,13 @@ pub fn Network.directions(net: Network, route: Route) -> Option<Vec<RouteStep>> 
                 ring = steps.len()
                 exits = 0
                 steps.push(RouteStep { maneuver: .Roundabout { exit: .None }, name: net.edges[b].name.clone(), place, metres: 0.0, seconds: 0.0 })
-            } else if !is && net.step_turn(a, b) is .Some(maneuver) {
-                steps.push(RouteStep { maneuver, name: net.edges[b].name.clone(), place, metres: 0.0, seconds: 0.0 })
+            } else if !is && i > turned {
+                if net.step_u_turn(route.edges, i, high) is .Some(j) {
+                    turned = j
+                    steps.push(RouteStep { maneuver: .UTurn, name: net.edges[a].name.clone(), place, metres: 0.0, seconds: 0.0 })
+                } else if net.step_turn(a, b, current) is .Some(maneuver) {
+                    steps.push(RouteStep { maneuver, name: net.edges[b].name.clone(), place, metres: 0.0, seconds: 0.0 })
+                }
             }
         }
         // Slivers left out above still count.
@@ -159,37 +184,95 @@ pub fn Network.directions(net: Network, route: Route) -> Option<Vec<RouteStep>> 
     .Some(steps)
 }
 
-priv fn Network.step_round(net: Network, edge: u64) -> bool {
-    edge < net.round.len() && net.round[edge]
+priv fn Network.step_mark(net: Network, edge: u64) -> EdgeMark {
+    if edge < net.marks.len() {
+        net.marks[edge]
+    } else {
+        EdgeMark { round: false, minor: false, link: false, named: false, ref_a: 0, ref_b: 0 }
+    }
+}
+
+/// Whether the route turns back across a median from node `i` of `edges`: two turns to the
+/// same side, little between them, onto the one-way other side of the same street. Gives the
+/// node of the second turn, before edge `high`.
+priv fn Network.step_u_turn(net: Network, edges: Vec<u64>, i: u64, high: u64) -> Option<u64> {
+    let a = edges[i - 1]
+    if net.twin[a].is_some() || net.edges[a].name.is_empty() {
+        return .None
+    }
+    let incoming = step_heading(net.edges[a], true)
+    let first = step_angle(incoming, step_heading(net.edges[edges[i]], false))
+    if std.f64.abs(first) < 45.0 {
+        return .None
+    }
+    let across = 0.0
+    for j in i + 1..high {
+        let c = edges[j - 1]
+        let d = edges[j]
+        across += net.edges[c].metres
+        if across > STEP_MEDIAN_METRES || net.step_mark(c).round || net.step_mark(d).round {
+            break
+        }
+        if net.twin[d].is_some() || net.edges[d].name != net.edges[a].name {
+            continue
+        }
+        let out = step_heading(net.edges[d], false)
+        let second = step_angle(step_heading(net.edges[c], true), out)
+        if std.f64.abs(second) >= 45.0 && std.f64.abs(step_angle(incoming, out)) >= 150.0 {
+            return .Some(j)
+        }
+    }
+    .None
 }
 
 /// What to say at the node between edge `a` and edge `b`, nothing where no one needs telling.
-priv fn Network.step_turn(net: Network, a: u64, b: u64) -> Option<Maneuver> {
+/// `current` is the last name travelled.
+priv fn Network.step_turn(net: Network, a: u64, b: u64, current: str) -> Option<Maneuver> {
     let incoming = step_heading(net.edges[a], true)
     let turn = step_angle(incoming, step_heading(net.edges[b], false))
     let size = std.f64.abs(turn)
     let back = net.twin[a]
-    if back == .Some(b) || size >= 170.0 {
+    let here = net.step_mark(a)
+    let next = net.step_mark(b)
+    let same_ref = (here.ref_a != 0 && (here.ref_a == next.ref_a || here.ref_a == next.ref_b)) || (here.ref_b != 0 && (here.ref_b == next.ref_a || here.ref_b == next.ref_b))
+    let renamed = !net.edges[b].name.is_empty() && net.edges[b].name != current && !(same_ref && !(here.named && next.named))
+    // Leaving the road for a link, whatever it is called.
+    let off = next.link && !here.link
+    // Sharply back onto another street is no U-turn.
+    if back == .Some(b) || (size >= 170.0 && net.edges[a].name == net.edges[b].name) {
         return .Some(.UTurn)
     }
-    let renamed = net.edges[a].name != net.edges[b].name
-    // Whether another road could be taken for ours, and the nearly straight one beside us.
+    // Whether another road could be taken for ours, and whether nearly straight ones are to
+    // our left or right.
     let doubt = false
-    let beside: Option<f64> = .None
+    let left = false
+    let right = false
     let node = net.edges[b].from
     for k in net.first[node]..net.first[node + 1] {
         let other = net.out[k].edge
         if other == b || back == .Some(other) {
             continue
         }
+        let mark = net.step_mark(other)
+        if mark.minor && !here.minor && !next.minor {
+            continue
+        }
         let angle = step_angle(incoming, step_heading(net.edges[other], false))
-        let straight_too = std.f64.abs(angle) < 35.0 && (renamed || net.edges[other].name == net.edges[b].name)
+        let off_link = mark.link && !here.link && !next.link
+        let straight_too = !off_link && std.f64.abs(angle) < 35.0 && (renamed || off || net.edges[other].name == net.edges[b].name)
         if straight_too {
-            beside = .Some(angle)
+            if angle < turn {
+                left = true
+            } else {
+                right = true
+            }
         }
         if size < 20.0 {
             doubt = doubt || straight_too
         } else if std.f64.abs(step_angle(turn, angle)) < 45.0 || std.f64.abs(angle) <= size {
+            doubt = true
+        } else if size >= 45.0 && size < 135.0 && std.f64.abs(angle) >= 45.0 && std.f64.abs(angle) < 135.0 && (angle < 0.0) != (turn < 0.0) {
+            // The end of a road: one must pick a side.
             doubt = true
         }
     }
@@ -197,11 +280,9 @@ priv fn Network.step_turn(net: Network, a: u64, b: u64) -> Option<Maneuver> {
         return .None
     }
     .Some(if size < 20.0 {
-        match beside {
-            .Some(angle) => if turn < angle { .SlightLeft } else { .SlightRight },
-            .None => .Straight,
-        }
-    } else if size < 60.0 {
+        // Between two arms, straight on is the clearest.
+        if left == right { .Straight } else if right { .SlightLeft } else { .SlightRight }
+    } else if size < 45.0 {
         if turn < 0.0 { .SlightLeft } else { .SlightRight }
     } else if size < 135.0 {
         if turn < 0.0 { .Left } else { .Right }
