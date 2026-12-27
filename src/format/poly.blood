@@ -2,21 +2,27 @@
 /// wiki page "Osmosis/Polygon Filter File Format". Positions are longitude first.
 namespace osm_xml
 
-/// The rings of a `.poly` file, in file order, as `Document.cut_polygon` takes them. A ring may
-/// come back closed or not, as it is written. The names of the sections are not kept: a hole
-/// (`!name`) is a ring like the others, and `cut_polygon` leaves it out because it lies in an
-/// outer ring. So a hole must lie inside an outer ring and outer rings must not overlap, as in
-/// the files of Geofabrik; neither is checked. Edges take the short way round, so none may span
-/// more than 180 degrees of longitude.
+/// One section of a `.poly` file.
+@derive(Eq, Show)
+pub struct PolySection {
+    /// Whether it is taken away (`!name`) instead of added.
+    pub hole: bool
+    /// The corners as written, closed or not. Longitudes may go beyond 180.
+    pub points: Vec<LatLon>
+}
+
+/// The sections of a `.poly` file, in file order, for `Document.cut_poly`. Their names are not
+/// kept.
 ///
 /// Fails on a file that is cut off or damaged, a section with fewer than three corners, a file
-/// with no outer ring, and a position out of range. Of `options`, `max_bytes` limits the text
-/// and `max_elements` the sections and positions together.
-pub fn parse_poly(text: str, options: Options) -> Vec<Vec<LatLon>> fails { Error } {
+/// with nothing but holes, and a section that does not fit on the Earth: a latitude beyond 90,
+/// a longitude beyond 360, or more than 360 degrees wide. Of `options`, `max_bytes` limits the
+/// text and `max_elements` the sections and positions together.
+pub fn parse_poly(text: str, options: Options) -> Vec<PolySection> fails { Error } {
     if text.len() > options.max_bytes {
         fail poly_error(.Limit, 0, "input larger than max_bytes")
     }
-    let rings: Vec<Vec<LatLon>> = []
+    let sections: Vec<PolySection> = []
     let ring: Vec<LatLon> = []
     let inside = false
     let hole = false
@@ -49,7 +55,11 @@ pub fn parse_poly(text: str, options: Options) -> Vec<Vec<LatLon>> fails { Error
             if !hole {
                 outers += 1
             }
-            rings.push(std.mem.take(mut ring))
+            let (west, east) = poly_west_east(ring)
+            if east - west > 360.0 {
+                fail poly_error(.BadValue, end, "a section is more than 360 degrees wide")
+            }
+            sections.push(PolySection { hole, points: std.mem.take(mut ring) })
             inside = false
         } else if line == "END" {
             done = true
@@ -72,7 +82,7 @@ pub fn parse_poly(text: str, options: Options) -> Vec<Vec<LatLon>> fails { Error
     if outers == 0 {
         fail poly_error(.Missing, text.len(), "no section that is not a hole")
     }
-    rings
+    sections
 }
 
 /// `longitude latitude`, apart by spaces or tabs.
@@ -95,7 +105,7 @@ priv fn poly_position(line: str, at: u64) -> LatLon fails { Error } {
         fail poly_error(.Syntax, at, "a line with less than two numbers")
     }
     // Written so that NaN fails too.
-    if !(std.f64.abs(numbers[0]) <= 180.0 && std.f64.abs(numbers[1]) <= 90.0) {
+    if !(std.f64.abs(numbers[0]) <= 360.0 && std.f64.abs(numbers[1]) <= 90.0) {
         fail poly_error(.BadValue, at, "a position is out of range")
     }
     LatLon { lat: numbers[1], lon: numbers[0] }
@@ -105,10 +115,79 @@ priv fn poly_error(kind: ErrorKind, at: u64, what: str) -> Error {
     Error { kind, id: 0, at, what: what.clone() }
 }
 
+priv fn poly_west_east(points: Vec<LatLon>) -> (f64, f64) {
+    let west = std.f64.INFINITY
+    let east = -std.f64.INFINITY
+    for p in points {
+        west = std.f64.min(west, p.lon)
+        east = std.f64.max(east, p.lon)
+    }
+    (west, east)
+}
+
+/// The part of `doc` inside the sections, by the rules of `cut`. As in Osmosis the sections are
+/// added and taken away one after the other, so they may overlap, and an island in a hole comes
+/// after the hole. Edges are straight in latitude and longitude and go the way they are
+/// written: from -180 to 180 is once round the Earth, and 190 is the same place as -170. Which
+/// side a node exactly on an edge falls is not defined. `bounds` is left empty.
+pub fn Document.cut_poly(doc: Document, sections: Vec<PolySection>, complete_ways: bool) -> Document {
+    // (latitude, position of the node), south to north, so that an edge only meets the nodes
+    // level with it.
+    let level: Vec<(f64, u64)> = []
+    for i in 0..doc.nodes.len() {
+        if !doc.nodes[i].deleted && std.f64.abs(doc.nodes[i].lat) <= 90.0 && std.f64.abs(doc.nodes[i].lon) <= 180.0 {
+            level.push((doc.nodes[i].lat, i))
+        }
+    }
+    level.sort_by { (a: (f64, u64), b: (f64, u64)) -> Ordering =>
+        if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) }
+    }
+    // Both by position in `level`.
+    let kept = Vec.filled(level.len(), false)
+    let odd = Vec.filled(level.len(), false)
+    for section in sections {
+        let n = section.points.len()
+        let (west, _) = poly_west_east(section.points)
+        let from = level.len()
+        let to: u64 = 0
+        for i in 0..n {
+            let a = section.points[i]
+            let b = section.points[(i + 1) % n]
+            let low = std.f64.min(a.lat, b.lat)
+            let high = std.f64.max(a.lat, b.lat)
+            let k = std.slice.partition_point(level) { pair => pair.0 < low }
+            from = std.num.min(from, k)
+            while k < level.len() && level[k].0 < high {
+                let x = west + std.f64.rem_euclid(doc.nodes[level[k].1].lon - west, 360.0)
+                if a.lon + (level[k].0 - a.lat) / (b.lat - a.lat) * (b.lon - a.lon) > x {
+                    odd[k] = !odd[k]
+                }
+                k += 1
+            }
+            to = std.num.max(to, k)
+        }
+        for k in from..to {
+            if odd[k] {
+                kept[k] = !section.hole
+                odd[k] = false
+            }
+        }
+    }
+    let inside: Vec<i64> = []
+    for k in 0..level.len() {
+        if kept[k] {
+            inside.push(doc.nodes[level[k].1].id)
+        }
+    }
+    inside.sort()
+    cut_around(doc, inside, complete_ways)
+}
+
 /// The text of a `.poly` file for the area, such as a city boundary: its outer rings as
 /// sections `1`, `2`, ... and its holes as `!3`, ... The file is named `way_1` or `relation_1`
 /// after the area. Larger polygons come first, so that an island in a hole is added after the
-/// hole is taken away. Fails with `.BadValue` if there is no polygon, a ring has fewer than
+/// hole is taken away. A ring across the 180th meridian is split there into two sections, as the
+/// format asks for. Fails with `.BadValue` if there is no polygon, a ring has fewer than
 /// three corners or a position is out of range, so that `parse_poly` reads what is written.
 pub fn write_poly(area: Area) -> str fails { Error } {
     if area.polygons.is_empty() {
@@ -127,11 +206,9 @@ pub fn write_poly(area: Area) -> str fails { Error } {
     let section: u64 = 0
     for pair in order {
         let p = area.polygons[pair.1].clone()
-        section += 1
-        poly_section(mut out, "$section", p.outer.points, area.id)?
+        poly_section(mut out, mut section, "", p.outer.points, area.id)?
         for h in p.holes {
-            section += 1
-            poly_section(mut out, "!$section", h.points, area.id)?
+            poly_section(mut out, mut section, "!", h.points, area.id)?
         }
     }
     out.push("END\n")
@@ -157,16 +234,55 @@ priv fn poly_box_size(points: Vec<LatLon>) -> f64 {
     (east - west) * (north - south)
 }
 
-priv fn poly_section(mut out: str, name: str, points: Vec<LatLon>, id: i64) fails { Error } {
+/// Writes a ring as one section, or as two if it crosses the 180th meridian.
+priv fn poly_section(mut out: str, mut section: u64, mark: str, points: Vec<LatLon>, id: i64) fails { Error } {
     let closed: u64 = if points.len() > 1 && points[0] == points[points.len() - 1] { 1 } else { 0 }
     if points.len() - closed < 3 {
         fail Error { kind: .BadValue, id, at: 0, what: "a ring with fewer than three corners" }
     }
-    out.push("$name\n")
     for p in points {
         if !(std.f64.abs(p.lon) <= 180.0 && std.f64.abs(p.lat) <= 90.0) {
             fail Error { kind: .BadValue, id, at: 0, what: "a position is out of range" }
         }
+    }
+    // West end in -180 up to 180, so only the east end can be beyond.
+    let x = unwrapped(points)
+    let ring: Vec<LatLon> = []
+    let beyond = false
+    for i in 0..points.len() {
+        ring.push(LatLon { lat: points[i].lat, lon: x[i] })
+        beyond = beyond || x[i] > 180.0
+    }
+    if !beyond {
+        poly_lines(mut out, mut section, mark, points)
+        return
+    }
+    poly_lines(mut out, mut section, mark, poly_side(ring, false))
+    poly_lines(mut out, mut section, mark, poly_side(ring, true))
+}
+
+/// The part of a ring east or west of longitude 180, closed along it; the east part is moved to
+/// start at -180.
+priv fn poly_side(ring: Vec<LatLon>, east: bool) -> Vec<LatLon> {
+    let out: Vec<LatLon> = []
+    let shift = if east { 360.0 } else { 0.0 }
+    for i in 0..ring.len() {
+        let a = ring[i]
+        let b = ring[(i + 1) % ring.len()]
+        if if east { a.lon >= 180.0 } else { a.lon <= 180.0 } {
+            out.push(LatLon { lat: a.lat, lon: a.lon - shift })
+        }
+        if (a.lon < 180.0 && b.lon > 180.0) || (a.lon > 180.0 && b.lon < 180.0) {
+            out.push(LatLon { lat: a.lat + (180.0 - a.lon) / (b.lon - a.lon) * (b.lat - a.lat), lon: 180.0 - shift })
+        }
+    }
+    out
+}
+
+priv fn poly_lines(mut out: str, mut section: u64, mark: str, points: Vec<LatLon>) {
+    section += 1
+    out.push("$mark$section\n")
+    for p in points {
         out.push("   ${p.lon}   ${p.lat}\n")
     }
     out.push("END\n")
