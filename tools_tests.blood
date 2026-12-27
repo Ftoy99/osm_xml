@@ -1,0 +1,166 @@
+namespace osm_xml
+
+priv fn spot(id: i64, lat: f64, lon: f64) -> Node {
+    Node { id, lat, lon }
+}
+
+priv fn part(kind: MemberKind, id: i64) -> Member {
+    Member { role: "", kind, id }
+}
+
+priv fn label(key: str, value: str) -> Vec<Tag> {
+    [Tag { key: key.clone(), value: value.clone() }]
+}
+
+/// Relations 20 and 21 hold each other; 22 stands alone; way 11 names a node that is missing.
+priv fn tool_doc() -> Document {
+    Document {
+        nodes: [spot(1, 0.0, 0.0), spot(2, 1.0, 1.0), spot(3, 2.0, 2.0), Node { id: 4, lat: 3.0, lon: 3.0, tags: label("amenity", "cafe") }],
+        ways: [Way { id: 10, refs: [1, 2] }, Way { id: 11, refs: [3, 99], tags: label("highway", "path") }],
+        relations: [
+            Relation { id: 20, members: [part(.Relation, 21), part(.Node, 3)], tags: label("type", "route") },
+            Relation { id: 21, members: [part(.Relation, 20), part(.Way, 10), part(.Way, 88), part(.Relation, 77)] },
+            Relation { id: 22, members: [part(.Other, 5)] },
+        ],
+    }
+}
+
+priv fn node_ids(doc: Document) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for n in doc.nodes {
+        out.push(n.id)
+    }
+    out
+}
+
+priv fn way_ids(doc: Document) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for w in doc.ways {
+        out.push(w.id)
+    }
+    out
+}
+
+priv fn relation_ids(doc: Document) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for x in doc.relations {
+        out.push(x.id)
+    }
+    out
+}
+
+test "filter by tags, with and without what they name" {
+    let doc = tool_doc()
+    let plain = doc.filter({ _, _, tags => value_of(tags, "type") is .Some(_) }, false)
+    assert relation_ids(plain) == [20] && plain.ways.is_empty() && plain.nodes.is_empty()
+    let full = doc.filter({ _, _, tags => value_of(tags, "type") is .Some(_) }, true)
+    assert relation_ids(full) == [20, 21]
+    assert way_ids(full) == [10] && node_ids(full) == [1, 2, 3]
+    let ways = doc.filter({ kind, _, _ => kind is .Way }, true)
+    assert way_ids(ways) == [10, 11] && node_ids(ways) == [1, 2, 3]
+}
+
+test "by id, and parents" {
+    let doc = tool_doc()
+    let got = doc.with_ids([4], [11], [22, 500], true)
+    assert node_ids(got) == [3, 4] && way_ids(got) == [11] && relation_ids(got) == [22]
+    assert node_ids(doc.with_ids([], [11], [], false)).is_empty()
+    assert way_ids(doc.parents(.Node, 2)) == [10]
+    assert relation_ids(doc.parents(.Node, 3)) == [20]
+    assert relation_ids(doc.parents(.Way, 10)) == [21]
+    assert relation_ids(doc.parents(.Relation, 20)) == [21]
+    assert doc.parents(.Way, 1000) == Document {}
+}
+
+test "missing references" {
+    assert tool_doc().missing_refs() == MissingRefs { nodes: [99], ways: [88], relations: [77] }
+    let doc = Document { nodes: [Node { id: 1, lat: 0.0, lon: 0.0, deleted: true }], ways: [Way { id: 2, refs: [1, 1, -4] }], relations: [Relation { id: 3, members: [part(.Node, 55)] }] }
+    assert doc.missing_refs() == MissingRefs { nodes: [-4, 1, 55] }
+}
+
+test "cut to a polygon with a hole" {
+    let doc = tool_doc()
+    let outer: Vec<LatLon> = [LatLon { lat: -1.0, lon: -1.0 }, LatLon { lat: -1.0, lon: 4.0 }, LatLon { lat: 4.0, lon: 4.0 }, LatLon { lat: 4.0, lon: -1.0 }]
+    let hole: Vec<LatLon> = [LatLon { lat: 0.5, lon: 0.5 }, LatLon { lat: 0.5, lon: 2.5 }, LatLon { lat: 2.5, lon: 2.5 }, LatLon { lat: 2.5, lon: 0.5 }, LatLon { lat: 0.5, lon: 0.5 }]
+    let got = doc.cut_polygon([outer.clone(), hole.clone()], false)
+    assert node_ids(got) == [1, 4] && way_ids(got) == [10] && relation_ids(got) == [20, 21]
+    assert node_ids(doc.cut_polygon([outer.clone()], false)) == [1, 2, 3, 4]
+    assert node_ids(doc.cut_polygon([outer, hole], true)) == [1, 2, 4]
+    assert doc.cut_polygon([], true) == Document {}
+    assert doc.cut_polygon([[], [LatLon { lat: std.f64.NAN, lon: 0.0 }]], true).nodes.is_empty()
+}
+
+test "a polygon across the 180th meridian, and an area" {
+    let doc = Document { nodes: [spot(1, 0.0, 179.9), spot(2, 0.0, -179.9), spot(3, 0.0, 0.0)] }
+    let ring: Vec<LatLon> = [LatLon { lat: -1.0, lon: 179.0 }, LatLon { lat: -1.0, lon: -179.0 }, LatLon { lat: 1.0, lon: -179.0 }, LatLon { lat: 1.0, lon: 179.0 }]
+    assert node_ids(doc.cut_polygon([ring.clone()], false)) == [1, 2]
+    let area = Area { kind: .Way, id: 1, tags: [], polygons: [Polygon { outer: Ring { nodes: [], points: ring.clone() }, holes: [] }] }
+    assert node_ids(doc.cut_area(area, false)) == [1, 2]
+}
+
+test "cut_polygon agrees with Area.contains" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..20 {
+        let ring: Vec<LatLon> = []
+        for _ in 0..3 + rng.range_u64(0, 8) {
+            ring.push(LatLon { lat: rng.range_f64(-1.0, 1.0), lon: rng.range_f64(-1.0, 1.0) })
+        }
+        ring.push(ring[0])
+        let doc = Document {}
+        for i in 0..100 {
+            doc.nodes.push(spot(i.to_i64(), rng.range_f64(-1.0, 1.0), rng.range_f64(-1.0, 1.0)))
+        }
+        let area = Area { kind: .Way, id: 1, tags: [], polygons: [Polygon { outer: Ring { nodes: [], points: ring.clone() }, holes: [] }] }
+        let want: Vec<i64> = []
+        for n in doc.nodes {
+            if area.contains(LatLon { lat: n.lat, lon: n.lon }) {
+                want.push(n.id)
+            }
+        }
+        assert node_ids(doc.cut_area(area, false)) == want
+    }
+}
+
+test "sort, renumber and summary" {
+    let doc = Document {
+        nodes: [
+            Node { id: 9, lat: 1.0, lon: 1.0, info: Info { version: 2, timestamp: "2021-01-01T00:00:00Z" } },
+            Node { id: -3, lat: 2.0, lon: 2.0, info: Info { timestamp: "2019-05-05T00:00:00Z" } },
+            Node { id: 9, lat: 3.0, lon: 3.0, info: Info { version: 1 } },
+        ],
+        ways: [Way { id: 7, refs: [-3, 55, 9] }],
+        relations: [Relation { id: 30, members: [part(.Relation, 30), part(.Way, 7), part(.Node, 9), part(.Way, 60), part(.Other, 9)] }],
+    }
+    let s = doc.summary()
+    assert s == Summary {
+        nodes: 3, ways: 1, relations: 1, bounds: .Some(Bounds { min_lat: 1.0, min_lon: 1.0, max_lat: 3.0, max_lon: 3.0 }),
+        oldest: "2019-05-05T00:00:00Z", newest: "2021-01-01T00:00:00Z",
+        max_node_id: .Some(9), max_way_id: .Some(7), max_relation_id: .Some(30), sorted: false,
+    }
+    assert Document {}.summary() == Summary {}
+    let sorted = doc.clone()
+    sorted.sort()
+    assert node_ids(sorted) == [-3, 9, 9] && sorted.nodes[1].info.version == 1
+    assert sorted.summary().sorted
+    let out = doc.renumber(100)?
+    assert node_ids(out) == [100, 101, 100]
+    assert out.ways[0] == Way { id: 100, refs: [101, 102, 100] }
+    assert out.relations[0].members == [part(.Relation, 100), part(.Way, 100), part(.Node, 100), part(.Way, 101), part(.Other, 9)]
+    let got = try doc.renumber(std.i64.MAX - 1)
+    assert got is .Err(e) && e.kind is .BadValue
+    assert doc.renumber(std.i64.MAX - 2)?.nodes[1].id == std.i64.MAX - 1
+}
+
+test "tag counts" {
+    let doc = tool_doc()
+    doc.ways[0].tags = [Tag { key: "highway", value: "path" }, Tag { key: "amenity", value: "bar" }]
+    assert doc.tag_counts(false) == [
+        TagCount { key: "amenity", value: "", count: 2 }, TagCount { key: "highway", value: "", count: 2 },
+        TagCount { key: "type", value: "", count: 1 },
+    ]
+    assert doc.tag_counts(true) == [
+        TagCount { key: "amenity", value: "bar", count: 1 }, TagCount { key: "amenity", value: "cafe", count: 1 },
+        TagCount { key: "highway", value: "path", count: 2 }, TagCount { key: "type", value: "route", count: 1 },
+    ]
+    assert Document {}.tag_counts(true).is_empty()
+}

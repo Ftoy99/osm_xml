@@ -419,7 +419,8 @@ priv fn differ<T: Versioned + std.Clone + std.Eq>(
 /// The changes that turn `before` into `after`: after `before.apply(changes)` both hold the same
 /// elements, though maybe in another order. Of a repeated id the highest version counts, and a
 /// deleted element is one that is not there. Any difference in an element, its `info` included,
-/// is a `Modify`. Creates and modifies come nodes first, then ways, then relations; deletes come
+/// is a `Modify`. A repeated id whose highest version does not change stays repeated in
+/// `before`: this is not for history files, take `at_time` of them first. Creates and modifies come nodes first, then ways, then relations; deletes come
 /// after them in the opposite order. `bounds` are not compared.
 pub fn changes_between(before: Document, after: Document) -> Vec<Change> {
     let creates: Vec<Change> = []
@@ -543,7 +544,15 @@ pub fn Document.cut(doc: Document, box: Bounds, complete_ways: bool) -> Document
         }
     }
     inside.sort()
-    let out = Document { bounds: .Some(box) }
+    let out = cut_around(doc, inside, complete_ways)
+    out.bounds = .Some(box)
+    out
+}
+
+/// What `cut` and `cut_polygon` share: everything that hangs on the nodes with the ascending
+/// ids `inside`.
+priv fn cut_around(doc: Document, inside: Vec<i64>, complete_ways: bool) -> Document {
+    let out = Document {}
     let way_ids: Vec<i64> = []
     // Nodes of the kept ways.
     let used: Vec<i64> = []
