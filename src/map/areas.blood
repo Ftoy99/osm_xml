@@ -149,6 +149,12 @@ priv struct Fault { what: ProblemKind, node: i64 }
 
 priv const NONE: u64 = 18446744073709551615
 
+/// Equal for two places that are one and the same.
+priv fn spot_of(p: LatLon) -> (u64, u64) {
+    // Adding 0 makes -0 a plain 0.
+    ((p.lat + 0.0).to_bits(), (turn(p.lon) + 0.0).to_bits())
+}
+
 priv fn turn(lon: f64) -> f64 {
     lon - 360.0 * std.f64.floor((lon + 180.0) / 360.0)
 }
@@ -175,6 +181,13 @@ priv fn unwrapped(points: Vec<LatLon>) -> Vec<f64> {
 
 /// `inner[i]`: way `ways[i]` has the role of a hole.
 priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut spare: u64) -> Vec<Polygon> fails { Fault } {
+    assemble_as(doc, index, ways, inner, Map.new(), mut spare)?
+}
+
+/// `same` has a node to use in place of another one.
+priv fn assemble_as(
+    doc: Document, index: Index, ways: [u64], inner: [bool], same: Map<i64, i64>, mut spare: u64,
+) -> Vec<Polygon> fails { Fault } {
     // Edges between node ids, smaller first: member order and way direction are gone here.
     let found: Vec<(i64, i64, bool)> = []
     let ids: Vec<i64> = []
@@ -187,6 +200,11 @@ priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut sp
         }
         spare -= count
         let line = doc.ways[w].refs.clone()
+        if same.len() > 0 {
+            for k in 0..count {
+                line[k] = same.lookup(line[k]) ?? line[k]
+            }
+        }
         line.dedup()
         for k in 1..line.len() {
             if k + 1 < line.len() {
@@ -195,14 +213,12 @@ priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut sp
                 passes.push((line[k - 1], line[k], line[1]))
             }
         }
-        for k in 0..count {
-            let a = doc.ways[w].refs[k]
+        for k in 0..line.len() {
+            let a = line[k]
             ids.push(a)
-            if k + 1 < count {
-                let b = doc.ways[w].refs[k + 1]
-                if a != b {
-                    found.push(if a < b { (a, b, inner[i]) } else { (b, a, inner[i]) })
-                }
+            if k + 1 < line.len() {
+                let b = line[k + 1]
+                found.push(if a < b { (a, b, inner[i]) } else { (b, a, inner[i]) })
             }
         }
     }
@@ -244,11 +260,24 @@ priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut sp
         fail Fault { what: .Open, node: 0 }
     }
     let ends: Vec<(u64, u64, u64)> = []
+    // An edge between two nodes at one spot has no length: both count as one node, and it starts
+    // again from there.
+    let twins: Map<i64, i64> = Map.new()
+    let spots: Map<(u64, u64), i64> = Map.new()
     for e in 0..pairs.len() {
         let a = ids.binary_search(pairs[e].0) catch { std.NotFound => 0 }
         let b = ids.binary_search(pairs[e].1) catch { std.NotFound => 0 }
         ends.push((a, b, e))
         ends.push((b, a, e))
+        if same.len() == 0 && spot_of(at[a]) == spot_of(at[b]) {
+            let one = spots.lookup(spot_of(at[a])) ?? ids[a]
+            spots.insert(spot_of(at[a]), one)
+            twins.insert(ids[a], one)
+            twins.insert(ids[b], one)
+        }
+    }
+    if twins.len() > 0 {
+        return assemble_as(doc, index, ways, inner, twins, mut spare)?
     }
     ends.sort_by { (a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering =>
         if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
@@ -663,6 +692,10 @@ priv fn nest(
             let east = lons[p] < lons[q] || (lons[p] == lons[q] && at[p].lat < at[q].lat)
             let a = if east { p } else { q }
             let b = if east { q } else { p }
+            // So close together that nothing is left of the edge.
+            if lons[a] == lons[b] && at[a].lat == at[b].lat {
+                fail Fault { what: .Crossing, node: ids[a] }
+            }
             sides.push(Side {
                 x1: lons[a], y1: at[a].lat, x2: lons[b], y2: at[b].lat, a, b, ring: r,
                 inside_above: east == (size > 0.0),
