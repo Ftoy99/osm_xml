@@ -59,7 +59,7 @@ blood run town.main -- examples/town.osm
 | **Find** | `Document.index` by id, `select` by tag, `places` with `PlaceIndex` for what is near a point or in a box, `address` and `building` for the usual tags |
 | **Measure** | `coordinates`, `length_metres`, `bounding_box`, and `areas` with holes and islands: `square_metres`, `contains`, `center` |
 | **Roads for cars** | `Document.roads` or `read_roads`: lanes, widths, speeds, turn arrows, bridges, sidewalks and cycleways; signals, signs and crossings; turn restrictions; building outlines; and a count of what was not understood |
-| **Routes** | `Document.network` for cars, bikes or people on foot; `route` and `route_between` by length or time, with turn restrictions; `reachable`, `nearest`, `largest_part`, `stats` |
+| **Routes** | `Document.network` for cars, bikes or people on foot; `route` and `route_between` by length or time, with turn restrictions; `routes` for several to choose from, `table` from many to many, `reachable`, `nearest`, `largest_part`, `stats`, `bearing`, and `graphml` for other tools |
 | **Opening hours** | `OpeningHours.parse`, then `state` (open at this local time?) and `next_change`. What it does not know, such as sunrise or a year, it says so instead of guessing |
 | **Public transport** | `Document.transit`: lines with their number, operator and colour, stops in order, and shape |
 | **Sort out** | `filter` and `with_ids` with everything they refer to, `cut` to a box, `cut_polygon`, `cut_area`, `parents`, `missing_refs`, `sort`, `renumber`, `tag_counts`, `summary` |
