@@ -1,0 +1,252 @@
+namespace osm_xml
+
+priv fn json_read(text: str) -> Document {
+    try { parse_json(text, Options {})? } catch {
+        e => Document { nodes: [Node { id: -999, lat: 0.0, lon: 0.0, tags: [Tag { key: "error", value: e.what.clone() }] }] }
+    }
+}
+
+/// The kind and id reading fails with, or "read".
+priv fn json_fault(text: str, options: Options) -> str {
+    try {
+        let _ = parse_json(text, options)?
+        "read"
+    } catch {
+        Error { kind, id, .. } => "$kind $id".replace("ErrorKind.", ""),
+    }
+}
+
+priv fn json_in(entry: str) -> str {
+    json_fault("{\"elements\":[$entry]}", Options {})
+}
+
+test "reads an API answer, keys and elements in any order" {
+    let text = """
+        {"version":"0.6","generator":"x","copyright":"c","bounds":{"minlat":1.5,"minlon":-2,"maxlat":3,"maxlon":4},
+         "elements":[
+          {"type":"relation","id":7,"members":[{"ref":5000000001,"role":"outer","type":"way"},{"type":"area","ref":2}],"tags":{"type":"multipolygon"}},
+          {"nodes":[9007199254740993,1,9007199254740993],"id":5000000001,"type":"way","user":"someone","uid":3},
+          {"tags":{"name":"A \\\"b\\\" \\u00e9","a\\tb":""},"lon":-0.25,"lat":51.5,"timestamp":"2020-01-31T12:00:00Z","version":3,"changeset":5000000000,"id":-4,"type":"node"},
+          {"type":"node","id":8,"visible":false},
+          {"type":"count","id":0,"tags":{"total":"3"}}
+         ]}
+        """
+    let want = Document {
+        bounds: .Some(Bounds { min_lat: 1.5, min_lon: -2.0, max_lat: 3.0, max_lon: 4.0 }),
+        nodes: [
+            Node { id: -4, lat: 51.5, lon: -0.25, tags: [Tag { key: "name", value: "A \"b\" é" }, Tag { key: "a\tb", value: "" }], info: Info { version: 3, changeset: 5_000_000_000, timestamp: "2020-01-31T12:00:00Z" } },
+            Node { id: 8, lat: 0.0, lon: 0.0, deleted: true },
+        ],
+        ways: [Way { id: 5_000_000_001, refs: [9_007_199_254_740_993, 1, 9_007_199_254_740_993] }],
+        relations: [Relation { id: 7, members: [Member { role: "outer", kind: .Way, id: 5_000_000_001 }, Member { role: "", kind: .Other, id: 2 }], tags: [Tag { key: "type", value: "multipolygon" }] }],
+    }
+    assert json_read(text) == want
+    assert json_read("\u{FEFF}$text") == want
+}
+
+test "out center and out geom are read, and make no nodes" {
+    let text = """
+        {"elements":[
+          {"type":"way","id":1,"bounds":{"minlat":1,"minlon":1,"maxlat":2,"maxlon":2},"nodes":[2,3],"geometry":[{"lat":1,"lon":1},null]},
+          {"type":"way","id":4,"center":{"lat":1,"lon":2}},
+          {"type":"relation","id":5,"members":[{"type":"way","ref":1,"role":"","geometry":[{"lat":1,"lon":1}]},{"type":"node","ref":2,"role":"","lat":1,"lon":1}]}
+        ]}
+        """
+    assert json_read(text) == Document {
+        ways: [Way { id: 1, refs: [2, 3] }, Way { id: 4, refs: [] }],
+        relations: [Relation { id: 5, members: [Member { role: "", kind: .Way, id: 1 }, Member { role: "", kind: .Node, id: 2 }] }],
+    }
+}
+
+test "a cut off answer is not taken for a whole one" {
+    let text = "{\"elements\":[{\"type\":\"node\",\"id\":1,\"lat\":1,\"lon\":1}],\n\"remark\": \"runtime error: Query timed out\"}"
+    assert json_fault(text, Options {}) == "Document 0"
+    try {
+        let _ = parse_json(text, Options {})?
+        assert false
+    } catch {
+        e => assert e.what.contains("Query timed out")
+    }
+    assert json_fault("{\"remark\":\"something new\",\"elements\":[]}", Options {}) == "Document 0"
+    assert json_fault("{\"remark\":5,\"elements\":[]}", Options {}) == "Document 0"
+    assert json_fault("{\"remark\":\"runtime remark: fine\",\"elements\":[]}", Options {}) == "read"
+    assert json_fault("{\"remark\":\"runtime remark: fineruntime error: Query timed out\",\"elements\":[]}", Options {}) == "Document 0"
+}
+
+test "damaged input" {
+    for text in ["", "{", "{\"elements\":[}", "{\"elements\":[]} x", "{\"elements\":[]}{}", "{\"elements\":[{\"type\":\"node\",}]}", "<osm/>"] {
+        assert json_fault(text, Options {}) == "Syntax 0"
+    }
+    for text in ["[]", "7", "{}", "{\"elements\":{}}"] {
+        assert json_fault(text, Options {}) == "Document 0"
+    }
+    assert json_in("1") == "BadValue 0"
+    assert json_in("{\"id\":1}") == "Missing 0"
+    assert json_in("{\"type\":\"way\"}") == "Missing 0"
+    assert json_in("{\"type\":\"way\",\"id\":1.5}") == "BadValue 0"
+    assert json_in("{\"type\":\"way\",\"id\":\"1\"}") == "BadValue 0"
+    assert json_in("{\"type\":\"way\",\"id\":9223372036854775808}") == "BadValue 0"
+    assert json_in("{\"type\":\"node\",\"id\":3,\"lat\":1}") == "Missing 3"
+    assert json_in("{\"type\":\"node\",\"id\":3,\"lat\":91,\"lon\":0}") == "BadValue 3"
+    assert json_in("{\"type\":\"node\",\"id\":3,\"lat\":0,\"lon\":181}") == "BadValue 3"
+    assert json_in("{\"type\":\"node\",\"id\":3,\"lat\":\"0\",\"lon\":0}") == "BadValue 3"
+    assert json_in("{\"type\":\"way\",\"id\":3,\"visible\":\"false\"}") == "BadValue 3"
+    assert json_in("{\"type\":\"way\",\"id\":3,\"nodes\":{}}") == "BadValue 3"
+    assert json_in("{\"type\":\"way\",\"id\":3,\"nodes\":[1,null]}") == "BadValue 3"
+    assert json_in("{\"type\":\"way\",\"id\":3,\"tags\":[]}") == "BadValue 3"
+    assert json_in("{\"type\":\"way\",\"id\":3,\"tags\":{\"a\":1}}") == "BadValue 3"
+    assert json_in("{\"type\":\"relation\",\"id\":3,\"members\":[{\"type\":\"way\"}]}") == "Missing 3"
+    assert json_in("{\"type\":\"relation\",\"id\":3,\"members\":[1]}") == "BadValue 3"
+    // Unreadable history and bounds are no reason to refuse a file.
+    assert json_read("{\"bounds\":{\"minlat\":99},\"elements\":[{\"type\":\"way\",\"id\":1,\"version\":\"x\",\"timestamp\":2}]}") == Document { ways: [Way { id: 1, refs: [] }] }
+}
+
+test "errors say where" {
+    let head = "{\"elements\":[{\"type\":\"way\",\"id\":1},"
+    let entry = "{\"type\":\"way\"}"
+    try {
+        let _ = parse_json("$head$entry]}", Options {})?
+        assert false
+    } catch {
+        e => assert e.at == head.len() + entry.len()
+    }
+}
+
+test "keeps the limits" {
+    let way = "{\"elements\":[{\"type\":\"way\",\"id\":1,\"nodes\":[1,2],\"tags\":{\"a\":\"b\",\"c\":\"d\"}}]}"
+    assert json_fault(way, Options { max_bytes: way.len() }) == "read"
+    assert json_fault(way, Options { max_bytes: way.len() - 1 }) == "Limit 0"
+    // The way, two node ids and two tags.
+    assert json_fault(way, Options { max_elements: 5 }) == "read"
+    assert json_fault(way, Options { max_elements: 4 }) == "Limit 0"
+    assert json_fault(way, Options { max_tags: 2 }) == "read"
+    assert json_fault(way, Options { max_tags: 1 }) == "Limit 1"
+    assert json_fault(way, Options { max_depth: 4 }) == "read"
+    assert json_fault(way, Options { max_depth: 3 }) == "Limit 0"
+    assert json_fault(way, Options { max_attributes: 4 }) == "read"
+    assert json_fault(way, Options { max_attributes: 3 }) == "Limit 0"
+    assert json_fault(way, Options { max_token_bytes: 8 }) == "read"
+    assert json_fault(way, Options { max_token_bytes: 7 }) == "Limit 0"
+    // Values nobody reads obey them too; brackets inside strings are not nesting.
+    assert json_fault("{\"x\":[[[[[[[[1]]]]]]]],\"elements\":[]}", Options {}) == "Limit 0"
+    assert json_fault("{\"x\":\"\\\"[[[[[[[[[[\",\"elements\":[]}", Options {}) == "read"
+    let deep = std.bytes.Bytes.new()
+    for _ in 0..100_000 {
+        deep.push_str("[")
+    }
+    assert json_fault(utf8(deep.view_of())?, Options {}) == "Limit 0"
+    assert json_fault(utf8(deep.view_of())?, Options { max_depth: 1_000_000 }) == "Syntax 0"
+}
+
+priv fn json_word(mut t: std.Tape) -> str {
+    let pieces: [str; 12] = ["a", " ", "\\", "/", "\"", "{", "]", "\n", "\u{1}", "é", "\u{1F30D}", "\u{7F}"]
+    let out = ""
+    for _ in 0..t.pick(5) {
+        out.push(pieces[t.pick(12)])
+    }
+    out
+}
+
+priv fn json_random_number(mut t: std.Tape) -> i64 {
+    if t.pick(8) == 0 {
+        if t.pick(2) == 0 { std.i64.MIN } else { std.i64.MAX }
+    } else {
+        t.pick(2001).cast_signed() - 1000
+    }
+}
+
+priv fn json_random_degrees(mut t: std.Tape, limit: f64) -> f64 {
+    if t.pick(8) == 0 {
+        let small: [f64; 5] = [0.0, -0.0, 1e-7, -1e-300, 5e-324]
+        return small[t.pick(5)]
+    }
+    (t.pick(2000000001).to_f64() / 1000000000.0 - 1.0) * limit
+}
+
+priv fn json_random_tags(mut t: std.Tape) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    for _ in 0..t.pick(3) {
+        out.push(Tag { key: json_word(mut t), value: json_word(mut t) })
+    }
+    out
+}
+
+priv fn json_random_info(mut t: std.Tape) -> Info {
+    Info { version: json_random_number(mut t), changeset: json_random_number(mut t), timestamp: json_word(mut t) }
+}
+
+priv fn json_random(mut t: std.Tape) -> Document {
+    let doc = Document {}
+    if t.pick(2) == 1 {
+        doc.bounds = .Some(Bounds {
+            min_lat: json_random_degrees(mut t, 90.0), min_lon: json_random_degrees(mut t, 180.0),
+            max_lat: json_random_degrees(mut t, 90.0), max_lon: json_random_degrees(mut t, 180.0),
+        })
+    }
+    for _ in 0..t.pick(4) {
+        let deleted = t.pick(4) == 0
+        let lat = if deleted { 0.0 } else { json_random_degrees(mut t, 90.0) }
+        let lon = if deleted { 0.0 } else { json_random_degrees(mut t, 180.0) }
+        doc.nodes.push(Node { id: json_random_number(mut t), lat, lon, deleted, tags: json_random_tags(mut t), info: json_random_info(mut t) })
+    }
+    for _ in 0..t.pick(3) {
+        let refs: Vec<i64> = []
+        for _ in 0..t.pick(4) {
+            refs.push(json_random_number(mut t))
+        }
+        doc.ways.push(Way { id: json_random_number(mut t), refs, deleted: t.pick(4) == 0, tags: json_random_tags(mut t), info: json_random_info(mut t) })
+    }
+    for _ in 0..t.pick(3) {
+        let members: Vec<Member> = []
+        for _ in 0..t.pick(4) {
+            let kinds: [MemberKind; 4] = [.Node, .Way, .Relation, .Other]
+            members.push(Member { role: json_word(mut t), kind: kinds[t.pick(4)], id: json_random_number(mut t) })
+        }
+        doc.relations.push(Relation { id: json_random_number(mut t), members, deleted: t.pick(4) == 0, tags: json_random_tags(mut t), info: json_random_info(mut t) })
+    }
+    doc
+}
+
+test "what is written as JSON reads back the same, and is JSON to std" {
+    verify.property(seed: 5, trials: 400) { mut t =>
+        let doc = json_random(mut t)
+        try {
+            let text = write_json(doc)?
+            let _ = std.json.format_pretty(text)?
+            parse_json(text, Options {})? == doc
+        } catch {
+            Error { .. } => false,
+            std.json.Bad { .. } => false,
+        }
+    }
+}
+
+test "what JSON cannot hold is not written" {
+    for doc in [
+        Document { nodes: [Node { id: 1, lat: 91.0, lon: 0.0 }] },
+        Document { nodes: [Node { id: 1, lat: 0.0, lon: std.f64.NAN }] },
+        Document { bounds: .Some(Bounds { min_lat: 0.0, min_lon: 0.0, max_lat: 0.0, max_lon: std.f64.INFINITY }) },
+    ] {
+        assert match try write_json(doc) { .Ok(_) => false, .Err(e) => e.kind is .BadValue }
+    }
+}
+
+test "random damage is read or refused, never a trap" {
+    verify.property(seed: 9, trials: 600) { mut t =>
+        let text = write_json(json_random(mut t))?
+        let bytes = std.bytes.Bytes.new()
+        let pieces: [str; 10] = ["{", "}", "[", "]", ",", ":", "\"", "\\", "1", "null"]
+        let cut = t.pick(text.len() + 1)
+        let raw: [u8] = text
+        bytes.push_bytes(raw[0..cut])
+        bytes.push_str(pieces[t.pick(10)])
+        bytes.push_bytes(raw[t.pick(text.len() + 1)..text.len()])
+        match try std.text.from_utf8_slice(bytes.view_of()) {
+            .Ok(damaged) => {
+                let _ = json_fault(damaged, Options {})
+            },
+            .Err(_) => {},
+        }
+        true
+    }
+}

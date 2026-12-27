@@ -1,0 +1,513 @@
+/// `Document.filter`, `cut` and `cut_polygon` for a file too large to hold in memory: a sieve is
+/// told each `Step` of a reader, keeps only what belongs to the result and sets of ids, and says
+/// when the file has to be read again, because what a way or relation needs is only known after
+/// the way or relation was seen. The file may be in any order, and each pass must give the same
+/// steps: read the same file from its start with a new reader.
+///
+///     let sieve = TagSieve.new(true, options)
+///     let next: Sieved = .Again
+///     while next is .Again {
+///         let reader = Reader.new(options)    // or PbfReader
+///         next = .More
+///         while next is .More {
+///             let step = reader.next()?
+///             if step is .NeedMore {
+///                 // reader.push(the next bytes)?, or reader.finish() at the end of the file
+///             }
+///             next = sieve.take(step, keep)?
+///         }
+///     }
+///     let doc = sieve.document()?
+///
+/// The result is a `Document` in memory: there is no writer that writes piece by piece, so it has
+/// to fit, only the file it comes from does not. The `max_elements` of the sieve's `Options` is
+/// the most it holds: each kept element, tag, node reference and member, and each id noted on the
+/// way. The readers have limits of their own, `max_bytes` and `max_elements` for the whole file:
+/// raise them for a large one.
+namespace osm_xml
+
+/// What a sieve wants after a step. `More`: the next step of this pass. `Again`: the pass is over,
+/// read the file again from its start. `Done`: `document` has the result.
+@derive(Copy, Eq, Show)
+pub enum Sieved { More, Again, Done }
+
+/// Nodes tested against rings in one go.
+priv const SIEVE_BATCH: u64 = 8192
+
+/// What the two sieves share.
+priv struct SieveRun {
+    /// The pass being read, from 0; meaningless once `done`.
+    pass: u64 = 0
+    done: bool = false
+    /// Set by an error: nothing more is taken.
+    broken: bool = false
+    held: u64 = 0
+    max_held: u64
+    /// Elements of this pass and a hash of them, and those of the first pass.
+    seen: u64 = 0
+    hash: i64 = 0
+    first_seen: u64 = 0
+    first_hash: i64 = 0
+    out: Document = Document {}
+}
+
+/// Not a proof that two passes read the same file, but a skipped, repeated, cut short or other
+/// file changes it.
+@overflow(wrap)
+priv fn sieve_mix(mut run: SieveRun, a: i64, b: u64) {
+    run.hash = (run.hash * 1099511628211 + a) * 1099511628211 + b.cast_signed()
+}
+
+priv fn SieveRun.note(mut run: SieveRun, step: Step) {
+    match step {
+        .Node(n) => sieve_mix(mut run, n.id, if n.deleted { 1 } else { 2 }),
+        .Way(w) => sieve_mix(mut run, w.id, 3 + 8 * w.refs.len() + if w.deleted { 1 } else { 0 }),
+        .Relation(x) => sieve_mix(mut run, x.id, 5 + 8 * x.members.len() + if x.deleted { 1 } else { 0 }),
+        .Bounds(_) | .NeedMore | .Eof => return,
+    }
+    run.seen += 1
+}
+
+priv fn SieveRun.open(mut run: SieveRun) fails { Error } {
+    if run.broken {
+        fail sieve_error(.Document, "the sieve has failed before")
+    }
+    if run.done {
+        fail sieve_error(.Document, "the sieve is done, it takes no more steps")
+    }
+}
+
+priv fn SieveRun.hold(mut run: SieveRun, n: u64) fails { Error } {
+    if n > run.max_held - run.held {
+        run.broken = true
+        fail sieve_error(.Limit, "the sieve holds more than max_elements")
+    }
+    run.held += n
+}
+
+/// Checks that the pass which just ended read what the first one did.
+priv fn SieveRun.end_pass(mut run: SieveRun) fails { Error } {
+    if run.pass == 0 {
+        run.first_seen = run.seen
+        run.first_hash = run.hash
+    } else if run.seen != run.first_seen || run.hash != run.first_hash {
+        run.broken = true
+        fail sieve_error(.Document, "this pass did not read the same elements as the first")
+    }
+    run.seen = 0
+    run.hash = 0
+}
+
+priv fn SieveRun.result(run: SieveRun) -> Document fails { Error } {
+    if run.broken || !run.done {
+        fail sieve_error(.Document, "the passes of the sieve are not complete")
+    }
+    run.out.clone()
+}
+
+priv fn SieveRun.keep_node(mut run: SieveRun, n: Node) fails { Error } {
+    run.hold(1 + n.tags.len())?
+    run.out.nodes.push(n.clone())
+}
+
+priv fn SieveRun.keep_way(mut run: SieveRun, w: Way) fails { Error } {
+    run.hold(1 + w.tags.len() + w.refs.len())?
+    run.out.ways.push(w.clone())
+}
+
+priv fn SieveRun.keep_relation(mut run: SieveRun, x: Relation) fails { Error } {
+    run.hold(1 + x.tags.len() + x.members.len())?
+    run.out.relations.push(x.clone())
+}
+
+priv fn sieve_error(kind: ErrorKind, what: str) -> Error {
+    Error { kind, id: 0, at: 0, what: what.clone() }
+}
+
+priv fn sieve_has(ids: Vec<i64>, id: i64) -> bool {
+    position_of(ids, id) is .Some(_)
+}
+
+/// `Document.filter` while reading. One pass without `referenced`; with it three (relations, then
+/// ways, then nodes), and four if a relation is only taken as a member of another.
+pub struct TagSieve {
+    priv run: SieveRun
+    priv referenced: bool
+    /// For each relation that is not deleted, in file order: its id and whether it is taken.
+    priv ids: Vec<i64>
+    priv taken: Vec<bool>
+    /// (which of those relations, id of a relation that is its member), in file order.
+    priv edges: Vec<(u64, i64)>
+    priv nodes: Vec<i64>
+    priv ways: Vec<i64>
+    priv at: u64
+    priv stage: SieveTags
+}
+
+@derive(Copy, Eq)
+priv enum SieveTags { Relations, Nested, Ways, Nodes }
+
+/// A sieve for one file; `referenced` as in `Document.filter`.
+pub fn TagSieve.new(referenced: bool, options: Options) -> TagSieve {
+    TagSieve {
+        run: SieveRun { max_held: options.max_elements },
+        referenced,
+        ids: [],
+        taken: [],
+        edges: [],
+        nodes: [],
+        ways: [],
+        at: 0,
+        stage: .Relations,
+    }
+}
+
+/// The next step of the pass. `keep` is that of `Document.filter`; give the same one every time.
+/// It is asked at most once for each element that is not deleted. Fails with `.Limit` past
+/// `max_elements`, and with `.Document` if a pass did not read what the first one did or the
+/// sieve is done or has failed. After an error there is no result.
+pub fn TagSieve.take(mut s: TagSieve, step: Step, keep: (MemberKind, i64, Vec<Tag>) -> bool) -> Sieved fails { Error } {
+    s.run.open()?
+    s.run.note(step)
+    let first = s.stage == .Relations
+    let all = !s.referenced
+    match step {
+        .Relation(x) => if !x.deleted {
+            if first {
+                let kept = keep(.Relation, x.id, x.tags)
+                if s.referenced {
+                    s.run.hold(1)?
+                    for m in x.members {
+                        if m.kind is .Relation {
+                            s.run.hold(1)?
+                            s.edges.push((s.ids.len(), m.id))
+                        }
+                    }
+                    s.ids.push(x.id)
+                    s.taken.push(kept)
+                    if kept {
+                        TagSieve.follow(mut s, x)?
+                    }
+                }
+                if kept {
+                    s.run.keep_relation(x)?
+                }
+            } else if s.stage == .Nested {
+                if s.at < s.taken.len() && s.taken[s.at] {
+                    TagSieve.follow(mut s, x)?
+                    s.run.keep_relation(x)?
+                }
+                s.at += 1
+            }
+        },
+        .Way(w) => if !w.deleted && (s.stage == .Ways || all) {
+            if keep(.Way, w.id, w.tags) || sieve_has(s.ways, w.id) {
+                s.run.keep_way(w)?
+                if s.referenced {
+                    s.run.hold(w.refs.len())?
+                    for r in w.refs {
+                        s.nodes.push(r)
+                    }
+                }
+            }
+        },
+        .Node(n) => if !n.deleted && (s.stage == .Nodes || all) {
+            if keep(.Node, n.id, n.tags) || sieve_has(s.nodes, n.id) {
+                s.run.keep_node(n)?
+            }
+        },
+        .Bounds(b) => s.run.out.bounds = .Some(b),
+        .NeedMore => {},
+        .Eof => {
+            s.run.end_pass()?
+            if all || s.stage == .Nodes {
+                s.run.done = true
+                return .Done
+            }
+            match s.stage {
+                .Relations => {
+                    if TagSieve.walk(mut s) {
+                        s.nodes.clear()
+                        s.ways.clear()
+                        s.run.out.relations.clear()
+                        s.stage = .Nested
+                    } else {
+                        s.ways.sort()
+                        s.stage = .Ways
+                    }
+                },
+                .Nested => {
+                    s.ways.sort()
+                    s.stage = .Ways
+                },
+                .Ways => {
+                    s.nodes.sort()
+                    s.stage = .Nodes
+                },
+                .Nodes => {},
+            }
+            s.run.pass += 1
+            s.at = 0
+            return .Again
+        },
+    }
+    .More
+}
+
+/// The result, the same as `Document.filter` on the whole file. Fails with `.Document` unless
+/// `take` has said `.Done`.
+pub fn TagSieve.document(s: TagSieve) -> Document fails { Error } {
+    s.run.result()?
+}
+
+/// Notes the node and way members of a taken relation.
+priv fn TagSieve.follow(mut s: TagSieve, x: Relation) fails { Error } {
+    for m in x.members {
+        match m.kind {
+            .Node => {
+                s.run.hold(1)?
+                s.nodes.push(m.id)
+            },
+            .Way => {
+                s.run.hold(1)?
+                s.ways.push(m.id)
+            },
+            .Relation | .Other => {},
+        }
+    }
+}
+
+/// Takes the relations that taken ones name, and so on down. Whether that added any.
+priv fn TagSieve.walk(mut s: TagSieve) -> bool {
+    let order: Vec<(i64, u64)> = []
+    for i in 0..s.ids.len() {
+        order.push((s.ids[i], i))
+    }
+    let by_id = ids_of(move order)
+    let queue: Vec<u64> = []
+    for i in 0..s.taken.len() {
+        if s.taken[i] {
+            queue.push(i)
+        }
+    }
+    let direct = queue.len()
+    let followed: Set<i64> = Set.new()
+    let done: u64 = 0
+    while done < queue.len() {
+        let parent = queue[done]
+        done += 1
+        let e = std.slice.partition_point(s.edges) { pair => pair.0 < parent }
+        while e < s.edges.len() && s.edges[e].0 == parent {
+            let child = s.edges[e].1
+            if followed.insert(child) {
+                let k = std.slice.partition_point(by_id.list) { pair => pair.0 < child }
+                while k < by_id.list.len() && by_id.list[k].0 == child {
+                    let at = by_id.list[k].1
+                    if !s.taken[at] {
+                        s.taken[at] = true
+                        queue.push(at)
+                    }
+                    k += 1
+                }
+            }
+            e += 1
+        }
+    }
+    queue.len() > direct
+}
+
+/// `Document.cut` or `cut_polygon` while reading. Three passes (which nodes are inside, then ways,
+/// then nodes and relations), and four if a relation is only taken because a member of it is.
+pub struct CutSieve {
+    priv run: SieveRun
+    priv box: Option<Bounds>
+    priv rings: Vec<Vec<LatLon>>
+    priv complete_ways: bool
+    /// Nodes waiting to be tested against the rings.
+    priv batch: Vec<Node>
+    priv inside: Vec<i64>
+    priv ways: Vec<i64>
+    /// Nodes of the kept ways, with `complete_ways`.
+    priv used: Vec<i64>
+    priv ids: Vec<i64>
+    priv taken: Vec<bool>
+    /// (id of a relation that is a member, which relation it is in).
+    priv edges: Vec<(i64, u64)>
+    priv at: u64
+    priv stage: SieveCut
+}
+
+@derive(Copy, Eq)
+priv enum SieveCut { Inside, Ways, Rest, Parents }
+
+priv fn sieve_cut(box: Option<Bounds>, move rings: Vec<Vec<LatLon>>, complete_ways: bool, options: Options) -> CutSieve {
+    CutSieve {
+        run: SieveRun { max_held: options.max_elements, out: Document { bounds: box } },
+        box,
+        rings,
+        complete_ways,
+        batch: [],
+        inside: [],
+        ways: [],
+        used: [],
+        ids: [],
+        taken: [],
+        edges: [],
+        at: 0,
+        stage: .Inside,
+    }
+}
+
+/// A sieve that gives what `Document.cut` gives.
+pub fn CutSieve.new(box: Bounds, complete_ways: bool, options: Options) -> CutSieve {
+    sieve_cut(.Some(box), [], complete_ways, options)
+}
+
+/// A sieve that gives what `Document.cut_polygon` gives. The rings are not counted against
+/// `max_elements`.
+pub fn CutSieve.polygon(rings: Vec<Vec<LatLon>>, complete_ways: bool, options: Options) -> CutSieve {
+    sieve_cut(.None, rings.clone(), complete_ways, options)
+}
+
+/// The next step of the pass. Fails as `TagSieve.take` does.
+pub fn CutSieve.take(mut s: CutSieve, step: Step) -> Sieved fails { Error } {
+    s.run.open()?
+    s.run.note(step)
+    match step {
+        .Node(n) => if !n.deleted {
+            if s.stage == .Inside {
+                if s.box is .Some(box) {
+                    if n.lat >= box.min_lat && n.lat <= box.max_lat && n.lon >= box.min_lon && n.lon <= box.max_lon {
+                        s.run.hold(1)?
+                        s.inside.push(n.id)
+                    }
+                } else {
+                    s.batch.push(Node { id: n.id, lat: n.lat, lon: n.lon })
+                    if s.batch.len() >= SIEVE_BATCH {
+                        CutSieve.test_batch(mut s)?
+                    }
+                }
+            } else if s.stage == .Rest && (sieve_has(s.inside, n.id) || sieve_has(s.used, n.id)) {
+                s.run.keep_node(n)?
+            }
+        },
+        .Way(w) => if !w.deleted && s.stage == .Ways && (std.slice.any(w.refs) { r => sieve_has(s.inside, r) }) {
+            s.run.keep_way(w)?
+            s.run.hold(1)?
+            s.ways.push(w.id)
+            if s.complete_ways {
+                s.run.hold(w.refs.len())?
+                for r in w.refs {
+                    s.used.push(r)
+                }
+            }
+        },
+        .Relation(x) => if !x.deleted {
+            if s.stage == .Rest {
+                let hit = false
+                s.run.hold(1)?
+                for m in x.members {
+                    match m.kind {
+                        .Node => hit = hit || sieve_has(s.inside, m.id),
+                        .Way => hit = hit || sieve_has(s.ways, m.id),
+                        .Relation => {
+                            s.run.hold(1)?
+                            s.edges.push((m.id, s.ids.len()))
+                        },
+                        .Other => {},
+                    }
+                }
+                s.ids.push(x.id)
+                s.taken.push(hit)
+                if hit {
+                    s.run.keep_relation(x)?
+                }
+            } else if s.stage == .Parents {
+                if s.at < s.taken.len() && s.taken[s.at] {
+                    s.run.keep_relation(x)?
+                }
+                s.at += 1
+            }
+        },
+        // The file's own box is not kept: `cut` sets the box, `cut_polygon` none.
+        .Bounds(_) => {},
+        .NeedMore => {},
+        .Eof => {
+            if s.stage == .Inside {
+                CutSieve.test_batch(mut s)?
+            }
+            s.run.end_pass()?
+            match s.stage {
+                .Inside => {
+                    s.inside.sort()
+                    s.stage = .Ways
+                },
+                .Ways => {
+                    s.ways.sort()
+                    s.used.sort()
+                    s.stage = .Rest
+                },
+                .Rest => {
+                    if !CutSieve.walk(mut s) {
+                        s.run.done = true
+                        return .Done
+                    }
+                    s.run.out.relations.clear()
+                    s.stage = .Parents
+                },
+                .Parents => {
+                    s.run.done = true
+                    return .Done
+                },
+            }
+            s.run.pass += 1
+            return .Again
+        },
+    }
+    .More
+}
+
+/// The result, the same as `cut` or `cut_polygon` on the whole file. Fails with `.Document`
+/// unless `take` has said `.Done`.
+pub fn CutSieve.document(s: CutSieve) -> Document fails { Error } {
+    s.run.result()?
+}
+
+priv fn CutSieve.test_batch(mut s: CutSieve) fails { Error } {
+    let found = ids_in_rings(s.batch, s.rings)
+    s.run.hold(found.len())?
+    for id in found {
+        s.inside.push(id)
+    }
+    s.batch.clear()
+}
+
+/// Takes the relations that have a taken one as a member, and so on up. Whether that added any.
+priv fn CutSieve.walk(mut s: CutSieve) -> bool {
+    let by_child = ids_of(s.edges.clone())
+    let queue: Vec<u64> = []
+    for i in 0..s.taken.len() {
+        if s.taken[i] {
+            queue.push(i)
+        }
+    }
+    let direct = queue.len()
+    let followed: Set<i64> = Set.new()
+    let done: u64 = 0
+    while done < queue.len() {
+        let id = s.ids[queue[done]]
+        done += 1
+        if followed.insert(id) {
+            let e = std.slice.partition_point(by_child.list) { pair => pair.0 < id }
+            while e < by_child.list.len() && by_child.list[e].0 == id {
+                let parent = by_child.list[e].1
+                if !s.taken[parent] {
+                    s.taken[parent] = true
+                    queue.push(parent)
+                }
+                e += 1
+            }
+        }
+    }
+    queue.len() > direct
+}

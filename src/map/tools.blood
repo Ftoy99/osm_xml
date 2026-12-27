@@ -125,11 +125,18 @@ pub fn Document.parents(doc: Document, kind: MemberKind, id: i64) -> Document {
 /// Edges are straight in latitude and longitude and take the short way round, as in `areas`;
 /// which side a node exactly on an edge falls is not defined. `bounds` is left empty.
 pub fn Document.cut_polygon(doc: Document, rings: Vec<Vec<LatLon>>, complete_ways: bool) -> Document {
+    let inside = ids_in_rings(doc.nodes, rings)
+    inside.sort()
+    cut_around(doc, inside, complete_ways)
+}
+
+/// The ids of the nodes inside the rings, by the rules of `cut_polygon`, in the order of `nodes`.
+priv fn ids_in_rings(nodes: Vec<Node>, rings: Vec<Vec<LatLon>>) -> Vec<i64> {
     // (latitude, position of the node), south to north, so that an edge only meets the nodes
     // level with it.
     let level: Vec<(f64, u64)> = []
-    for i in 0..doc.nodes.len() {
-        let n = doc.nodes[i].clone()
+    for i in 0..nodes.len() {
+        let n = nodes[i].clone()
         if !n.deleted && std.f64.abs(n.lat) <= 90.0 && std.f64.abs(n.lon) <= 180.0 {
             level.push((n.lat, i))
         }
@@ -137,7 +144,7 @@ pub fn Document.cut_polygon(doc: Document, rings: Vec<Vec<LatLon>>, complete_way
     level.sort_by { (a: (f64, u64), b: (f64, u64)) -> Ordering =>
         if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { a.1.cmp(b.1) }
     }
-    let odd = Vec.filled(doc.nodes.len(), false)
+    let odd = Vec.filled(nodes.len(), false)
     for ring in rings {
         if ring.is_empty() {
             continue
@@ -157,7 +164,7 @@ pub fn Document.cut_polygon(doc: Document, rings: Vec<Vec<LatLon>>, complete_way
             let k = std.slice.partition_point(level) { pair => pair.0 < low }
             while k < level.len() && level[k].0 < high {
                 let at = level[k].1
-                let px = west + std.f64.rem_euclid(doc.nodes[at].lon - west, 360.0)
+                let px = west + std.f64.rem_euclid(nodes[at].lon - west, 360.0)
                 if x[i - 1] + (level[k].0 - y1) / (y2 - y1) * (x[i] - x[i - 1]) > px {
                     odd[at] = !odd[at]
                 }
@@ -166,13 +173,12 @@ pub fn Document.cut_polygon(doc: Document, rings: Vec<Vec<LatLon>>, complete_way
         }
     }
     let inside: Vec<i64> = []
-    for i in 0..doc.nodes.len() {
+    for i in 0..nodes.len() {
         if odd[i] {
-            inside.push(doc.nodes[i].id)
+            inside.push(nodes[i].id)
         }
     }
-    inside.sort()
-    cut_around(doc, inside, complete_ways)
+    inside
 }
 
 /// `cut_polygon` with the outer rings and holes of an area from `areas`.

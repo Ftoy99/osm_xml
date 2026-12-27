@@ -1,0 +1,291 @@
+namespace osm_xml
+
+/// The state of `text` on `d`, written yyyymmdd, at `hhmm`. 2026-06-01 is a Monday.
+priv fn hours_state_at(text: str, d: i64, hhmm: i64) -> OpenState fails { HoursError } {
+    let when = LocalTime { year: d / 10000, month: d / 100 % 100, day: d % 100, hour: hhmm / 100, minute: hhmm % 100 }
+    OpeningHours.parse(text)?.state(when, Holidays { public: [Date { year: 2026, month: 6, day: 4 }] }) ?? .Unknown
+}
+
+/// `o` open, `c` closed and `u` unknown at each time of day `d`.
+priv fn hours_day_is(text: str, d: i64, times: Vec<i64>, want: str) needs { std.test.Asserts } fails { HoursError } {
+    let got = ""
+    for t in times {
+        got.push(match hours_state_at(text, d, t)? {
+            .Open => "o", .Closed => "c", .Unknown => "u",
+        })
+    }
+    if got != want {
+        std.test.fail_msg("$text on $d: $got, not $want")
+    }
+}
+
+/// The days of 2026, and of January 2027, on which `text` is open at noon are exactly these.
+priv fn hours_days_are(text: str, month: i64, want: Vec<i64>) needs { std.test.Asserts } fails { HoursError } {
+    let got: Vec<i64> = []
+    for day in 1..=31i64 {
+        if hours_state_at(text, 20260000 + month * 100 + day, 1200)? == .Open {
+            got.push(day)
+        }
+    }
+    if got != want {
+        std.test.fail_msg("$text in month $month: $got, not $want")
+    }
+}
+
+test "an open end is never open, and ends by a guess" {
+    // Before 17:00 the guess is midnight, from 17:00 ten hours on, from 22:00 eight.
+    hours_day_is("12:00+", 20260601, [1159, 1200, 2359], "cuu")?
+    hours_day_is("12:00+", 20260602, [0, 100], "cc")?
+    hours_day_is("Mo 17:00+", 20260602, [259, 300], "uc")?
+    hours_day_is("Mo 16:59+", 20260602, [0], "c")?
+    hours_day_is("Mo 22:00+", 20260602, [559, 600], "uc")?
+    hours_day_is("Mo 21:59+", 20260602, [758, 759], "uc")?
+    hours_day_is("Mo 14:00-17:00+", 20260601, [1359, 1400, 1659, 1700, 2359], "coouu")?
+    hours_day_is("Mo 14:00-17:00+", 20260602, [259, 300], "uc")?
+    // Past midnight the guess is 8 hours.
+    hours_day_is("Mo 20:00-02:00+", 20260602, [159, 200, 959, 1000], "ouuc")?
+    hours_day_is("Mo 12:00-24:00+", 20260602, [759, 800], "uc")?
+    // A range inside the open end says where it stops.
+    hours_day_is("07:00+,12:00-16:00", 20260601, [700, 1200, 1559, 1600], "uooc")?
+    hours_day_is("Mo 12:00-15:00,18:00+", 20260601, [1400, 1500, 1800], "ocu")?
+    // Another rule after it is as sure as ever.
+    hours_day_is("11:00+, Mo 12:00-22:30", 20260601, [1130, 1200, 2230], "uou")?
+    hours_day_is("18:00+; Mo off", 20260601, [1900], "c")?
+    hours_day_is("10:00-23:00; Mo 18:00+ off", 20260601, [1700, 1900], "oc")?
+}
+
+priv fn hours_solstice(hour: i64) -> LocalTime {
+    LocalTime { year: 2026, month: 12, day: 21, hour }
+}
+
+test "an open end by the sun" {
+    // London on 2026-12-21: the sun sets at 15:53, so the guess is midnight.
+    let place = SunPlace { at: LatLon { lat: 51.5074, lon: -0.1278 }, utc_offset_minutes: 0 }
+    let h = OpeningHours.parse("sunset+")?.with_place(place)?
+    let until = OpeningHours.parse("12:00-sunset+")?.with_place(place)?
+    let none = Holidays {}
+    assert h.state(hours_solstice(15), none) == Option.Some(OpenState.Closed)
+    assert h.state(hours_solstice(23), none) == Option.Some(OpenState.Unknown)
+    assert until.state(hours_solstice(15), none) == Option.Some(OpenState.Open)
+    assert until.state(hours_solstice(23), none) == Option.Some(OpenState.Unknown)
+    assert OpeningHours.parse("sunset+")?.state(hours_solstice(15), none) == Option.Some(OpenState.Unknown)
+}
+
+test "a clock time that is the usual time of the sun is on the same day" {
+    let place = SunPlace { at: LatLon { lat: 51.5074, lon: -0.1278 }, utc_offset_minutes: 0 }
+    let none = Holidays {}
+    // In December the sun sets before 18:00: nothing, not 23 hours.
+    let h = OpeningHours.parse("18:00-sunset")?.with_place(place)?
+    for hour in [0i64, 15, 18, 23] {
+        assert h.state(LocalTime { year: 2026, month: 12, day: 21, hour }, none) == Option.Some(OpenState.Closed)
+    }
+}
+
+test "the nth weekday of a month, and days from it or from a holiday" {
+    // June 2026 starts on a Monday; its Sundays are 7, 14, 21 and 28.
+    hours_days_are("Su[1]", 6, [7])?
+    hours_days_are("Su[-1]", 6, [28])?
+    hours_days_are("Su[1,3]", 6, [7, 21])?
+    hours_days_are("Su[2-3],Mo[-1]", 6, [14, 21, 29])?
+    hours_days_are("Su[-2]", 6, [21])?
+    hours_days_are("Mo[5]", 6, [29])?
+    hours_days_are("Su[1] +1 day", 6, [8])?
+    hours_days_are("Mo[1] -1 day", 5, [3, 31])?
+    hours_days_are("Jun Su[1],Sa[-1]", 6, [7, 27])?
+    // 2026-06-04, a Thursday, is a holiday here.
+    hours_days_are("PH", 6, [4])?
+    hours_days_are("PH +1 day", 6, [5])?
+    hours_days_are("PH -2 days", 6, [2])?
+    hours_days_are("PH +1 day Fr", 6, [5])?
+    hours_days_are("PH +1 day Tu", 6, [])?
+    hours_days_are("PH Th", 6, [4])?
+    hours_days_are("PH Sa-Su", 6, [])?
+    hours_days_are("PH Mo-Fr", 6, [4])?
+    hours_days_are("PH,Su", 6, [4, 7, 14, 21, 28])?
+    hours_days_are("PH Th off, 10:00-18:00", 6, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20,
+        21, 22, 23, 24, 25, 26, 27, 28, 29, 30])?
+}
+
+test "dates by the weekday of the month" {
+    // Summer time: the last Sunday of March is the 29th in 2026, of October the 25th.
+    let summer = "Mar Su[-1]-Oct Su[-1] -1 day"
+    hours_days_are(summer, 3, [29, 30, 31])?
+    hours_days_are(summer, 10, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24])?
+    hours_days_are("Oct Su[-1]-Mar Su[-1] -1 day", 3, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18,
+        19, 20, 21, 22, 23, 24, 25, 26, 27, 28])?
+    // The first Friday of April 2026 is the 3rd.
+    hours_days_are("Apr Fr[1]-Apr 08", 4, [3, 4, 5, 6, 7, 8])?
+    hours_days_are("Jun Su[1]-Jun Su[2] Sa,Su", 6, [7, 13, 14])?
+    // Months alone, then the weekday of the month.
+    hours_days_are("May-Jul Su[3]", 6, [21])?
+    hours_days_are("Dec 24 +1 day-Dec 26 +1 day", 12, [25, 26, 27])?
+}
+
+test "lists of days" {
+    hours_days_are("Jun 01,06", 6, [1, 6])?
+    hours_days_are("Jun 1,6,10-12,20", 6, [1, 6, 10, 11, 12, 20])?
+    hours_days_are("Jun 01-03,08", 6, [1, 2, 3, 8])?
+    hours_days_are("May 30-Jun 02,05", 6, [1, 2, 5])?
+    hours_days_are("2026 Jun 01,06", 6, [1, 6])?
+    hours_days_are("2027 Jun 01,06", 6, [])?
+    hours_days_are("Dec 25,26,Jun 02", 6, [2])?
+    hours_days_are("2026 Jun 29+", 6, [29, 30])?
+    hours_days_are("2025 Jul 01+", 6, [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22,
+        23, 24, 25, 26, 27, 28, 29, 30])?
+}
+
+test "a rule after || counts only where the place would be closed" {
+    let office = "Mo-Fr 09:00-11:00 || \"by appointment\""
+    hours_day_is(office, 20260601, [800, 900, 1059, 1100], "uoou")?
+    hours_day_is(office, 20260606, [1000], "u")?
+    hours_day_is("Mo 09:00-11:00 || 10:00-12:00", 20260601, [859, 900, 1100, 1159, 1200], "coooc")?
+    // Also the night after, where an `off` had closed it.
+    hours_day_is("Mo 22:00-02:00 off || Mo 23:00-01:00", 20260602, [30, 100], "oc")?
+    // Over an `off` too, as opening_hours.js does.
+    hours_day_is("Mo 09:00-11:00; PH off || unknown", 20260604, [1000], "u")?
+    hours_day_is("Mo 09:00-11:00 || Tu off", 20260601, [1000, 1200], "oc")?
+    // Only the rule after `||` is a fallback; the next is a rule like any other.
+    hours_day_is("Mo 09:00-11:00 || Sa 09:00-12:00; Su 10:00-11:00", 20260607, [1000], "o")?
+    // Its hours past midnight fill what the next day leaves closed.
+    hours_day_is("Mo 09:00-11:00 || Mo 22:00-02:00", 20260602, [159, 200], "oc")?
+    hours_day_is("Tu 01:00-03:00 \"x\" || Mo 22:00-02:00", 20260602, [30, 130], "ou")?
+}
+
+test "other spellings with one meaning" {
+    for text in [
+        "Mo-Fr 09:00-18:00; PH off", "mo-fr 09:00-18:00; ph Off", "MO - FR 09:00 - 18:00 ; PH OFF;",
+        "Mo-Fr: 09:00-18:00; PH off", "Mo-Fr 9:00-18.00; PH closed", "Mo–Fr 09:00—18:00; PH off",
+        "Mo-Fr 09.00-18.00;\n PH off",
+    ] {
+        hours_day_is(text, 20260601, [859, 900, 1759, 1800], "cooc")?
+        hours_day_is(text, 20260604, [1000], "c")?
+    }
+    hours_days_are("jun 01,EASTER", 6, [1])?
+    hours_day_is("Jun-Jul: 24/7", 20260601, [0, 2359], "oo")?
+    hours_day_is("Mo 24/7", 20260602, [1200], "c")?
+}
+
+test "what still could mean two things, or is a typo, is refused" {
+    for text in [
+        "Jan-", "Jan- 10:00-12:00", "Jun 05-", "Su[0]", "Su[6]", "Su[3-1]", "Su[1", "Su[]", "Mo-Fr[1]",
+        "Su[1] +32 days", "PH +32 days", "Tu +1 day", "SH +1 day", "May Su[-1] +1 day", "Jun Su[5]-Jun 30",
+        "Jun Su[1,2]-Jun 30", "Mar 28-Mar Su[-1]", "Jan Su[1] -10 days-Feb 01", "Dec 25 +10 days", "Feb 28 +1 day-Feb 29",
+        "Jun,06", "Jun 01,31", "Jun 01,06-02", "Jun 01,10:00-12:00", "Su PH", "Th-Fr Tu 10:00-12:00",
+        "PH Mo Su off", "Su[1] PH off", "Mo 10.10-12:00", "01.04-15.10", "08:00-20:00 01.04. - 15.10.", "Mo 9-17",
+        "Mo-Fr 11:00-14:00 / Sa 10:00-12:00", "Mo 10:00-12:00 |", "Mo 10:00-12:00 ||", "|| Mo off",
+        "Mo 10:00-12:00 - Tu 10:00-12:00", "Mo 11:45-14:30 Su 11:30-14:30", "Mo 13:00:17:00", "24:00+",
+        "10:00+-12:00", "Mo,10:00-12:00", "Mo 10:00-12:00,", "Mo-Fr:", "So 10:00-12:00", "Mo, We & Th off",
+        "Mo 5PM-1AM", "Jun 29+", "2026 Jun+", "2026 Jun 29+,30", "Jun 24/7", "Mo 24/7 10:00-12:00",
+    ] {
+        match try OpeningHours.parse(text) {
+            .Ok(_) => std.test.fail_msg(text),
+            .Err(e) => assert e.why.len() > 0,
+        }
+    }
+}
+
+/// Which day of its month and which from the end, by counting the days one by one.
+priv fn hours_slow_nth(day: i64, kind: u64, nth: i64) -> bool {
+    let date = date_of(day)
+    let seen: Vec<i64> = []
+    let d = day - date.day + 1
+    while date_of(d).month == date.month {
+        if ((d + 3) % 7).cast_unsigned() == kind {
+            seen.push(d)
+        }
+        d += 1
+    }
+    let at = if nth > 0 { nth - 1 } else { seen.len().cast_signed() + nth }
+    at >= 0 && at < seen.len().cast_signed() && seen[at.cast_unsigned()] == day
+}
+
+test "the nth weekday agrees with counting the days" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let names = ["Mo", "Tu", "We", "Th", "Fr", "Sa", "Su"]
+    for _ in 0..200 {
+        let kind = rng.range_u64(0, 7)
+        let nth = rng.range_u64(1, 6).to_i64()
+        if rng.range_u64(0, 2) == 0 {
+            nth = -nth
+        }
+        let offset = rng.range_u64(0, 9).to_i64() - 4
+        let sign: str = if offset < 0 { "-" } else { "+" }
+        let text = "${names[kind]}[$nth] $sign${std.num.max(offset, -offset)} days"
+        let h = OpeningHours.parse(text)?
+        let day = day_number(Date { year: 2020, month: 1, day: 1 }) + rng.range_u64(0, 4000).to_i64()
+        let date = date_of(day)
+        let open = h.state(LocalTime { year: date.year, month: date.month, day: date.day }, Holidays {}) ==
+            Option.Some(OpenState.Open)
+        assert open == hours_slow_nth(day - offset, kind, nth)
+    }
+}
+
+/// The next change by asking day after day, at every minute.
+priv fn hours_every_minute(h: OpeningHours, from: i64, days: i64) -> Option<(i64, OpenState)> {
+    let none = Holidays {}
+    let first: Option<OpenState> = .None
+    for m in from * 1440..(from + days) * 1440 {
+        let date = date_of(m / 1440)
+        let at = LocalTime { year: date.year, month: date.month, day: date.day, hour: m % 1440 / 60, minute: m % 60 }
+        let s = h.state(at, none) ?? .Unknown
+        if (first ?? s) != s {
+            return .Some((m, s))
+        }
+        first = .Some(s)
+    }
+    .None
+}
+
+test "next_change over kinds of days it has seen agrees with asking every minute" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let rules = [
+        "Su[1] 10:00-12:00", "Jun 01,06 off", "Mo 17:00+", "|| \"x\"", "|| Sa 22:00-03:00", "PH off", "Fr 22:00-02:00",
+        "week 24 Tu off", "Jun Su[-1]-Jul 05 18:00-24:00+",
+    ]
+    for _ in 0..4 {
+        let text = "Mo[2] 12:00-13:00"
+        for _ in 0..rng.range_u64(1, 4) {
+            let rule = rules[rng.range_u64(0, rules.len())]
+            text.push(if rule.starts_with("|") { " " } else { "; " })
+            text.push(rule)
+        }
+        let h = OpeningHours.parse(text)?
+        let day = day_number(Date { year: 2026, month: 5, day: 28 }) + rng.range_u64(0, 40).to_i64()
+        let date = date_of(day)
+        let fast = h.next_change(LocalTime { year: date.year, month: date.month, day: date.day }, Holidays {})
+        let near: Option<(i64, OpenState)> = .None
+        if fast is .Some(f) {
+            let at = day_number(Date { year: f.0.year, month: f.0.month, day: f.0.day }) * 1440 + f.0.hour * 60 + f.0.minute
+            if at < (day + 9) * 1440 {
+                near = .Some((at, f.1))
+            }
+        }
+        if near != hours_every_minute(h, day, 9) {
+            std.test.fail_msg(text)
+        }
+    }
+}
+
+test "random text with the newest signs is read or refused, never a trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let parts = [
+        "Mo", "Su", "PH", "Jan", "Feb", "easter", "week", "[", "]", "1", "-1", "5", "29", "31", "01", "10:00", "24:00",
+        "+", "-", " ", ",", ";", "||", "|", ".", "00", "day", "off", "sunset", "2026", "\"c\"", ":",
+    ]
+    for _ in 0..400 {
+        let text = ""
+        for _ in 0..rng.range_u64(0, 12) {
+            text.push(parts[rng.range_u64(0, parts.len())])
+            if rng.range_u64(0, 3) > 0 {
+                text.push(" ")
+            }
+        }
+        match try OpeningHours.parse(text) {
+            .Ok(h) => {
+                assert h.state(LocalTime { year: 1, month: 1, day: 1 }, Holidays {}).is_some()
+                assert h.state(LocalTime { year: 9999, month: 12, day: 31 }, Holidays {}).is_some()
+            },
+            .Err(e) => assert e.why.len() > 0,
+        }
+    }
+}
