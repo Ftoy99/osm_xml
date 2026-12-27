@@ -64,3 +64,19 @@ test "boxes, and queries that have no answer" {
     assert index.nearest(LatLon { lat: 0.0, lon: 0.0 }, 10).len() == 2
     assert index.within(LatLon { lat: 0.0, lon: 0.0 }, -1.0).len() == 0
 }
+
+test "addresses and buildings, readable or not" {
+    let a = address([Tag { key: "addr:street", value: "Long Lane" }, Tag { key: "addr:housenumber", value: "12a" }])
+    assert a is .Some(x) && x.street == "Long Lane" && x.house_number == "12a" && x.city == ""
+    assert address([Tag { key: "name", value: "Long Lane" }]).is_none()
+    assert building([Tag { key: "building", value: "no" }]).is_none()
+    let tall = building([
+        Tag { key: "building", value: "yes" }, Tag { key: "height", value: "12.5 m" },
+        Tag { key: "min_height", value: "10'6\"" }, Tag { key: "building:levels", value: "many" },
+    ])
+    assert tall is .Some(b) && (b.height ?? 0.0) == 12.5 && std.f64.abs((b.min_height ?? 0.0) - 3.2004) < 1.0e-9
+    assert tall is .Some(b) && b.levels.is_none()
+    for bad in ["", "-3", "nan", "inf", "tall", "'", "3'4", "m"] {
+        assert height_of(bad).is_none()
+    }
+}

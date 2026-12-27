@@ -141,7 +141,7 @@ pub fn Document.areas(doc: Document) -> Areas {
 @derive(Copy)
 priv struct Fault { what: ProblemKind, node: i64 }
 
-const NONE: u64 = 18446744073709551615
+priv const NONE: u64 = 18446744073709551615
 
 priv fn turn(lon: f64) -> f64 {
     lon - 360.0 * std.f64.floor((lon + 180.0) / 360.0)
@@ -675,7 +675,7 @@ priv fn Rect.join(a: Rect, b: Rect) -> Rect {
     }
 }
 
-const FAN: u64 = 16
+priv const FAN: u64 = 16
 
 /// A packed tree of boxes, so that edges are not compared each with each.
 priv struct Tree {

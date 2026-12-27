@@ -169,3 +169,103 @@ pub fn PlaceIndex.in_box(index: PlaceIndex, b: Bounds) -> Vec<Place> {
     }
     out
 }
+
+/// The `addr:*` tags; a part that is not tagged is empty.
+@derive(Eq, Show)
+pub struct Address {
+    pub house_number: str
+    pub house_name: str
+    pub unit: str
+    pub street: str
+    pub place: str
+    pub postcode: str
+    pub city: str
+    pub country: str
+}
+
+/// The address in the tags, if any of its parts is there.
+pub fn address(tags: Vec<Tag>) -> Option<Address> {
+    let part = Address {
+        house_number: value_of(tags, "addr:housenumber") ?? "",
+        house_name: value_of(tags, "addr:housename") ?? "",
+        unit: value_of(tags, "addr:unit") ?? "",
+        street: value_of(tags, "addr:street") ?? "",
+        place: value_of(tags, "addr:place") ?? "",
+        postcode: value_of(tags, "addr:postcode") ?? "",
+        city: value_of(tags, "addr:city") ?? "",
+        country: value_of(tags, "addr:country") ?? "",
+    }
+    if part.house_number == "" && part.house_name == "" && part.unit == "" && part.street == "" &&
+        part.place == "" && part.postcode == "" && part.city == "" && part.country == "" {
+        return .None
+    }
+    .Some(part)
+}
+
+/// What a building is tagged with. `kind` is the value of `building`, often just `yes`.
+/// Heights are in metres. Nothing where a tag is missing or cannot be read.
+@derive(Eq, Show)
+pub struct Building {
+    pub kind: str
+    pub height: Option<f64>
+    pub min_height: Option<f64>
+    pub levels: Option<f64>
+}
+
+priv fn amount(text: str) -> Option<f64> {
+    match try std.num.parse_f64(text.trim()) {
+        .Ok(x) => if x >= 0.0 && std.f64.is_finite(x) { .Some(x) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+/// A height: metres, or with `ft`, or feet and inches as in `6'4"`.
+priv fn height_of(text: str) -> Option<f64> {
+    let v = text.trim()
+    if v.contains("'") {
+        let parts = v.split("'")
+        if parts.len() != 2 {
+            return .None
+        }
+        let inches = parts[1].trim()
+        let small = if inches == "" {
+            0.0
+        } else {
+            if !inches.ends_with("\"") {
+                return .None
+            }
+            let .Some(x) = amount(inches[0..inches.len() - 1]) else {
+                return .None
+            }
+            x
+        }
+        let .Some(feet) = amount(parts[0]) else {
+            return .None
+        }
+        return .Some(feet * 0.3048 + small * 0.0254)
+    }
+    if v.ends_with("ft") {
+        let .Some(x) = amount(v[0..v.len() - 2]) else {
+            return .None
+        }
+        return .Some(x * 0.3048)
+    }
+    if v.ends_with("m") {
+        return amount(v[0..v.len() - 1])
+    }
+    amount(v)
+}
+
+/// The building in the tags: there is a `building` tag other than `no`.
+pub fn building(tags: Vec<Tag>) -> Option<Building> {
+    let kind = value_of(tags, "building") ?? "no"
+    if kind == "no" {
+        return .None
+    }
+    .Some(Building {
+        kind,
+        height: height_of(value_of(tags, "height") ?? ""),
+        min_height: height_of(value_of(tags, "min_height") ?? ""),
+        levels: amount(value_of(tags, "building:levels") ?? ""),
+    })
+}
