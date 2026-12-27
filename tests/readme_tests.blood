@@ -46,7 +46,7 @@ test "the recipes of the README for search and directions" {
     let names = NameIndex.new(doc)
     let told: Vec<(str, str, str)> = []
     for hit in names.find("12 rue du nord", 5) {
-        told.push((hit.name, hit.town, hit.what))
+        told.push((hit.name.clone(), hit.town.clone(), hit.what.clone()))
     }
     assert told == [("Rue du Nord 12", "Town", "address")]
     let here = LatLon { lat: 0.0, lon: 0.0 }
