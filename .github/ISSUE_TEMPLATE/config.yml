@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security problem
+    url: https://github.com/Ftoy99/osm_xml/security/advisories/new
+    about: A file that crashes, hangs or fills the memory. Please report it in private.

@@ -150,7 +150,7 @@ uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
 |---|---|
 | 0.1 | 0.0.24, 0.0.25 |
 
-Your project's Blood counts, not the one this repository uses. Every change is tested on all versions in the table, and every night on the newest Blood.
+Before its own 1.0, a new Blood may break older code. So a new Blood can need a new osm_xml, and osm_xml stays at `0.x` until then. Your project's Blood counts, not the one this repository uses. Every change is tested on all versions in the table, and every night on the newest Blood.
 
 `0.1.1` only fixes. `0.2.0` adds something or may ask you to change your code. The [changelog](CHANGELOG.md) says what. Published versions never change, so if a new one does not suit your Blood, stay on the last one that does. Fixes go into the newest version only.
 
@@ -167,7 +167,7 @@ Your project's Blood counts, not the one this repository uses. Every change is t
 
 `blood check`, `blood lint` and `blood test` must pass. How to release: [docs/RELEASING.md](docs/RELEASING.md).
 
-Found a mistake? Open an issue, best with a few lines of `.osm` that show it.
+Found a mistake, or want to help? See [CONTRIBUTING.md](CONTRIBUTING.md). How the parts fit together: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Licence
 
