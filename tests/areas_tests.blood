@@ -295,3 +295,58 @@ test "the short way for simple rings gives what the long way gives" (seed: u64) 
     }
     assert taken > 20
 }
+
+test "two nodes at one spot count as one" {
+    // A house with a doubled corner, written with the node numbers after it.
+    let corners: Vec<(f64, f64)> = [(50.0, 0.0), (50.0, 0.001), (50.0, 0.001), (50.001, 0.001), (50.001, 0.0)]
+    let house = area_doc(corners, [[1, 2, 3, 4, 5, 1]])
+    house.ways[0].tags = [Tag { key: "building", value: "yes" }]
+    let found = house.areas()
+    assert found.problems.len() == 0 && found.areas.len() == 1
+    assert found.areas[0].polygons[0].outer.nodes == [1, 2, 4, 5, 1]
+
+    // The doubled corner is where one way ends and the next begins.
+    let two = area_doc(corners, [[1, 2, 3], [3, 4, 5, 1]])
+    let r = joined(two, 1)
+    two.relations.push(move r)
+    let whole = two.areas()
+    assert whole.problems.len() == 0 && whole.areas.len() == 1
+    assert whole.areas[0].polygons == found.areas[0].polygons
+
+    // Every corner at one spot leaves nothing.
+    let none = area_doc([(50.0, 0.0), (50.0, 0.0), (50.0, 0.0)], [[1, 2, 3, 1]])
+    none.ways[0].tags = [Tag { key: "building", value: "yes" }]
+    let nothing = none.areas()
+    assert nothing.areas.len() == 0 && nothing.problems.len() == 1
+}
+
+test "corners that fall together in the plane are a problem, never a trap" {
+    // 240 degrees and the smallest step on from it, once counted on from the east.
+    let doc = area_doc([(0.0, 170.0), (0.0, -120.0), (0.0, -119.99999999999999), (10.0, -120.0), (10.0, 170.0)], [[1, 2, 3, 4, 5, 1]])
+    doc.ways[0].tags = [Tag { key: "building", value: "yes" }]
+    let found = doc.areas()
+    assert found.areas.len() == 0 && found.problems.len() == 1 && found.problems[0].what == .Crossing
+}
+
+test "doubled nodes anywhere in a ring do no harm" {
+    verify.property(seed: 5, trials: 400) { mut t =>
+        // The one in the west goes across the 180th meridian.
+        let west = if t.pick(2) == 0 { 179.999 } else { 10.0 }
+        let doc = Document {}
+        let refs: Vec<i64> = []
+        let id: i64 = 1
+        let corners: Vec<(f64, f64)> = [(0.0, 0.0), (0.0, 0.002), (0.002, 0.002), (0.003, 0.001), (0.002, 0.0)]
+        for (north, east) in corners {
+            let lon = west + east
+            for _ in 0..1 + t.pick(3) {
+                doc.nodes.push(Node { id, lat: north, lon: if lon > 180.0 { lon - 360.0 } else { lon } })
+                refs.push(id)
+                id += 1
+            }
+        }
+        refs.push(1)
+        doc.ways.push(Way { id: 1, refs, tags: [Tag { key: "building", value: "yes" }] })
+        let found = doc.areas()
+        found.areas.len() == 1
+    }
+}

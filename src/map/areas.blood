@@ -154,6 +154,12 @@ priv struct Fault { what: ProblemKind, node: i64 }
 
 priv const NONE: u64 = 18446744073709551615
 
+/// Equal for two places that are one and the same.
+priv fn spot_of(p: LatLon) -> (u64, u64) {
+    // Adding 0 makes -0 a plain 0.
+    ((p.lat + 0.0).to_bits(), (turn(p.lon) + 0.0).to_bits())
+}
+
 priv fn turn(lon: f64) -> f64 {
     lon - 360.0 * std.f64.floor((lon + 180.0) / 360.0)
 }
@@ -239,6 +245,13 @@ priv fn clear_of(a: LatLon, b: LatLon, c: LatLon, d: LatLon) -> bool {
 
 /// `inner[i]`: way `ways[i]` has the role of a hole.
 priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut spare: u64) -> Vec<Polygon> fails { Fault } {
+    assemble_as(doc, index, ways, inner, Map.new(), mut spare)?
+}
+
+/// `same` has a node to use in place of another one.
+priv fn assemble_as(
+    doc: Document, index: Index, ways: [u64], inner: [bool], same: Map<i64, i64>, mut spare: u64,
+) -> Vec<Polygon> fails { Fault } {
     // Every node named, with its place: sorting them gives each node a number, in order of the
     // ids, so member order and way direction are gone from here on.
     let named: Vec<(i64, u64)> = []
@@ -249,7 +262,7 @@ priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut sp
         }
         spare -= count
         for id in doc.ways[w].refs {
-            named.push((id, named.len()))
+            named.push((if same.len() > 0 { same.lookup(id) ?? id } else { id }, named.len()))
         }
     }
     named.sort_by { (a: (i64, u64), b: (i64, u64)) -> Ordering => a.0.cmp(b.0) }
@@ -321,9 +334,23 @@ priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut sp
         fail Fault { what: .Open, node: 0 }
     }
     let ends: Vec<(u64, u64, u64)> = []
+    // An edge between two nodes at one spot has no length: both count as one node, and it starts
+    // again from there.
+    let twins: Map<i64, i64> = Map.new()
+    let spots: Map<(u64, u64), i64> = Map.new()
     for e in 0..pairs.len() {
-        ends.push((pairs[e].0, pairs[e].1, e))
-        ends.push((pairs[e].1, pairs[e].0, e))
+        let (a, b) = pairs[e]
+        ends.push((a, b, e))
+        ends.push((b, a, e))
+        if same.len() == 0 && spot_of(at[a]) == spot_of(at[b]) {
+            let one = spots.lookup(spot_of(at[a])) ?? ids[a]
+            spots.insert(spot_of(at[a]), one)
+            twins.insert(ids[a], one)
+            twins.insert(ids[b], one)
+        }
+    }
+    if twins.len() > 0 {
+        return assemble_as(doc, index, ways, inner, twins, mut spare)?
     }
     ends.sort_by { (a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering =>
         if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
@@ -741,6 +768,10 @@ priv fn nest(
             let east = lons[p] < lons[q] || (lons[p] == lons[q] && at[p].lat < at[q].lat)
             let a = if east { p } else { q }
             let b = if east { q } else { p }
+            // So close together that nothing is left of the edge.
+            if lons[a] == lons[b] && at[a].lat == at[b].lat {
+                fail Fault { what: .Crossing, node: ids[a] }
+            }
             sides.push(Side {
                 x1: lons[a], y1: at[a].lat, x2: lons[b], y2: at[b].lat, a, b, ring: r,
                 inside_above: east == (size > 0.0),
