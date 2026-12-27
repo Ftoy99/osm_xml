@@ -1,0 +1,410 @@
+/// Writes OpenStreetMap PBF (`.osm.pbf`): dense nodes, zlib blocks, one string table per block.
+namespace osm_xml
+
+// What the format advises for one block: 8000 elements and well under 16 MiB.
+priv const PBF_WRITE_ELEMENTS: u64 = 8000
+priv const PBF_WRITE_BYTES: u64 = 8_388_608
+
+/// The bytes of a `.osm.pbf` file: bounds, then nodes, ways and relations in the document's
+/// order. `parse_pbf` reads it back as the same document, apart from coordinates finer than
+/// 1e-9 degrees, which are rounded, and those of deleted nodes, which are not kept, if the
+/// `Options` given to it are wide enough. Fails with `.BadValue` on a coordinate out of range,
+/// a member of kind `Other`, a version outside `0..=2147483647` or a timestamp that is not
+/// `YYYY-MM-DDTHH:MM:SSZ` (1970-01-01T00:00:00Z means "none" in this format), and with
+/// `.Limit` on one element too large for a block.
+pub fn write_pbf(doc: Document) -> Vec<u8> fails { Error } {
+    let out = std.bytes.Bytes.new()
+    pbf_put(mut out, "OSMHeader", pbf_write_header(doc)?)?
+
+    let from: u64 = 0
+    while from < doc.nodes.len() {
+        let to = from
+        let size: u64 = 0
+        while to < doc.nodes.len() && to - from < PBF_WRITE_ELEMENTS && size < PBF_WRITE_BYTES {
+            size += 64 + pbf_tag_bytes(doc.nodes[to].tags)
+            to += 1
+        }
+        pbf_put(mut out, "OSMData", pbf_write_nodes(doc.nodes.view_of()[from..to])?)?
+        from = to
+    }
+    from = 0
+    while from < doc.ways.len() {
+        let to = from
+        let size: u64 = 0
+        while to < doc.ways.len() && to - from < PBF_WRITE_ELEMENTS && size < PBF_WRITE_BYTES {
+            size += 64 + pbf_tag_bytes(doc.ways[to].tags) + 10 * doc.ways[to].refs.len()
+            to += 1
+        }
+        pbf_put(mut out, "OSMData", pbf_write_ways(doc.ways.view_of()[from..to])?)?
+        from = to
+    }
+    from = 0
+    while from < doc.relations.len() {
+        let to = from
+        let size: u64 = 0
+        while to < doc.relations.len() && to - from < PBF_WRITE_ELEMENTS && size < PBF_WRITE_BYTES {
+            size += 64 + pbf_tag_bytes(doc.relations[to].tags)
+            for m in doc.relations[to].members {
+                size += 24 + m.role.len()
+            }
+            to += 1
+        }
+        pbf_put(mut out, "OSMData", pbf_write_relations(doc.relations.view_of()[from..to])?)?
+        from = to
+    }
+    out.into_vec()
+}
+
+priv fn pbf_tag_bytes(tags: Vec<Tag>) -> u64 {
+    let n: u64 = 0
+    for t in tags {
+        n += 16 + t.key.len() + t.value.len()
+    }
+    n
+}
+
+/// Appends one zlib blob with its header.
+priv fn pbf_put(mut out: std.bytes.Bytes, kind: str, body: Vec<u8>) fails { Error } {
+    if body.len() > PBF_BLOB_MAX {
+        fail pbf_bad(.Limit, 0, "one element is too large for a block")
+    }
+    let blob = proto.Writer.new()
+    blob.present_int64(2, body.len().to_i64())
+    blob.bytes(3, std.compress.deflate.deflate_zlib(body))
+    let head = proto.Writer.new()
+    head.string(1, kind)
+    head.present_int64(3, blob.len().to_i64())
+    out.push_u32_be(head.len().to_u32())
+    out.push_bytes(head.view_of())
+    out.push_bytes(blob.view_of())
+}
+
+/// Ids ascending, none twice.
+priv fn pbf_ascending(ids: Vec<i64>) -> bool {
+    for i in 1..ids.len() {
+        if ids[i - 1] >= ids[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn pbf_write_header(doc: Document) -> Vec<u8> fails { Error } {
+    let w = proto.Writer.new()
+    if doc.bounds is .Some(b) {
+        let bbox = proto.Writer.new()
+        bbox.present_sint64(1, pbf_nano(b.min_lon, 180, 0)?)
+        bbox.present_sint64(2, pbf_nano(b.max_lon, 180, 0)?)
+        bbox.present_sint64(3, pbf_nano(b.max_lat, 90, 0)?)
+        bbox.present_sint64(4, pbf_nano(b.min_lat, 90, 0)?)
+        w.message(1, bbox.view_of())
+    }
+    w.string(4, "OsmSchema-V0.6")
+    w.string(4, "DenseNodes")
+    let deleted = false
+    let nodes: Vec<i64> = Vec.with_capacity(doc.nodes.len())
+    let ways: Vec<i64> = Vec.with_capacity(doc.ways.len())
+    let relations: Vec<i64> = Vec.with_capacity(doc.relations.len())
+    for n in doc.nodes {
+        deleted = deleted || n.deleted
+        nodes.push(n.id)
+    }
+    for x in doc.ways {
+        deleted = deleted || x.deleted
+        ways.push(x.id)
+    }
+    for x in doc.relations {
+        deleted = deleted || x.deleted
+        relations.push(x.id)
+    }
+    if deleted {
+        w.string(4, "HistoricalInformation")
+    }
+    if pbf_ascending(nodes) && pbf_ascending(ways) && pbf_ascending(relations) {
+        w.string(5, "Sort.Type_then_ID")
+    }
+    w.string(16, "osm_xml")
+    w.finish()
+}
+
+/// Degrees as whole nanodegrees.
+priv fn pbf_nano(degrees: f64, limit: i64, id: i64) -> i64 fails { Error } {
+    // Written so that NaN fails too.
+    if !(std.f64.abs(degrees) <= limit.to_f64()) {
+        fail pbf_bad(.BadValue, id, "coordinate out of range")
+    }
+    std.f64.round(degrees * 1000000000.0).to_i64()
+}
+
+/// The strings of one block, the most used first. Index 0 is the empty string that ends the
+/// tags of a dense node, so an empty string in use gets an entry of its own.
+priv struct Strings {
+    seen: Map<str, u64>
+    /// Uses, order of first use, and the string.
+    list: Vec<(u64, u64, str)>
+}
+
+priv fn Strings.new() -> Strings {
+    Strings { seen: Map.new(), list: [] }
+}
+
+priv fn Strings.add(mut s: Strings, text: str) {
+    if s.seen.lookup(text) is .Some(i) {
+        s.list[i].0 += 1
+    } else {
+        let i = s.list.len()
+        s.seen.insert(text.clone(), i)
+        s.list.push((1, i, text.clone()))
+    }
+}
+
+priv fn Strings.tags(mut s: Strings, tags: Vec<Tag>) {
+    for t in tags {
+        s.add(t.key)
+        s.add(t.value)
+    }
+}
+
+/// Orders the table and writes it into `block`. After this `seen` holds the indices.
+priv fn Strings.write(mut s: Strings, mut block: proto.Writer) {
+    s.list.sort_by { (a: (u64, u64, str), b: (u64, u64, str)) -> Ordering =>
+        if a.0 != b.0 { b.0.cmp(a.0) } else { a.1.cmp(b.1) }
+    }
+    let table = proto.Writer.new()
+    table.present_string(1, "")
+    for i in 0..s.list.len() {
+        table.present_string(1, s.list[i].2)
+        s.seen.insert(s.list[i].2.clone(), i + 1)
+    }
+    block.message(1, table.view_of())
+}
+
+/// The index of a string that was added.
+priv fn Strings.at(s: Strings, text: str) -> u32 {
+    (s.seen.lookup(text) ?? 0).to_u32()
+}
+
+priv fn Strings.keys(s: Strings, tags: Vec<Tag>, mut w: proto.Writer) {
+    let keys: Vec<u32> = Vec.with_capacity(tags.len())
+    let values: Vec<u32> = Vec.with_capacity(tags.len())
+    for t in tags {
+        keys.push(s.at(t.key))
+        values.push(s.at(t.value))
+    }
+    w.packed_uint32(2, keys)
+    w.packed_uint32(3, values)
+}
+
+/// Seconds since 1970 of a timestamp in the form `parse_pbf` gives, 0 for none.
+priv fn pbf_seconds(text: str, id: i64) -> i64 fails { Error } {
+    if text.is_empty() {
+        return 0
+    }
+    if text.len() == 20 {
+        let n: [i64; 6] = [0i64; 6]
+        let field: u64 = 0
+        for i in 0..19 {
+            let c = text.byte(i)
+            if c >= '0' && c <= '9' {
+                n[field] = n[field] * 10 + (c - '0').to_i64()
+            } else if field < 5 {
+                field += 1
+            }
+        }
+        // A date to days since 1970: http://howardhinnant.github.io/date_algorithms.html
+        let year = if n[1] <= 2 { n[0] - 1 } else { n[0] }
+        let era = (if year >= 0 { year } else { year - 399 }) / 400
+        let yoe = year - era * 400
+        let doy = (153 * (if n[1] > 2 { n[1] - 3 } else { n[1] + 9 }) + 2) / 5 + n[2] - 1
+        let days = era * 146097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719468
+        let seconds = days * 86400 + n[3] * 3600 + n[4] * 60 + n[5]
+        // Writing it again checks every character and the range of every part.
+        if pbf_time(seconds, 1000) == text {
+            return seconds
+        }
+    }
+    fail pbf_bad(.BadValue, id, "timestamp cannot be written")
+}
+
+priv fn pbf_version(info: Info, id: i64) -> i32 fails { Error } {
+    if info.version < 0 || info.version > 2_147_483_647 {
+        fail pbf_bad(.BadValue, id, "version cannot be written")
+    }
+    info.version.to_i32()
+}
+
+/// `Info` of a way or relation, left out when it would say nothing.
+priv fn pbf_write_info(mut w: proto.Writer, info: Info, deleted: bool, id: i64) fails { Error } {
+    let version = pbf_version(info, id)?
+    let seconds = pbf_seconds(info.timestamp, id)?
+    if version == 0 && seconds == 0 && info.changeset == 0 && !deleted {
+        return
+    }
+    let m = proto.Writer.new()
+    if version != 0 {
+        m.int32(1, version)
+    }
+    m.int64(2, seconds)
+    m.int64(3, info.changeset)
+    if deleted {
+        m.present_bool(6, false)
+    }
+    w.message(4, m.view_of())
+}
+
+priv fn pbf_write_nodes(nodes: [Node]) -> Vec<u8> fails { Error } {
+    let strings = Strings.new()
+    let lats: Vec<i64> = Vec.with_capacity(nodes.len)
+    let lons: Vec<i64> = Vec.with_capacity(nodes.len)
+    // 100 nanodegrees is what OpenStreetMap stores; finer only if a coordinate needs it.
+    let granularity: i64 = 100
+    let info = false
+    let deleted = false
+    for i in 0..nodes.len {
+        strings.tags(nodes[i].tags)
+        let lat = if nodes[i].deleted { 0 } else { pbf_nano(nodes[i].lat, 90, nodes[i].id)? }
+        let lon = if nodes[i].deleted { 0 } else { pbf_nano(nodes[i].lon, 180, nodes[i].id)? }
+        if lat % 100 != 0 || lon % 100 != 0 {
+            granularity = 1
+        }
+        lats.push(lat)
+        lons.push(lon)
+        info = info || nodes[i].info.version != 0 || nodes[i].info.changeset != 0 || !nodes[i].info.timestamp.is_empty()
+        deleted = deleted || nodes[i].deleted
+    }
+    let block = proto.Writer.new()
+    strings.write(mut block)
+
+    // Every column but `version` and `visible` holds differences.
+    let ids: Vec<i64> = Vec.with_capacity(nodes.len)
+    let dlat: Vec<i64> = Vec.with_capacity(nodes.len)
+    let dlon: Vec<i64> = Vec.with_capacity(nodes.len)
+    let versions: Vec<i32> = []
+    let times: Vec<i64> = []
+    let sets: Vec<i64> = []
+    let visible: Vec<bool> = []
+    let pairs: Vec<i32> = []
+    let tagged = false
+    let id: i64 = 0
+    let lat: i64 = 0
+    let lon: i64 = 0
+    let time: i64 = 0
+    let set: i64 = 0
+    for i in 0..nodes.len {
+        ids.push(nodes[i].id.wrapping_sub(id))
+        id = nodes[i].id
+        dlat.push(lats[i] / granularity - lat)
+        lat = lats[i] / granularity
+        dlon.push(lons[i] / granularity - lon)
+        lon = lons[i] / granularity
+        if info || deleted {
+            versions.push(pbf_version(nodes[i].info, id)?)
+            let seconds = pbf_seconds(nodes[i].info.timestamp, id)?
+            times.push(seconds - time)
+            time = seconds
+            sets.push(nodes[i].info.changeset.wrapping_sub(set))
+            set = nodes[i].info.changeset
+        }
+        if deleted {
+            visible.push(!nodes[i].deleted)
+        }
+        for t in nodes[i].tags {
+            pairs.push(strings.at(t.key).to_i32())
+            pairs.push(strings.at(t.value).to_i32())
+            tagged = true
+        }
+        pairs.push(0)
+    }
+    let dense = proto.Writer.new()
+    dense.packed_sint64(1, ids)
+    if info || deleted {
+        let m = proto.Writer.new()
+        m.packed_int32(1, versions)
+        m.packed_sint64(2, times)
+        m.packed_sint64(3, sets)
+        // No user is kept, but some readers want the columns.
+        m.packed_sint32(4, Vec.filled(nodes.len, 0i32))
+        m.packed_sint32(5, Vec.filled(nodes.len, 0i32))
+        m.packed_bool(6, visible)
+        dense.message(5, m.view_of())
+    }
+    dense.packed_sint64(8, dlat)
+    dense.packed_sint64(9, dlon)
+    if tagged {
+        dense.packed_int32(10, pairs)
+    }
+    let group = proto.Writer.new()
+    group.message(2, dense.view_of())
+    block.message(2, group.view_of())
+    if granularity != 100 {
+        block.present_int64(17, granularity)
+    }
+    block.finish()
+}
+
+priv fn pbf_write_ways(ways: [Way]) -> Vec<u8> fails { Error } {
+    let strings = Strings.new()
+    for i in 0..ways.len {
+        strings.tags(ways[i].tags)
+    }
+    let block = proto.Writer.new()
+    strings.write(mut block)
+    let group = proto.Writer.new()
+    for i in 0..ways.len {
+        let w = proto.Writer.new()
+        w.present_int64(1, ways[i].id)
+        strings.keys(ways[i].tags, mut w)
+        pbf_write_info(mut w, ways[i].info, ways[i].deleted, ways[i].id)?
+        let refs: Vec<i64> = Vec.with_capacity(ways[i].refs.len())
+        let last: i64 = 0
+        for r in ways[i].refs {
+            refs.push(r.wrapping_sub(last))
+            last = r
+        }
+        w.packed_sint64(8, refs)
+        group.message(3, w.view_of())
+    }
+    block.message(2, group.view_of())
+    block.finish()
+}
+
+priv fn pbf_write_relations(relations: [Relation]) -> Vec<u8> fails { Error } {
+    let strings = Strings.new()
+    for i in 0..relations.len {
+        strings.tags(relations[i].tags)
+        for m in relations[i].members {
+            strings.add(m.role)
+        }
+    }
+    let block = proto.Writer.new()
+    strings.write(mut block)
+    let group = proto.Writer.new()
+    for i in 0..relations.len {
+        let id = relations[i].id
+        let w = proto.Writer.new()
+        w.present_int64(1, id)
+        strings.keys(relations[i].tags, mut w)
+        pbf_write_info(mut w, relations[i].info, relations[i].deleted, id)?
+        let roles: Vec<i32> = []
+        let ids: Vec<i64> = []
+        let kinds: Vec<i32> = []
+        let last: i64 = 0
+        for m in relations[i].members {
+            roles.push(strings.at(m.role).to_i32())
+            ids.push(m.id.wrapping_sub(last))
+            last = m.id
+            kinds.push(match m.kind {
+                .Node => 0i32,
+                .Way => 1i32,
+                .Relation => 2i32,
+                .Other => fail pbf_bad(.BadValue, id, "a member of kind Other cannot be written"),
+            })
+        }
+        w.packed_int32(8, roles)
+        w.packed_sint64(9, ids)
+        w.packed_enum_i32(10, kinds)
+        group.message(4, w.view_of())
+    }
+    block.message(2, group.view_of())
+    block.finish()
+}
