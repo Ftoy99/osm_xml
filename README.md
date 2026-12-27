@@ -80,21 +80,12 @@ let when = osm_xml.LocalTime { year: 2027, month: 1, day: 4, hour: 12, minute: 3
 let state = hours.state(when, osm_xml.Holidays {})       // .Some(.Closed)
 ```
 
-Search by name or address, and tell in which town the result is:
+Search by name or address:
 
 ```blood
 let names = osm_xml.NameIndex.new(doc)
-let towns: Vec<osm_xml.Area> = []
-for area in doc.areas().areas {
-    if osm_xml.value_of(area.tags, "boundary") == .Some("administrative") {
-        towns.push(area.clone())
-    }
-}
-let borders = osm_xml.AreaIndex.new(towns)
 for hit in names.find("12 rue du nord", 5) {
-    for i in borders.at(hit.at) {                        // the smallest first
-        let town = osm_xml.value_of(towns[i].tags, "name")
-    }
+    // hit.name, hit.town, hit.what (such as "highway=residential"), hit.at
 }
 ```
 
@@ -139,7 +130,7 @@ let bytes = osm_xml.write_pbf(buildings)?
 | **Drive** | `roads`: lanes, widths, speeds, turn arrows, bridges, sidewalks, cycleways, signals, signs, crossings, turn restrictions |
 | **Route** | `network` for cars, bikes or people on foot; `route_between`, `routes`, `table`, `reachable`, `nearest`; `directions`; `match_track` for a recorded GPS track; `stats`, `largest_part`, `bearing`, `graphml` |
 | **Visit** | `OpeningHours`: `state`, `next_change`, `with_place` for sunrise and sunset; `transit`: bus, tram and train lines with stops and shape |
-| **Cut and tidy** | `filter`, `with_ids`, `cut`, `cut_polygon`, `cut_area`, `TagSieve` and `CutSieve` for files larger than memory, `parse_poly` and `write_poly` for outlines, `parents`, `missing_refs`, `sort`, `renumber`, `tag_counts`, `summary` |
+| **Cut and tidy** | `filter`, `with_ids`, `cut`, `cut_polygon`, `cut_area`, `TagSieve` and `CutSieve` for files larger than memory, `parse_poly`, `cut_poly` and `write_poly` for outlines, `parents`, `missing_refs`, `sort`, `renumber`, `tag_counts`, `summary` |
 | **Update** | `parse_changes`, `write_changes`, `apply`, `changes_between`, `merge`, `at_time` |
 
 Every one of them has a comment in the source that says what it does and where its limits are.
@@ -176,8 +167,8 @@ uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
 - **Lengths** are on a sphere, within 0.6 % of the true distance.
 - **The 180th meridian:** `cut` and GeoJSON do not split a shape there. An area around a pole is reported, not computed.
 - **User names** in a file are not read.
-- **Opening hours** it does not understand, such as an open end (`17:00+`), give an error, never a guess.
-- **Tested** with invented, random and damaged files, and with Monaco, Luxembourg and Berlin, which come back the same after writing and reading. Directions and matched tracks have not been compared with those of other tools, and systems other than Linux have not been tried yet.
+- **Opening hours** it does not understand give an error, never a guess. After an open end (`17:00+`) the state is `Unknown`, not `Open`.
+- **Tested** with invented, random and damaged files, and with Monaco, Luxembourg and Berlin, which come back the same after writing and reading. Car directions were compared with those of OSRM. Matched tracks were only tried with made-up GPS noise, and systems other than Linux not at all.
 - **The name:** `osm` is left free in case Blood gets an official package. This one is made by the community, and does more than XML.
 
 ## Versions

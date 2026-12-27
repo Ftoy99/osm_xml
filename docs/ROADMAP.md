@@ -4,9 +4,8 @@ No dates. What is there today is in the [README](../README.md). The names in bra
 
 ## Next
 
-- **Opening hours with an open end**, such as `17:00+`: most of the 3 % of values in Berlin that are not read yet (opening_hours.js, opening-hours-rs).
 - **Larger maps:** tags that `roads` skips in a whole city, and less memory.
-- **Directions and matched tracks** compared with other tools on real trips (OSRM, Valhalla).
+- **Matched tracks** tried on real recordings, and directions on foot and by bike compared with other tools (OSRM, Valhalla).
 
 ## Later
 

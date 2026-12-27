@@ -42,22 +42,13 @@ test "the recipes of the README" {
 }
 
 test "the recipes of the README for search and directions" {
-    let doc = parse("<osm><node id=\"1\" lat=\"0\" lon=\"0\"/><node id=\"2\" lat=\"0\" lon=\"0.01\"/><node id=\"3\" lat=\"0.01\" lon=\"0.01\"/><node id=\"4\" lat=\"0.001\" lon=\"0.005\"><tag k=\"addr:street\" v=\"Rue du Nord\"/><tag k=\"addr:housenumber\" v=\"12\"/></node><way id=\"5\"><nd ref=\"1\"/><nd ref=\"2\"/><tag k=\"highway\" v=\"residential\"/><tag k=\"name\" v=\"Rue du Nord\"/></way><way id=\"6\"><nd ref=\"2\"/><nd ref=\"3\"/><tag k=\"highway\" v=\"residential\"/><tag k=\"name\" v=\"Quai\"/></way><way id=\"7\"><nd ref=\"1\"/><nd ref=\"2\"/><nd ref=\"3\"/><nd ref=\"1\"/><tag k=\"boundary\" v=\"administrative\"/><tag k=\"name\" v=\"Town\"/></way></osm>", Options {})?
+    let doc = parse("<osm><node id=\"1\" lat=\"0\" lon=\"0\"/><node id=\"2\" lat=\"0\" lon=\"0.01\"/><node id=\"3\" lat=\"0.01\" lon=\"0.01\"/><node id=\"4\" lat=\"0.001\" lon=\"0.005\"><tag k=\"addr:street\" v=\"Rue du Nord\"/><tag k=\"addr:housenumber\" v=\"12\"/></node><way id=\"5\"><nd ref=\"1\"/><nd ref=\"2\"/><tag k=\"highway\" v=\"residential\"/><tag k=\"name\" v=\"Rue du Nord\"/></way><way id=\"6\"><nd ref=\"2\"/><nd ref=\"3\"/><tag k=\"highway\" v=\"residential\"/><tag k=\"name\" v=\"Quai\"/></way><way id=\"7\"><nd ref=\"1\"/><nd ref=\"2\"/><nd ref=\"3\"/><nd ref=\"1\"/><tag k=\"boundary\" v=\"administrative\"/><tag k=\"admin_level\" v=\"8\"/><tag k=\"name\" v=\"Town\"/></way></osm>", Options {})?
     let names = NameIndex.new(doc)
-    let towns: Vec<Area> = []
-    for area in doc.areas().areas {
-        if value_of(area.tags, "boundary") == .Some("administrative") {
-            towns.push(area.clone())
-        }
-    }
-    let borders = AreaIndex.new(towns)
-    let told: Vec<str> = []
+    let told: Vec<(str, str, str)> = []
     for hit in names.find("12 rue du nord", 5) {
-        for i in borders.at(hit.at) {
-            told.push(value_of(towns[i].tags, "name") ?? "")
-        }
+        told.push((hit.name, hit.town, hit.what))
     }
-    assert told == ["Town"]
+    assert told == [("Rue du Nord 12", "Town", "address")]
     let here = LatLon { lat: 0.0, lon: 0.0 }
     let there = LatLon { lat: 0.01, lon: 0.01 }
     let streets = doc.network(NetworkOptions {})
