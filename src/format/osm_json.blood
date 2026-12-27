@@ -1,0 +1,498 @@
+/// OSM JSON: what Overpass and the OpenStreetMap API (`.json`) answer with.
+namespace osm_xml
+
+/// What has been counted against `max_elements`, and the limits.
+@derive(Copy)
+priv struct JsonCount {
+    opts: Options
+    elements: u64
+}
+
+priv fn json_counted(mut n: JsonCount) fails { Error } {
+    if n.elements >= n.opts.max_elements {
+        fail bad(.Limit, 0, "more than max_elements elements")
+    }
+    n.elements += 1
+}
+
+/// The nesting and string limits, over every byte, so that values nobody reads obey them too.
+priv fn json_limits(bytes: [u8], opts: Options) fails { Error } {
+    let depth: u64 = 0
+    let inside = false
+    let start: u64 = 0
+    let i: u64 = 0
+    while i < bytes.len {
+        let b = bytes[i]
+        if inside {
+            if b == '\\' {
+                i += 1
+            } else if b == '"' {
+                inside = false
+                if i - start > opts.max_token_bytes {
+                    fail Error { kind: .Limit, id: 0, at: i, what: "a string longer than max_token_bytes" }
+                }
+            }
+        } else if b == '"' {
+            inside = true
+            start = i + 1
+        } else if b == '{' || b == '[' {
+            if depth >= opts.max_depth {
+                fail Error { kind: .Limit, id: 0, at: i, what: "nested deeper than max_depth" }
+            }
+            depth += 1
+        } else if (b == '}' || b == ']') && depth > 0 {
+            depth -= 1
+        }
+        i += 1
+    }
+}
+
+priv fn json_field(mut c: std.json.Cursor) -> Option<std.json.Field> fails { Error } {
+    try { c.next_field()? } catch {
+        e => fail bad(.Syntax, 0, "$e")
+    }
+}
+
+priv fn json_item(mut c: std.json.Cursor) -> Option<std.json.Cursor> fails { Error } {
+    try { c.next_elem()? } catch {
+        e => fail bad(.Syntax, 0, "$e")
+    }
+}
+
+priv fn json_is(c: std.json.Cursor, kind: std.json.Kind) -> bool {
+    match try c.kind() {
+        .Ok(k) => k == kind,
+        .Err(_) => false,
+    }
+}
+
+priv fn json_must(c: std.json.Cursor, kind: std.json.Kind, id: i64, what: str) fails { Error } {
+    if !json_is(c, kind) {
+        fail bad(.BadValue, id, what)
+    }
+}
+
+priv fn json_str(c: std.json.Cursor, id: i64, what: str) -> str fails { Error } {
+    try { c.as_str()? } catch {
+        _ => fail bad(.BadValue, id, what)
+    }
+}
+
+priv fn json_int(c: std.json.Cursor, id: i64, what: str) -> i64 fails { Error } {
+    try { c.as_i64()? } catch {
+        _ => fail bad(.BadValue, id, what)
+    }
+}
+
+/// An integer of the edit history: 0 if absent or unreadable.
+priv fn json_history(c: Option<std.json.Cursor>) -> i64 {
+    let .Some(v) = c else {
+        return 0
+    }
+    match try v.as_i64() {
+        .Ok(x) => x,
+        .Err(_) => 0,
+    }
+}
+
+/// A number no further from 0 than `limit`, or nothing.
+priv fn json_number(c: std.json.Cursor, limit: f64) -> Option<f64> {
+    let .Ok(x) = try c.as_f64() else {
+        return .None
+    }
+    if !(std.f64.abs(x) <= limit) {
+        return .None
+    }
+    .Some(x)
+}
+
+priv fn json_degrees(c: Option<std.json.Cursor>, limit: f64, id: i64) -> f64 fails { Error } {
+    let .Some(v) = c else {
+        fail bad(.Missing, id, "a node has no lat or lon")
+    }
+    let .Some(x) = json_number(v, limit) else {
+        fail bad(.BadValue, id, "lat or lon is not a number in range")
+    }
+    x
+}
+
+/// The name of an object member, its escapes decoded.
+priv fn json_key(f: std.json.Field) -> str fails { Error } {
+    for i in 0..f.key_raw.len {
+        if f.key_raw[i] == '\\' {
+            let quoted = std.bytes.Bytes.new()
+            quoted.push_str("\"")
+            quoted.push_bytes(f.key_raw)
+            quoted.push_str("\"")
+            return json_str(std.json.Cursor.new(quoted.view_of()), 0, "a key is not a string")?
+        }
+    }
+    utf8(f.key_raw)?
+}
+
+priv fn json_tags(c: Option<std.json.Cursor>, id: i64, mut n: JsonCount) -> Vec<Tag> fails { Error } {
+    let out: Vec<Tag> = []
+    let .Some(object) = c else {
+        return out
+    }
+    json_must(object, .Object, id, "tags is not an object")?
+    let o = object
+    while json_field(mut o)? is .Some(f) {
+        if out.len() >= n.opts.max_tags {
+            fail bad(.Limit, id, "more than max_tags tags")
+        }
+        json_counted(mut n)?
+        out.push(Tag { key: json_key(f)?, value: json_str(f.value, id, "a tag value is not a string")? })
+    }
+    out
+}
+
+priv fn json_refs(c: Option<std.json.Cursor>, id: i64, mut n: JsonCount) -> Vec<i64> fails { Error } {
+    let out: Vec<i64> = []
+    let .Some(array) = c else {
+        return out
+    }
+    json_must(array, .Array, id, "nodes is not an array")?
+    let a = array
+    while json_item(mut a)? is .Some(v) {
+        json_counted(mut n)?
+        out.push(json_int(v, id, "a node id is not an integer")?)
+    }
+    out
+}
+
+priv fn json_member(v: std.json.Cursor, id: i64, opts: Options) -> Member fails { Error } {
+    json_must(v, .Object, id, "a member is not an object")?
+    let kind: MemberKind = .Other
+    let role = ""
+    let target: Option<i64> = .None
+    let keys: u64 = 0
+    let o = v
+    while json_field(mut o)? is .Some(f) {
+        if keys >= opts.max_attributes {
+            fail bad(.Limit, id, "a member with more than max_attributes keys")
+        }
+        keys += 1
+        let key = json_key(f)?
+        if key == "type" {
+            let written = json_str(f.value, id, "a member type is not a string")?
+            kind = if written == "node" { .Node } else if written == "way" { .Way } else if written == "relation" { .Relation } else { .Other }
+        } else if key == "ref" {
+            target = .Some(json_int(f.value, id, "a member ref is not an integer")?)
+        } else if key == "role" {
+            role = json_str(f.value, id, "a role is not a string")?
+        }
+    }
+    let .Some(target) = target else {
+        fail bad(.Missing, id, "a member has no ref")
+    }
+    Member { role, kind, id: target }
+}
+
+priv fn json_members(c: Option<std.json.Cursor>, id: i64, mut n: JsonCount) -> Vec<Member> fails { Error } {
+    let out: Vec<Member> = []
+    let .Some(array) = c else {
+        return out
+    }
+    json_must(array, .Array, id, "members is not an array")?
+    let a = array
+    while json_item(mut a)? is .Some(v) {
+        json_counted(mut n)?
+        out.push(json_member(v, id, n.opts)?)
+    }
+    out
+}
+
+/// One entry of `elements`, added to `doc`. Its keys may come in any order.
+priv fn json_element(v: std.json.Cursor, mut doc: Document, mut n: JsonCount) fails { Error } {
+    json_must(v, .Object, 0, "an entry of elements is not an object")?
+    json_counted(mut n)?
+    let kind: Option<std.json.Cursor> = .None
+    let id: Option<std.json.Cursor> = .None
+    let lat: Option<std.json.Cursor> = .None
+    let lon: Option<std.json.Cursor> = .None
+    let tags: Option<std.json.Cursor> = .None
+    let nodes: Option<std.json.Cursor> = .None
+    let members: Option<std.json.Cursor> = .None
+    let visible: Option<std.json.Cursor> = .None
+    let version: Option<std.json.Cursor> = .None
+    let changeset: Option<std.json.Cursor> = .None
+    let timestamp: Option<std.json.Cursor> = .None
+    let keys: u64 = 0
+    let o = v
+    while json_field(mut o)? is .Some(f) {
+        if keys >= n.opts.max_attributes {
+            fail bad(.Limit, 0, "an element with more than max_attributes keys")
+        }
+        keys += 1
+        let key = json_key(f)?
+        if key == "type" {
+            kind = .Some(f.value)
+        } else if key == "id" {
+            id = .Some(f.value)
+        } else if key == "lat" {
+            lat = .Some(f.value)
+        } else if key == "lon" {
+            lon = .Some(f.value)
+        } else if key == "tags" {
+            tags = .Some(f.value)
+        } else if key == "nodes" {
+            nodes = .Some(f.value)
+        } else if key == "members" {
+            members = .Some(f.value)
+        } else if key == "visible" {
+            visible = .Some(f.value)
+        } else if key == "version" {
+            version = .Some(f.value)
+        } else if key == "changeset" {
+            changeset = .Some(f.value)
+        } else if key == "timestamp" {
+            timestamp = .Some(f.value)
+        }
+    }
+    let .Some(kind) = kind else {
+        fail bad(.Missing, 0, "an element has no type")
+    }
+    let kind = json_str(kind, 0, "type is not a string")?
+    // Overpass also makes up entries, such as `count` and `area`.
+    if kind != "node" && kind != "way" && kind != "relation" {
+        return
+    }
+    let .Some(id) = id else {
+        fail bad(.Missing, 0, "an element has no id")
+    }
+    let id = json_int(id, 0, "id is not an integer")?
+    let deleted = false
+    if visible is .Some(x) {
+        deleted = try { !x.as_bool()? } catch {
+            _ => fail bad(.BadValue, id, "visible is not true or false")
+        }
+    }
+    let info = Info { version: json_history(version), changeset: json_history(changeset) }
+    if timestamp is .Some(x) {
+        info.timestamp = match try x.as_str() {
+            .Ok(said) => said,
+            .Err(_) => "",
+        }
+    }
+    let tags = json_tags(tags, id, mut n)?
+    if kind == "node" {
+        let y = if deleted { 0.0 } else { json_degrees(lat, 90.0, id)? }
+        let x = if deleted { 0.0 } else { json_degrees(lon, 180.0, id)? }
+        doc.nodes.push(Node { id, lat: y, lon: x, deleted, tags, info })
+    } else if kind == "way" {
+        let refs = json_refs(nodes, id, mut n)?
+        doc.ways.push(Way { id, refs, deleted, tags, info })
+    } else {
+        let list = json_members(members, id, mut n)?
+        doc.relations.push(Relation { id, members: list, deleted, tags, info })
+    }
+}
+
+/// Only a hint of the file, so a broken one is passed over.
+priv fn json_bounds(v: std.json.Cursor) -> Option<Bounds> fails { Error } {
+    if !json_is(v, .Object) {
+        return .None
+    }
+    let min_lat: Option<f64> = .None
+    let min_lon: Option<f64> = .None
+    let max_lat: Option<f64> = .None
+    let max_lon: Option<f64> = .None
+    let o = v
+    while json_field(mut o)? is .Some(f) {
+        let key = json_key(f)?
+        if key == "minlat" {
+            min_lat = json_number(f.value, 90.0)
+        } else if key == "minlon" {
+            min_lon = json_number(f.value, 180.0)
+        } else if key == "maxlat" {
+            max_lat = json_number(f.value, 90.0)
+        } else if key == "maxlon" {
+            max_lon = json_number(f.value, 180.0)
+        }
+    }
+    if min_lat is .Some(a) && min_lon is .Some(b) && max_lat is .Some(c) && max_lon is .Some(d) {
+        return .Some(Bounds { min_lat: a, min_lon: b, max_lat: c, max_lon: d })
+    }
+    .None
+}
+
+/// Reads OSM JSON, the answer of Overpass (`[out:json]`) or of the OpenStreetMap API (`.json`).
+///
+/// An answer with a `remark` fails with `.Document`, the remark in `what`: Overpass says so when
+/// a query ran out of time or memory, and what it sent until then is not the whole answer. Only
+/// a remark that starts with `runtime remark:` is passed over.
+///
+/// Unknown keys, user names, and entries that are no node, way or relation are passed over. So
+/// are `center`, `geometry` and the `bounds` of one element (`out center`, `out geom`): no nodes
+/// are made from them, so a way has coordinates only if its nodes are in `elements` too, as with
+/// `(._;>;); out;`. A node without `lat` and `lon` (`out ids`, `out tags`) fails with
+/// `.Missing`, and a way or relation without its `nodes` or `members` is read as empty.
+///
+/// Of `options`, `max_elements` counts the elements and their tags, node ids and members,
+/// `max_attributes` the keys of one element or member, `max_token_bytes` the bytes of one string
+/// as written, and `max_depth` every `{` and `[`.
+pub fn parse_json(text: str, options: Options) -> Document fails { Error } {
+    if text.len() > options.max_bytes {
+        fail bad(.Limit, 0, "input larger than max_bytes")
+    }
+    // A byte order mark may come first.
+    let mark: u64 = if text.starts_with("\u{FEFF}") { 3 } else { 0 }
+    let body: view str = text[mark..text.len()]
+    let bytes: [u8] = body
+    json_limits(bytes, options)?
+    // All of the syntax first: what follows meets only values of the wrong sort.
+    let whole = std.json.Cursor.new(bytes)
+    try { whole.skip_value()? } catch {
+        e => fail Error { kind: .Syntax, id: 0, at: mark + e.at, what: "$e" }
+    }
+    if !whole.at_end() {
+        fail Error { kind: .Syntax, id: 0, at: mark + whole.offset(), what: "more after the end of the JSON" }
+    }
+    let root = std.json.Cursor.new(bytes)
+    if !json_is(root, .Object) {
+        fail bad(.Document, 0, "not a JSON object")
+    }
+    let doc = Document {}
+    let count = JsonCount { opts: options, elements: 0 }
+    let listed = false
+    let remark: Option<str> = .None
+    while json_field(mut root)? is .Some(f) {
+        let key = json_key(f)?
+        if key == "elements" {
+            if !json_is(f.value, .Array) {
+                fail bad(.Document, 0, "elements is not an array")
+            }
+            listed = true
+            let length = try { f.value.raw()?.len } catch {
+                e => fail bad(.Syntax, 0, "$e")
+            }
+            let start = mark + root.offset() - length
+            let array = f.value
+            while json_item(mut array)? is .Some(v) {
+                try { json_element(v, mut doc, mut count)? } catch {
+                    Error { kind, id, what, .. } => fail Error { kind, id, at: start + array.offset(), what: what.clone() },
+                }
+            }
+        } else if key == "bounds" {
+            doc.bounds = json_bounds(f.value)?
+        } else if key == "remark" {
+            let said = match try f.value.as_str() {
+                .Ok(words) => words,
+                .Err(_) => "a remark that is not text",
+            }
+            if !said.starts_with("runtime remark:") {
+                remark = .Some(said)
+            }
+        }
+    }
+    if remark is .Some(said) {
+        fail Error { kind: .Document, id: 0, at: text.len(), what: "the answer may be incomplete: $said" }
+    }
+    if !listed {
+        fail bad(.Document, 0, "no elements: not OSM JSON")
+    }
+    doc
+}
+
+priv fn json_degrees_out(mut out: std.bytes.Bytes, name: str, x: f64, limit: f64, id: i64) fails { Error } {
+    if !(std.f64.abs(x) <= limit) {
+        fail bad(.BadValue, id, "$name is not a number in range")
+    }
+    out.push_str(",\"$name\":$x")
+}
+
+priv fn json_start_out(mut out: std.bytes.Bytes, kind: str, id: i64, deleted: bool, info: Info, mut first: bool) {
+    out.push_str(if first { "\n{\"type\":\"$kind\",\"id\":$id" } else { ",\n{\"type\":\"$kind\",\"id\":$id" })
+    first = false
+    if deleted {
+        out.push_str(",\"visible\":false")
+    }
+    if info.version != 0 {
+        out.push_str(",\"version\":${info.version}")
+    }
+    if info.changeset != 0 {
+        out.push_str(",\"changeset\":${info.changeset}")
+    }
+    if info.timestamp != "" {
+        out.push_str(",\"timestamp\":")
+        std.json.push_str(mut out, info.timestamp)
+    }
+}
+
+/// The tags, if any, and the end of the element.
+priv fn json_end_out(mut out: std.bytes.Bytes, tags: Vec<Tag>) {
+    if !tags.is_empty() {
+        out.push_str(",\"tags\":{")
+        for i in 0..tags.len() {
+            if i > 0 {
+                out.push_str(",")
+            }
+            std.json.push_str(mut out, tags[i].key)
+            out.push_str(":")
+            std.json.push_str(mut out, tags[i].value)
+        }
+        out.push_str("}")
+    }
+    out.push_str("}")
+}
+
+/// The OSM JSON text of a document: bounds, nodes, ways, relations. Fails with `.BadValue` on a
+/// coordinate out of range. A tag key that repeats in one element is written each time, which
+/// `parse_json` keeps but other JSON readers may not. `parse_json` reads the text back as the
+/// same document, apart from the coordinates of deleted nodes, which are not written, if the
+/// `Options` given to it are wide enough: `write_json` does not check them.
+pub fn write_json(doc: Document) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("{\"version\":0.6,\"generator\":\"osm_xml\"")
+    if doc.bounds is .Some(b) {
+        out.push_str(",\"bounds\":{\"type\":\"bounds\"")
+        json_degrees_out(mut out, "minlat", b.min_lat, 90.0, 0)?
+        json_degrees_out(mut out, "minlon", b.min_lon, 180.0, 0)?
+        json_degrees_out(mut out, "maxlat", b.max_lat, 90.0, 0)?
+        json_degrees_out(mut out, "maxlon", b.max_lon, 180.0, 0)?
+        out.push_str("}")
+    }
+    out.push_str(",\"elements\":[")
+    let first = true
+    for n in doc.nodes {
+        json_start_out(mut out, "node", n.id, n.deleted, n.info, mut first)
+        if !n.deleted {
+            json_degrees_out(mut out, "lat", n.lat, 90.0, n.id)?
+            json_degrees_out(mut out, "lon", n.lon, 180.0, n.id)?
+        }
+        json_end_out(mut out, n.tags)
+    }
+    for w in doc.ways {
+        json_start_out(mut out, "way", w.id, w.deleted, w.info, mut first)
+        out.push_str(",\"nodes\":[")
+        for i in 0..w.refs.len() {
+            if i > 0 {
+                out.push_str(",")
+            }
+            out.push_str("${w.refs[i]}")
+        }
+        out.push_str("]")
+        json_end_out(mut out, w.tags)
+    }
+    for x in doc.relations {
+        json_start_out(mut out, "relation", x.id, x.deleted, x.info, mut first)
+        out.push_str(",\"members\":[")
+        for i in 0..x.members.len() {
+            out.push_str(if i > 0 { ",{" } else { "{" })
+            match x.members[i].kind {
+                .Node => out.push_str("\"type\":\"node\","),
+                .Way => out.push_str("\"type\":\"way\","),
+                .Relation => out.push_str("\"type\":\"relation\","),
+                .Other => {},
+            }
+            out.push_str("\"ref\":${x.members[i].id},\"role\":")
+            std.json.push_str(mut out, x.members[i].role)
+            out.push_str("}")
+        }
+        out.push_str("]")
+        json_end_out(mut out, x.tags)
+    }
+    out.push_str("\n]}\n")
+    utf8(out.view_of())?
+}
