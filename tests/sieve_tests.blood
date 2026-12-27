@@ -1,0 +1,286 @@
+namespace osm_xml
+
+@derive(Copy)
+priv struct SieveDice { state: u64 }
+
+@overflow(wrap)
+priv fn sieve_roll(mut d: SieveDice, n: u64) -> u64 {
+    d.state = d.state * 6364136223846793005 + 1442695040888963407
+    (d.state >> 33) % n
+}
+
+priv fn sieve_tags(mut d: SieveDice) -> Vec<Tag> {
+    if sieve_roll(mut d, 4) == 0 { [Tag { key: "k", value: "v" }] } else { [] }
+}
+
+priv fn sieve_id(mut d: SieveDice) -> i64 {
+    sieve_roll(mut d, 12).to_i64() - 1
+}
+
+/// A small mess: unsorted, ids repeat, members and nodes are missing, some are deleted.
+priv fn sieve_world(mut d: SieveDice) -> Document {
+    let doc = Document { bounds: .Some(Bounds { min_lat: 0.0, min_lon: 0.0, max_lat: 9.0, max_lon: 9.0 }) }
+    for _ in 0..sieve_roll(mut d, 14) {
+        doc.nodes.push(Node { id: sieve_id(mut d), lat: sieve_roll(mut d, 10).to_f64(), lon: sieve_roll(mut d, 10).to_f64(),
+            deleted: sieve_roll(mut d, 8) == 0, tags: sieve_tags(mut d) })
+    }
+    for _ in 0..sieve_roll(mut d, 10) {
+        let refs: Vec<i64> = []
+        for _ in 0..sieve_roll(mut d, 4) {
+            refs.push(sieve_id(mut d))
+        }
+        doc.ways.push(Way { id: sieve_id(mut d), refs, deleted: sieve_roll(mut d, 8) == 0, tags: sieve_tags(mut d) })
+    }
+    for _ in 0..sieve_roll(mut d, 12) {
+        let members: Vec<Member> = []
+        for _ in 0..sieve_roll(mut d, 3) {
+            let k = sieve_roll(mut d, 8)
+            let kind: MemberKind = if k == 0 { .Node } else if k == 1 { .Way } else if k == 2 { .Other } else { .Relation }
+            members.push(Member { role: "r", kind, id: sieve_id(mut d) })
+        }
+        doc.relations.push(Relation { id: sieve_id(mut d), members, deleted: sieve_roll(mut d, 8) == 0, tags: sieve_tags(mut d) })
+    }
+    doc
+}
+
+/// The document as the steps of one pass, the kinds mixed but each in its own order.
+priv fn sieve_steps(mut d: SieveDice, doc: Document) -> Vec<Step> {
+    let out: Vec<Step> = []
+    if doc.bounds is .Some(b) {
+        out.push(.Bounds(b))
+    }
+    let n: u64 = 0
+    let w: u64 = 0
+    let r: u64 = 0
+    while n < doc.nodes.len() || w < doc.ways.len() || r < doc.relations.len() {
+        let pick = sieve_roll(mut d, 3)
+        if pick == 0 && n < doc.nodes.len() {
+            out.push(.Node(doc.nodes[n].clone()))
+            n += 1
+        } else if pick == 1 && w < doc.ways.len() {
+            out.push(.Way(doc.ways[w].clone()))
+            w += 1
+        } else if pick == 2 && r < doc.relations.len() {
+            out.push(.Relation(doc.relations[r].clone()))
+            r += 1
+        }
+    }
+    out.push(.Eof)
+    out
+}
+
+priv fn sieve_keep(kind: MemberKind, id: i64, tags: Vec<Tag>) -> bool {
+    !tags.is_empty() || (kind is .Way && id == 3)
+}
+
+priv fn sieve_by_tags(steps: Vec<Step>, referenced: bool, options: Options) -> (Document, u64) fails { Error } {
+    let sieve = TagSieve.new(referenced, options)
+    let passes: u64 = 0
+    let next: Sieved = .Again
+    while next is .Again {
+        passes += 1
+        for step in steps {
+            next = sieve.take(step) { kind, id, tags => sieve_keep(kind, id, tags) }?
+        }
+    }
+    assert next is .Done
+    (sieve.document()?, passes)
+}
+
+priv fn sieve_by_cut(steps: Vec<Step>, move made: CutSieve) -> (Document, u64) fails { Error } {
+    let sieve = made
+    let passes: u64 = 0
+    let next: Sieved = .Again
+    while next is .Again {
+        passes += 1
+        for step in steps {
+            next = sieve.take(step)?
+        }
+    }
+    assert next is .Done
+    (sieve.document()?, passes)
+}
+
+test "sieves give what the Document functions give, on random messes" {
+    let d = SieveDice { state: 7 }
+    let most: u64 = 0
+    let most_cut: u64 = 0
+    for _ in 0..3000 {
+        let doc = sieve_world(mut d)
+        let steps = sieve_steps(mut d, doc)
+        for referenced in [false, true] {
+            let (got, passes) = sieve_by_tags(steps, referenced, Options {})?
+            assert got == doc.filter({ kind, id, tags => sieve_keep(kind, id, tags) }, referenced)
+            most = std.num.max(most, passes)
+        }
+        for complete in [false, true] {
+            let box = Bounds { min_lat: 2.0, min_lon: 1.0, max_lat: 6.0, max_lon: 7.0 }
+            let (boxed, passes) = sieve_by_cut(steps, CutSieve.new(box, complete, Options {}))?
+            assert boxed == doc.cut(box, complete)
+            most_cut = std.num.max(most_cut, passes)
+            // A square with a hole, and a slanted edge.
+            let rings: Vec<Vec<LatLon>> = [
+                [LatLon { lat: 0.0, lon: 0.0 }, LatLon { lat: 8.0, lon: 1.0 }, LatLon { lat: 8.0, lon: 8.0 }, LatLon { lat: 1.0, lon: 8.0 }],
+                [LatLon { lat: 3.0, lon: 3.0 }, LatLon { lat: 5.0, lon: 3.0 }, LatLon { lat: 5.0, lon: 5.0 }],
+            ]
+            let (cut, _) = sieve_by_cut(steps, CutSieve.polygon(rings, complete, Options {}))?
+            assert cut == doc.cut_polygon(rings, complete)
+        }
+    }
+    assert most == 4 && most_cut == 4
+}
+
+/// Relation 1 is taken only through relation 2, which names a way and the way a node.
+priv fn sieve_nest() -> Document {
+    Document {
+        nodes: [Node { id: 1, lat: 1.0, lon: 1.0 }, Node { id: 2, lat: 50.0, lon: 50.0 }],
+        ways: [Way { id: 10, refs: [1, 2] }],
+        relations: [
+            Relation { id: 1, members: [Member { role: "", kind: .Way, id: 10 }] },
+            Relation { id: 2, members: [Member { role: "", kind: .Relation, id: 1 }], tags: [Tag { key: "k", value: "v" }] },
+        ],
+    }
+}
+
+test "pass counts, and a relation reached through another" {
+    let d = SieveDice { state: 1 }
+    let doc = sieve_nest()
+    let steps = sieve_steps(mut d, doc)
+    let (all, passes) = sieve_by_tags(steps, true, Options {})?
+    assert passes == 4 && all == doc
+    let (flat, one) = sieve_by_tags(steps, false, Options {})?
+    assert one == 1 && flat.relations.len() == 1 && flat.nodes.is_empty()
+    let (cut, three) = sieve_by_cut(steps, CutSieve.new(Bounds { min_lat: 0.0, min_lon: 0.0, max_lat: 2.0, max_lon: 2.0 }, true, Options {}))?
+    assert three == 4 && cut.nodes.len() == 2 && cut.relations.len() == 2
+}
+
+test "a ring test larger than one batch" {
+    let doc = Document {}
+    for i in 0..20000 {
+        doc.nodes.push(Node { id: i.to_i64(), lat: (i % 7).to_f64(), lon: (i % 11).to_f64() })
+    }
+    let d = SieveDice { state: 2 }
+    let steps = sieve_steps(mut d, doc)
+    let ring: Vec<Vec<LatLon>> = [[LatLon { lat: 0.5, lon: 0.5 }, LatLon { lat: 5.5, lon: 0.5 }, LatLon { lat: 0.5, lon: 8.5 }]]
+    let (cut, _) = sieve_by_cut(steps, CutSieve.polygon(ring, false, Options {}))?
+    assert !cut.nodes.is_empty() && cut == doc.cut_polygon(ring, false)
+}
+
+test "through the XML and PBF readers, in pieces" {
+    let d = SieveDice { state: 3 }
+    let doc = sieve_nest()
+    let text = write(doc)?
+    let bytes = write_pbf(doc)?
+    for pbf in [false, true] {
+        let sieve = TagSieve.new(true, Options {})
+        let next: Sieved = .Again
+        while next is .Again {
+            let xml_reader = Reader.new(Options {})
+            let pbf_reader = PbfReader.new(Options {})
+            let sent: u64 = 0
+            let all: u64 = if pbf { bytes.len() } else { text.len() }
+            next = .More
+            while next is .More {
+                let step = if pbf { pbf_reader.next()? } else { xml_reader.next()? }
+                if step is .NeedMore {
+                    let end = std.num.min(sent + 1 + sieve_roll(mut d, 40), all)
+                    if sent == all {
+                        if pbf { pbf_reader.finish() } else { xml_reader.finish() }
+                    } else if pbf {
+                        pbf_reader.push(bytes.view_of()[sent..end])?
+                    } else {
+                        xml_reader.push(text[sent..end])?
+                    }
+                    sent = end
+                }
+                next = sieve.take(step) { _, _, tags => !tags.is_empty() }?
+            }
+        }
+        assert sieve.document()? == doc
+    }
+}
+
+priv fn sieve_kind_of(r: Result<Sieved, Error>) -> ErrorKind {
+    if r is .Err(e) { e.kind } else { .Syntax }
+}
+
+priv fn sieve_refused(sieve: TagSieve) -> bool {
+    let r = try sieve.document()
+    r.is_err()
+}
+
+test "stopping early, other passes and use after the end are noticed" {
+    let d = SieveDice { state: 4 }
+    let steps = sieve_steps(mut d, sieve_nest())
+    // Stopped before the end of the first pass, and between passes.
+    let sieve = TagSieve.new(true, Options {})
+    assert sieve_refused(sieve)
+    for step in steps {
+        let _ = sieve.take(step) { _, _, _ => true }?
+    }
+    assert sieve_refused(sieve)
+    // The second pass reads nothing, as a reader that was not replaced does.
+    let empty = try sieve.take(.Eof) { _, _, _ => true }
+    assert sieve_kind_of(empty) == .Document && sieve_refused(sieve)
+    let again = try sieve.take(.NeedMore) { _, _, _ => true }
+    assert again.is_err()
+    // The second pass skips, repeats or reorders an element.
+    for damage in 0..3 {
+        let other = TagSieve.new(true, Options {})
+        for step in steps {
+            let _ = other.take(step) { _, _, _ => true }?
+        }
+        let broken: Vec<Step> = []
+        for i in 0..steps.len() {
+            if damage == 0 && i == 1 {
+                continue
+            }
+            let j = if damage == 2 && i == 1 { 2 } else if damage == 2 && i == 2 { 1 } else { i }
+            broken.push(steps[j].clone())
+            if damage == 1 && i == 1 {
+                broken.push(steps[i].clone())
+            }
+        }
+        let failed = false
+        for step in broken {
+            let r = try other.take(step) { _, _, _ => true }
+            failed = failed || r.is_err()
+        }
+        assert failed && sieve_refused(other)
+    }
+    // Done takes no more.
+    let done = TagSieve.new(false, Options {})
+    for step in steps {
+        let _ = done.take(step) { _, _, _ => true }?
+    }
+    let after = try done.take(.Eof) { _, _, _ => true }
+    assert after.is_err()
+    let cut = CutSieve.new(Bounds { min_lat: 0.0, min_lon: 0.0, max_lat: 2.0, max_lon: 2.0 }, true, Options {})
+    for step in steps {
+        let _ = cut.take(step)?
+    }
+    let early = try cut.document()
+    assert early.is_err()
+    let short = try cut.take(.Eof)
+    assert short.is_err()
+}
+
+test "max_elements limits what a sieve holds" {
+    let d = SieveDice { state: 5 }
+    let steps = sieve_steps(mut d, sieve_nest())
+    let small = Options { max_elements: 6 }
+    let tags = try sieve_by_tags(steps, true, small)
+    assert tags is .Err(e) && e.kind == .Limit
+    let cut = try sieve_by_cut(steps, CutSieve.new(Bounds { min_lat: 0.0, min_lon: 0.0, max_lat: 2.0, max_lon: 2.0 }, true, small))
+    assert cut is .Err(c) && c.kind == .Limit
+    // After the failure the sieve stays failed, although it has room for the next step.
+    let sieve = TagSieve.new(false, Options { max_elements: 1 })
+    let first = try sieve.take(steps[0]) { _, _, _ => true }
+    let _ = first
+    let failed = false
+    for step in steps {
+        let r = try sieve.take(step) { _, _, _ => true }
+        failed = failed || r.is_err()
+    }
+    assert failed && sieve_refused(sieve)
+}
