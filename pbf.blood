@@ -5,11 +5,16 @@ namespace osm_xml
 // The limits the format itself sets.
 priv const PBF_HEADER_MAX: u64 = 65_536
 priv const PBF_BLOB_MAX: u64 = 33_554_432
+/// Node references of one way, or members of one relation. OpenStreetMap allows 32000.
+priv const PBF_LIST_MAX: u64 = 1_048_576
+/// Dense nodes decoded in one go.
+priv const PBF_BATCH: u64 = 64
 
-/// A pull reader over chunks of a file. It keeps the bytes not yet read and the elements of one
-/// block. Of `Options` it uses `max_bytes`, `max_elements` (elements, tags, node references and
-/// members), `max_tags` and `max_token_bytes` (one string). Strings handed out may add up to
-/// four times `max_bytes`, as a small file can name one long string very often.
+/// A pull reader over chunks of a file. It keeps the bytes not yet read and one unpacked block,
+/// and decodes a few elements at a time. Of `Options` it uses `max_bytes`, `max_elements` (elements,
+/// tags, node references and members), `max_tags` and `max_token_bytes` (one string). Unpacked
+/// blocks, and also the strings handed out, may each add up to four times `max_bytes`, as a
+/// small file can unpack to very much and name one long string very often.
 pub struct PbfReader {
     priv opts: Options
     priv input: std.bytes.Bytes
@@ -20,8 +25,12 @@ pub struct PbfReader {
     priv header: bool
     priv elements: u64
     priv text: u64
+    priv unpacked: u64
     priv failed: Option<Error>
+    priv bounds: Option<Bounds>
     priv ready: std.VecDeque<Step>
+    /// The block being read: none or one.
+    priv block: std.VecDeque<PbfBlock>
 }
 
 pub fn PbfReader.new(options: Options) -> PbfReader {
@@ -34,8 +43,11 @@ pub fn PbfReader.new(options: Options) -> PbfReader {
         header: false,
         elements: 0,
         text: 0,
+        unpacked: 0,
         failed: .None,
+        bounds: .None,
         ready: std.VecDeque.new(),
+        block: std.VecDeque.new(),
     }
 }
 
@@ -100,10 +112,24 @@ pub fn parse_pbf(bytes: [u8], options: Options) -> Document fails { Error } {
 
 priv fn PbfReader.pull(mut r: PbfReader) -> Step fails { Error } {
     while true {
-        if r.ready.pop_front() is .Some(step) {
-            return step
-        }
-        let more = try { PbfReader.blob(mut r)? } catch {
+        let more = try {
+            if r.bounds is .Some(b) {
+                r.bounds = .None
+                return .Bounds(b)
+            }
+            if r.ready.pop_front() is .Some(step) {
+                return step
+            }
+            if r.block.pop_front() is .Some(block) {
+                let open = block
+                if PbfReader.fill(mut r, mut open)? {
+                    r.block.push_back(open)
+                }
+                true
+            } else {
+                PbfReader.blob(mut r)?
+            }
+        } catch {
             proto.Error { at, fault } => fail pbf_bad(.Syntax, 0, "broken message: $fault at byte $at of it"),
             e => fail e
         }
@@ -124,7 +150,7 @@ priv fn pbf_options() -> proto.Options {
     proto.Options { max_message_bytes: PBF_BLOB_MAX }
 }
 
-/// Reads the next blob into `ready`. False if it is not all here yet.
+/// Reads the next blob. False if it is not all here yet.
 priv fn PbfReader.blob(mut r: PbfReader) -> bool fails { Error, proto.Error } {
     let data = r.input.view_of()
     let have = data.len - r.at
@@ -169,13 +195,17 @@ priv fn PbfReader.blob(mut r: PbfReader) -> bool fails { Error, proto.Error } {
     }
     let unpacked: Vec<u8> = []
     pbf_unpack(r.input.view_range(start, start + n), mut unpacked)?
+    r.unpacked += unpacked.len()
+    if r.unpacked / 4 > r.opts.max_bytes {
+        fail pbf_bad(.Limit, 0, "blocks unpack to more than four times max_bytes")
+    }
     if kind == "OSMHeader" {
         PbfReader.head(mut r, unpacked)?
     } else {
         if !r.header {
             fail pbf_bad(.Document, 0, "data before the OSMHeader block")
         }
-        PbfReader.block(mut r, unpacked)?
+        PbfReader.open(mut r, move unpacked)?
     }
     true
 }
@@ -244,10 +274,10 @@ priv fn PbfReader.head(mut r: PbfReader, data: [u8]) fails { Error, proto.Error 
             }
             // Only a hint of the file, so a broken one is passed over.
             if seen == 15 && pbf_within(side[0], 180) && pbf_within(side[1], 180) && pbf_within(side[2], 90) && pbf_within(side[3], 90) {
-                r.ready.push_back(.Bounds(Bounds {
+                r.bounds = .Some(Bounds {
                     min_lat: pbf_degrees(side[3]), min_lon: pbf_degrees(side[0]),
                     max_lat: pbf_degrees(side[2]), max_lon: pbf_degrees(side[1]),
-                }))
+                })
             }
         }
     }
@@ -263,19 +293,26 @@ priv fn pbf_degrees(nano: i64) -> f64 {
     nano.to_f64() / 1000000000.0
 }
 
-/// What all groups of one block share.
-priv struct Block {
+/// An unpacked block, what its groups share and how far it has been read.
+priv struct PbfBlock {
+    data: Vec<u8>
     strings: Vec<str>
-    granularity: i64 = 100
-    date_granularity: i64 = 1000
-    lat_offset: i64 = 0
-    lon_offset: i64 = 0
+    granularity: i64
+    date_granularity: i64
+    lat_offset: i64
+    lon_offset: i64
+    groups: proto.Reader
+    group: Option<proto.Reader>
+    dense: Option<Dense>
 }
 
-priv fn PbfReader.block(mut r: PbfReader, data: [u8]) fails { Error, proto.Error } {
+priv fn PbfReader.open(mut r: PbfReader, move data: Vec<u8>) fails { Error, proto.Error } {
     let fields = proto.Reader.new(data, pbf_options())?
-    let block = Block { strings: [] }
-    let groups: Vec<proto.Reader> = []
+    let strings: Vec<str> = []
+    let granularity: i64 = 100
+    let date_granularity: i64 = 1000
+    let lat_offset: i64 = 0
+    let lon_offset: i64 = 0
     while fields.next(data)? is .Some(f) {
         match f.number() {
             1 => {
@@ -285,33 +322,75 @@ priv fn PbfReader.block(mut r: PbfReader, data: [u8]) fails { Error, proto.Error
                         if table.bytes_view(data, g)?.len > r.opts.max_token_bytes {
                             fail pbf_bad(.Limit, 0, "string longer than max_token_bytes")
                         }
-                        block.strings.push(table.string(data, g)?)
+                        strings.push(table.string(data, g)?)
                     }
                 }
             },
-            2 => groups.push(fields.child(data, f)?),
-            17 => block.granularity = fields.int64(data, f)?,
-            18 => block.date_granularity = fields.int64(data, f)?,
-            19 => block.lat_offset = fields.int64(data, f)?,
-            20 => block.lon_offset = fields.int64(data, f)?,
+            17 => granularity = fields.int64(data, f)?,
+            18 => date_granularity = fields.int64(data, f)?,
+            19 => lat_offset = fields.int64(data, f)?,
+            20 => lon_offset = fields.int64(data, f)?,
             _ => {},
         }
     }
-    if block.granularity <= 0 || block.date_granularity <= 0 {
+    if granularity <= 0 || date_granularity <= 0 {
         fail pbf_bad(.BadValue, 0, "granularity is not positive")
     }
-    for i in 0..groups.len() {
-        let group = groups[i]
-        while group.next(data)? is .Some(f) {
-            match f.number() {
-                1 => PbfReader.node(mut r, block, data, group.child(data, f)?)?,
-                2 => PbfReader.dense(mut r, block, data, group.child(data, f)?)?,
-                3 => PbfReader.way(mut r, block, data, group.child(data, f)?)?,
-                4 => PbfReader.relation(mut r, block, data, group.child(data, f)?)?,
-                _ => {},
+    let groups = proto.Reader.new(data, pbf_options())?
+    r.block.push_back(PbfBlock {
+        data, strings, granularity, date_granularity, lat_offset, lon_offset,
+        groups, group: .None, dense: .None,
+    })
+}
+
+/// Decodes the next elements of the block into `ready`. False at its end.
+priv fn PbfReader.fill(mut r: PbfReader, mut block: PbfBlock) -> bool fails { Error, proto.Error } {
+    while true {
+        if std.mem.replace(mut block.dense, .None) is .Some(state) {
+            let dense = state
+            let n = std.num.min(dense.left, PBF_BATCH)
+            if n > 0 {
+                for _ in 0..n {
+                    r.ready.push_back(.Node(PbfReader.dense_node(mut r, block, mut dense)?))
+                }
+                block.dense = .Some(dense)
+                return true
+            }
+            if dense.pairs.next(block.data)? is .Some(_) {
+                fail pbf_bad(.Document, 0, "more dense tags than nodes")
             }
         }
+        if block.group is .Some(current) {
+            let group = current
+            let found = group.next(block.data)?
+            if found is .Some(f) {
+                block.group = .Some(group)
+                match f.number() {
+                    1 => r.ready.push_back(PbfReader.node(mut r, block, group.child(block.data, f)?)?),
+                    2 => block.dense = .Some(PbfReader.dense(r, block.data, group.child(block.data, f)?)?),
+                    3 => r.ready.push_back(PbfReader.way(mut r, block, group.child(block.data, f)?)?),
+                    4 => r.ready.push_back(PbfReader.relation(mut r, block, group.child(block.data, f)?)?),
+                    _ => {},
+                }
+                // Ways and relations are collected too: the block is not moved for each one.
+                if r.ready.len() >= PBF_BATCH {
+                    return true
+                }
+                continue
+            }
+            block.group = .None
+        }
+        let groups = block.groups
+        let found = groups.next(block.data)?
+        block.groups = groups
+        let .Some(f) = found else {
+            break
+        }
+        if f.number() == 2 {
+            block.group = .Some(groups.child(block.data, f)?)
+        }
     }
+    !r.ready.is_empty()
 }
 
 priv fn PbfReader.count(mut r: PbfReader, n: u64, id: i64) fails { Error } {
@@ -321,7 +400,7 @@ priv fn PbfReader.count(mut r: PbfReader, n: u64, id: i64) fails { Error } {
     r.elements += n
 }
 
-priv fn PbfReader.string(mut r: PbfReader, block: Block, index: u64, id: i64) -> str fails { Error } {
+priv fn PbfReader.string(mut r: PbfReader, block: PbfBlock, index: u64, id: i64) -> str fails { Error } {
     if index >= block.strings.len() {
         fail pbf_bad(.BadValue, id, "string index outside the table")
     }
@@ -333,7 +412,7 @@ priv fn PbfReader.string(mut r: PbfReader, block: Block, index: u64, id: i64) ->
     s
 }
 
-priv fn PbfReader.tags(mut r: PbfReader, block: Block, keys: [u32], values: [u32], id: i64) -> Vec<Tag> fails { Error } {
+priv fn PbfReader.tags(mut r: PbfReader, block: PbfBlock, keys: [u32], values: [u32], id: i64) -> Vec<Tag> fails { Error } {
     if keys.len != values.len {
         fail pbf_bad(.Document, id, "keys and values differ in number")
     }
@@ -399,7 +478,8 @@ priv fn pbf_pad(mut out: str, n: i64, width: i64) {
 }
 
 /// The info of one element and whether it is visible.
-priv fn pbf_info(block: Block, data: [u8], message: proto.Reader) -> (Info, bool) fails { proto.Error } {
+priv fn pbf_info(block: PbfBlock, message: proto.Reader) -> (Info, bool) fails { proto.Error } {
+    let data = block.data.view_of()
     let fields = message
     let info = Info {}
     let visible = true
@@ -426,7 +506,8 @@ priv fn pbf_coordinate(offset: i64, granularity: i64, value: i64, limit: i64, id
     pbf_degrees(nano)
 }
 
-priv fn PbfReader.node(mut r: PbfReader, block: Block, data: [u8], message: proto.Reader) fails { Error, proto.Error } {
+priv fn PbfReader.node(mut r: PbfReader, block: PbfBlock, message: proto.Reader) -> Step fails { Error, proto.Error } {
+    let data = block.data.view_of()
     let fields = message
     let id: Option<i64> = .None
     let lat: Option<i64> = .None
@@ -438,10 +519,16 @@ priv fn PbfReader.node(mut r: PbfReader, block: Block, data: [u8], message: prot
     while fields.next(data)? is .Some(f) {
         match f.number() {
             1 => id = .Some(fields.sint64(data, f)?),
-            2 => fields.read_repeated_uint32(data, f, mut keys)?,
-            3 => fields.read_repeated_uint32(data, f, mut values)?,
+            2 => {
+                r.room_tags(f, data, keys.len())?
+                fields.read_repeated_uint32(data, f, mut keys)?
+            },
+            3 => {
+                r.room_tags(f, data, values.len())?
+                fields.read_repeated_uint32(data, f, mut values)?
+            },
             4 => {
-                let (i, v) = pbf_info(block, data, fields.child(data, f)?)?
+                let (i, v) = pbf_info(block, fields.child(data, f)?)?
                 info = i.clone()
                 visible = v
             },
@@ -464,117 +551,228 @@ priv fn PbfReader.node(mut r: PbfReader, block: Block, data: [u8], message: prot
     }
     r.count(1, id)?
     node.tags = r.tags(block, keys, values, id)?
-    r.ready.push_back(.Node(node))
+    .Node(node)
 }
 
-/// The columns of `DenseInfo`. Each is empty or has one entry for every node.
-priv struct DenseInfo {
-    version: Vec<i32> = []
-    timestamp: Vec<i64> = []
-    changeset: Vec<i64> = []
-    visible: Vec<bool> = []
+/// One repeated number field of a message, read one value at a time, however it is split up.
+priv struct Column {
+    rest: proto.Reader
+    field: u32
+    at: u64 = 0
+    end: u64 = 0
 }
 
-priv fn PbfReader.dense(mut r: PbfReader, block: Block, data: [u8], message: proto.Reader) fails { Error, proto.Error } {
-    let fields = message
-    let ids: Vec<i64> = []
-    let lats: Vec<i64> = []
-    let lons: Vec<i64> = []
-    let pairs: Vec<i32> = []
-    let meta = DenseInfo {}
-    while fields.next(data)? is .Some(f) {
-        match f.number() {
-            1 => fields.read_repeated_sint64(data, f, mut ids)?,
-            5 => {
-                let info = fields.child(data, f)?
-                while info.next(data)? is .Some(g) {
-                    match g.number() {
-                        1 => info.read_repeated_int32(data, g, mut meta.version)?,
-                        2 => info.read_repeated_sint64(data, g, mut meta.timestamp)?,
-                        3 => info.read_repeated_sint64(data, g, mut meta.changeset)?,
-                        6 => info.read_repeated_bool(data, g, mut meta.visible)?,
-                        _ => {},
-                    }
-                }
-            },
-            8 => fields.read_repeated_sint64(data, f, mut lats)?,
-            9 => fields.read_repeated_sint64(data, f, mut lons)?,
-            10 => fields.read_repeated_int32(data, f, mut pairs)?,
-            _ => {},
+@inline(always)
+priv fn Column.next(mut c: Column, data: [u8]) -> Option<u64> fails { Error, proto.Error } {
+    if c.at < c.end && data[c.at] < 128 {
+        c.at += 1
+        return .Some(data[c.at - 1].to_u64())
+    }
+    Column.next_slow(mut c, data)?
+}
+
+/// `next` for a number of several bytes, or the next part of the column.
+priv fn Column.next_slow(mut c: Column, data: [u8]) -> Option<u64> fails { Error, proto.Error } {
+    while c.at >= c.end {
+        let fields = c.rest
+        let found = fields.next(data)?
+        c.rest = fields
+        let .Some(f) = found else {
+            return .None
+        }
+        if f.number() == c.field {
+            if f.wire() == .Varint {
+                return .Some(fields.uint64(data, f)?)
+            }
+            c.at = f.end() - fields.bytes_view(data, f)?.len
+            c.end = f.end()
         }
     }
-    let n = ids.len()
-    if lats.len() != n || lons.len() != n || !pbf_column(meta.version.len(), n) || !pbf_column(meta.timestamp.len(), n)
-        || !pbf_column(meta.changeset.len(), n) || !pbf_column(meta.visible.len(), n) {
+    match bind.read_uleb128(data[0..c.end], c.at) {
+        .Ok { value, next } => {
+            c.at = next
+            .Some(value)
+        },
+        .Overflow => fail pbf_bad(.Syntax, 0, "number too long"),
+        .Truncated => fail pbf_bad(.Syntax, 0, "number cut short"),
+    }
+}
+
+/// The number of values, counted without decoding them.
+priv fn Column.count(c: Column, data: [u8]) -> u64 fails { Error, proto.Error } {
+    let fields = c.rest
+    let n: u64 = 0
+    while fields.next(data)? is .Some(f) {
+        if f.number() == c.field {
+            if f.wire() != .Varint {
+                let bytes = fields.bytes_view(data, f)?
+                if bytes.len > 0 && bytes[bytes.len - 1] >= 128 {
+                    fail pbf_bad(.Syntax, 0, "number cut short")
+                }
+            }
+            n += pbf_values(f, data)
+        }
+    }
+    n
+}
+
+/// The next value of a column that was counted before, as a signed difference.
+priv fn Column.delta(mut c: Column, data: [u8]) -> i64 fails { Error, proto.Error } {
+    let v = c.next(data)? ?? 0
+    (v >> 1).cast_signed() ^ (0 - (v & 1).cast_signed())
+}
+
+/// Where the reading of a group of dense nodes stands. A column that is not there is empty.
+priv struct Dense {
+    ids: Column
+    lats: Column
+    lons: Column
+    pairs: Column
+    version: Column
+    timestamp: Column
+    changeset: Column
+    visible: Column
+    left: u64
+    has_pairs: bool
+    has_version: bool
+    has_timestamp: bool
+    has_changeset: bool
+    has_visible: bool
+    id: i64 = 0
+    lat: i64 = 0
+    lon: i64 = 0
+    time: i64 = 0
+    set: i64 = 0
+}
+
+/// Counts the columns of a group and checks them against each other and `max_elements`.
+priv fn PbfReader.dense(r: PbfReader, data: [u8], message: proto.Reader) -> Dense fails { Error, proto.Error } {
+    let fields = message
+    let info = message
+    let has_info = false
+    while fields.next(data)? is .Some(f) {
+        if f.number() == 5 {
+            info = fields.child(data, f)?
+            has_info = true
+        }
+    }
+    // Without `DenseInfo`, its columns look for a field that no message has.
+    let meta: u32 = if has_info { 1 } else { 0 }
+    let ids = Column { rest: message, field: 1 }
+    let lats = Column { rest: message, field: 8 }
+    let lons = Column { rest: message, field: 9 }
+    let pairs = Column { rest: message, field: 10 }
+    let version = Column { rest: info, field: meta }
+    let timestamp = Column { rest: info, field: 2 * meta }
+    let changeset = Column { rest: info, field: 3 * meta }
+    let visible = Column { rest: info, field: 6 * meta }
+    let n = ids.count(data)?
+    if n > r.opts.max_elements - r.elements {
+        fail pbf_bad(.Limit, 0, "more than max_elements elements")
+    }
+    let versions = version.count(data)?
+    let timestamps = timestamp.count(data)?
+    let changesets = changeset.count(data)?
+    let visibles = visible.count(data)?
+    if lats.count(data)? != n || lons.count(data)? != n || !pbf_column(versions, n) || !pbf_column(timestamps, n)
+        || !pbf_column(changesets, n) || !pbf_column(visibles, n) {
         fail pbf_bad(.Document, 0, "dense node columns differ in length")
     }
+    let has_pairs = pairs.count(data)? > 0
+    Dense {
+        ids, lats, lons, pairs, version, timestamp, changeset, visible, left: n, has_pairs,
+        has_version: versions > 0, has_timestamp: timestamps > 0, has_changeset: changesets > 0,
+        has_visible: visibles > 0,
+    }
+}
+
+priv fn PbfReader.dense_node(mut r: PbfReader, block: PbfBlock, mut d: Dense) -> Node fails { Error, proto.Error } {
+    let data = block.data.view_of()
+    d.left -= 1
     // Every column but `version` and `visible` holds differences. They wrap rather than trap.
-    let id: i64 = 0
-    let lat: i64 = 0
-    let lon: i64 = 0
-    let timestamp: i64 = 0
-    let changeset: i64 = 0
-    let at: u64 = 0
-    for i in 0..n {
-        id = id.wrapping_add(ids[i])
-        lat = lat.wrapping_add(lats[i])
-        lon = lon.wrapping_add(lons[i])
-        let info = Info {}
-        if !meta.version.is_empty() {
-            info.version = std.num.max(meta.version[i].to_i64(), 0)
-        }
-        if !meta.timestamp.is_empty() {
-            timestamp = timestamp.wrapping_add(meta.timestamp[i])
-            info.timestamp = pbf_time(timestamp, block.date_granularity)
-        }
-        if !meta.changeset.is_empty() {
-            changeset = changeset.wrapping_add(meta.changeset[i])
-            info.changeset = changeset
-        }
-        let node = Node { id, lat: 0.0, lon: 0.0, deleted: !meta.visible.is_empty() && !meta.visible[i], info }
-        if !node.deleted {
-            node.lat = pbf_coordinate(block.lat_offset, block.granularity, lat, 90, id)?
-            node.lon = pbf_coordinate(block.lon_offset, block.granularity, lon, 180, id)?
-        }
-        r.count(1, id)?
-        // `key value key value 0` for each node; nothing at all if no node has tags.
-        if !pairs.is_empty() {
-            while true {
-                if at >= pairs.len() {
-                    fail pbf_bad(.Document, id, "dense tags end early")
-                }
-                let key = pairs[at]
-                at += 1
-                if key == 0 {
-                    break
-                }
-                if at >= pairs.len() {
-                    fail pbf_bad(.Document, id, "dense tags end early")
-                }
-                if node.tags.len() >= r.opts.max_tags {
-                    fail pbf_bad(.Limit, id, "more than max_tags tags")
-                }
-                r.count(1, id)?
-                // A negative index turns into a huge one.
-                node.tags.push(Tag {
-                    key: r.string(block, key.to_u64(), id)?,
-                    value: r.string(block, pairs[at].to_u64(), id)?,
-                })
-                at += 1
+    d.id = d.id.wrapping_add(d.ids.delta(data)?)
+    d.lat = d.lat.wrapping_add(d.lats.delta(data)?)
+    d.lon = d.lon.wrapping_add(d.lons.delta(data)?)
+    let id = d.id
+    let info = Info {}
+    if d.has_version {
+        let v = d.version.next(data)? ?? 0
+        info.version = std.num.max(v.cast_signed().to_i32().to_i64(), 0)
+    }
+    if d.has_timestamp {
+        d.time = d.time.wrapping_add(d.timestamp.delta(data)?)
+        info.timestamp = pbf_time(d.time, block.date_granularity)
+    }
+    if d.has_changeset {
+        d.set = d.set.wrapping_add(d.changeset.delta(data)?)
+        info.changeset = d.set
+    }
+    let deleted = d.has_visible && (d.visible.next(data)? ?? 1) == 0
+    let node = Node { id, lat: 0.0, lon: 0.0, deleted, info }
+    if !node.deleted {
+        node.lat = pbf_coordinate(block.lat_offset, block.granularity, d.lat, 90, id)?
+        node.lon = pbf_coordinate(block.lon_offset, block.granularity, d.lon, 180, id)?
+    }
+    r.count(1, id)?
+    // `key value key value 0` for each node; nothing at all if no node has tags.
+    if d.has_pairs {
+        while true {
+            let .Some(key) = d.pairs.next(data)? else {
+                fail pbf_bad(.Document, id, "dense tags end early")
             }
+            if key == 0 {
+                break
+            }
+            let .Some(value) = d.pairs.next(data)? else {
+                fail pbf_bad(.Document, id, "dense tags end early")
+            }
+            if node.tags.len() >= r.opts.max_tags {
+                fail pbf_bad(.Limit, id, "more than max_tags tags")
+            }
+            r.count(1, id)?
+            // A negative index is a huge one.
+            node.tags.push(Tag { key: r.string(block, key, id)?, value: r.string(block, value, id)? })
         }
-        r.ready.push_back(.Node(node))
     }
-    if at != pairs.len() {
-        fail pbf_bad(.Document, 0, "more dense tags than nodes")
-    }
+    node
 }
 
 priv fn pbf_column(len: u64, n: u64) -> bool {
     len == 0 || len == n
 }
 
-priv fn PbfReader.way(mut r: PbfReader, block: Block, data: [u8], message: proto.Reader) fails { Error, proto.Error } {
+/// How many values a repeated number field adds, counted before they are decoded.
+priv fn pbf_values(f: proto.Field, data: [u8]) -> u64 {
+    if f.wire() == .Varint {
+        return 1
+    }
+    let n: u64 = 0
+    for b in f.payload(data) {
+        if b < 128 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn PbfReader.room_tags(r: PbfReader, f: proto.Field, data: [u8], have: u64) fails { Error } {
+    if have + pbf_values(f, data) > r.opts.max_tags {
+        fail pbf_bad(.Limit, 0, "more than max_tags tags")
+    }
+}
+
+priv fn PbfReader.room_list(r: PbfReader, f: proto.Field, data: [u8], have: u64) fails { Error } {
+    let n = have + pbf_values(f, data)
+    if n > r.opts.max_elements - r.elements {
+        fail pbf_bad(.Limit, 0, "more than max_elements elements")
+    }
+    if n > PBF_LIST_MAX {
+        fail pbf_bad(.Limit, 0, "a way or relation with more than 1048576 entries")
+    }
+}
+
+priv fn PbfReader.way(mut r: PbfReader, block: PbfBlock, message: proto.Reader) -> Step fails { Error, proto.Error } {
+    let data = block.data.view_of()
     let fields = message
     let id: Option<i64> = .None
     let keys: Vec<u32> = []
@@ -585,14 +783,23 @@ priv fn PbfReader.way(mut r: PbfReader, block: Block, data: [u8], message: proto
     while fields.next(data)? is .Some(f) {
         match f.number() {
             1 => id = .Some(fields.int64(data, f)?),
-            2 => fields.read_repeated_uint32(data, f, mut keys)?,
-            3 => fields.read_repeated_uint32(data, f, mut values)?,
+            2 => {
+                r.room_tags(f, data, keys.len())?
+                fields.read_repeated_uint32(data, f, mut keys)?
+            },
+            3 => {
+                r.room_tags(f, data, values.len())?
+                fields.read_repeated_uint32(data, f, mut values)?
+            },
             4 => {
-                let (i, v) = pbf_info(block, data, fields.child(data, f)?)?
+                let (i, v) = pbf_info(block, fields.child(data, f)?)?
                 info = i.clone()
                 visible = v
             },
-            8 => fields.read_repeated_sint64(data, f, mut refs)?,
+            8 => {
+                r.room_list(f, data, refs.len())?
+                fields.read_repeated_sint64(data, f, mut refs)?
+            },
             _ => {},
         }
     }
@@ -607,10 +814,11 @@ priv fn PbfReader.way(mut r: PbfReader, block: Block, data: [u8], message: proto
     r.count(1, id)?
     r.count(refs.len(), id)?
     let tags = r.tags(block, keys, values, id)?
-    r.ready.push_back(.Way(Way { id, refs, deleted: !visible, tags, info }))
+    .Way(Way { id, refs, deleted: !visible, tags, info })
 }
 
-priv fn PbfReader.relation(mut r: PbfReader, block: Block, data: [u8], message: proto.Reader) fails { Error, proto.Error } {
+priv fn PbfReader.relation(mut r: PbfReader, block: PbfBlock, message: proto.Reader) -> Step fails { Error, proto.Error } {
+    let data = block.data.view_of()
     let fields = message
     let id: Option<i64> = .None
     let keys: Vec<u32> = []
@@ -623,16 +831,31 @@ priv fn PbfReader.relation(mut r: PbfReader, block: Block, data: [u8], message: 
     while fields.next(data)? is .Some(f) {
         match f.number() {
             1 => id = .Some(fields.int64(data, f)?),
-            2 => fields.read_repeated_uint32(data, f, mut keys)?,
-            3 => fields.read_repeated_uint32(data, f, mut values)?,
+            2 => {
+                r.room_tags(f, data, keys.len())?
+                fields.read_repeated_uint32(data, f, mut keys)?
+            },
+            3 => {
+                r.room_tags(f, data, values.len())?
+                fields.read_repeated_uint32(data, f, mut values)?
+            },
             4 => {
-                let (i, v) = pbf_info(block, data, fields.child(data, f)?)?
+                let (i, v) = pbf_info(block, fields.child(data, f)?)?
                 info = i.clone()
                 visible = v
             },
-            8 => fields.read_repeated_int32(data, f, mut roles)?,
-            9 => fields.read_repeated_sint64(data, f, mut ids)?,
-            10 => fields.read_repeated_int32(data, f, mut kinds)?,
+            8 => {
+                r.room_list(f, data, roles.len())?
+                fields.read_repeated_int32(data, f, mut roles)?
+            },
+            9 => {
+                r.room_list(f, data, ids.len())?
+                fields.read_repeated_sint64(data, f, mut ids)?
+            },
+            10 => {
+                r.room_list(f, data, kinds.len())?
+                fields.read_repeated_int32(data, f, mut kinds)?
+            },
             _ => {},
         }
     }
@@ -652,7 +875,7 @@ priv fn PbfReader.relation(mut r: PbfReader, block: Block, data: [u8], message: 
         members.push(Member { role: r.string(block, roles[i].to_u64(), id)?, kind, id: member })
     }
     let tags = r.tags(block, keys, values, id)?
-    r.ready.push_back(.Relation(Relation { id, members, deleted: !visible, tags, info }))
+    .Relation(Relation { id, members, deleted: !visible, tags, info })
 }
 
 priv fn pbf_bad(kind: ErrorKind, id: i64, what: str) -> Error {
