@@ -28,7 +28,7 @@ test "speed limits, widths and arrows are read, nonsense is not" {
     let speeds: [(str, f64); 14] = [
         ("50", 50.0 / 3.6), ("30 mph", 13.4112), ("30mph", 13.4112), ("walk", 7.0 / 3.6), ("none", 130.0 / 3.6),
         ("DE:urban", 50.0 / 3.6), ("DE:rural", 100.0 / 3.6), ("FR:rural", 80.0 / 3.6), ("GB:nsl_dual", 31.2928),
-        ("DE:zone:30", 30.0 / 3.6), ("DE:zone30", 30.0 / 3.6), ("NL:motorway", 100.0 / 3.6), ("RO:urban", 50.0 / 3.6), ("20 km/h", 20.0 / 3.6),
+        ("DE:zone:30", 30.0 / 3.6), ("DE:zone30", 30.0 / 3.6), ("NL:motorway", 130.0 / 3.6), ("RO:urban", 50.0 / 3.6), ("20 km/h", 20.0 / 3.6),
     ]
     for s in speeds {
         if !close_to(speed_value(s.0) ?? 0.0, s.1) {
@@ -142,6 +142,58 @@ test "one call gives the roads and what stands along them" {
     assert out.restrictions == [Restriction { id: 20, only: true, from: 10, to: 12, via_node: .Some(2), via_way: .None }]
     // Reading counts first, then repeated nodes, then the tags of the roads.
     assert skips(out.skipped) == "crossing without markings=1;parking along a road=1;highway:footway=1;service:driveway=1;road closed to cars=1;road drawn as an area=1;building without a closed outline=1;restriction with a condition or for other vehicles=1;building made of several outlines=1;node given twice=1;unreadable tag:maxspeed=1;"
+}
+
+/// Restrictions read from one relation with `tags` besides its type.
+priv fn restrictions_of(tags: str) -> u64 fails { Error } {
+    let file = "<osm><relation id=\"1\"><member type=\"way\" ref=\"2\" role=\"from\"/><member type=\"node\" ref=\"3\" role=\"via\"/><member type=\"way\" ref=\"4\" role=\"to\"/><tag k=\"type\" v=\"restriction\"/>"
+    for t in tags.split(" ") {
+        let parts = t.split("=")
+        file.push("<tag k=\"${parts[0]}\" v=\"${parts[1]}\"/>")
+    }
+    file.push("</relation></osm>")
+    read_roads(file, RoadOptions {})?.restrictions.len()
+}
+
+test "which restrictions bind cars" {
+    for key in ["restriction", "restriction:motorcar", "restriction:motor_vehicle", "restriction:vehicle"] {
+        assert restrictions_of("$key=no_left_turn")? == 1
+    }
+    assert restrictions_of("restriction:hgv=no_left_turn")? == 0
+    for who in ["motorcar", "bus;motorcar", "motor_vehicle", "vehicle;bicycle", "bus; motorcar"] {
+        let file = "restriction=no_left_turn except=${who.replace(" ", "")}"
+        if restrictions_of(file)? != 0 {
+            std.test.fail_msg(who)
+        }
+    }
+    assert restrictions_of("restriction=no_left_turn except=bicycle;bus")? == 1
+}
+
+test "implied and car-specific oneway" {
+    assert road_of("highway=motorway", false)?.0.oneway && road_of("highway=tertiary junction=roundabout", false)?.0.oneway
+    assert !road_of("highway=motorway_link", false)?.0.oneway
+    for key in ["oneway:motorcar", "oneway:motor_vehicle", "oneway:vehicle"] {
+        assert road_of("highway=primary $key=yes", false)?.0.oneway
+        assert !road_of("highway=primary oneway=yes $key=no", false)?.0.oneway
+        assert road_of("highway=primary oneway=yes $key=-1", false)?.0.reversed
+    }
+    assert !road_of("highway=primary oneway:vehicle=yes oneway:motorcar=no", false)?.0.oneway
+    assert road_of("highway=primary oneway:bicycle=yes", false)?.0.oneway == false
+}
+
+test "implicit limits of countries" {
+    let known: [(str, f64); 12] = [
+        ("CH:rural", 80.0), ("DK:rural", 80.0), ("NO:rural", 80.0), ("SE:rural", 70.0), ("RU:urban", 60.0), ("IT:trunk", 110.0),
+        ("ES:rural", 90.0), ("NL:motorway", 130.0), ("NL:living_street", 15.0), ("AT:motorway", 130.0), ("BE-VLG:rural", 70.0), ("BE-BRU:urban", 30.0),
+    ]
+    for s in known {
+        if !close_to(speed_value(s.0) ?? 0.0, s.1 / 3.6) {
+            std.test.fail_msg("${s.0}: ${speed_value(s.0) ?? 0.0}")
+        }
+    }
+    for unknown in ["XX:urban", "BE:rural", "NO:motorway", "DK:trunk", "GB:urban", "CH:living_street", "DE:school"] {
+        assert speed_value(unknown).is_none()
+    }
 }
 
 /// The kind and id `read_roads` fails with, or "read".

@@ -294,13 +294,17 @@ priv fn read_restriction(id: i64, tags: Vec<Tag>, members: Vec<Member>, mut out:
     if (value_of(tags, "type") ?? "") != "restriction" {
         return
     }
-    let kind = value_of(tags, "restriction") ?? (value_of(tags, "restriction:motorcar") ?? "")
+    let kind = value_of(tags, "restriction") ?? (value_of(tags, "restriction:motorcar")
+        ?? (value_of(tags, "restriction:motor_vehicle") ?? (value_of(tags, "restriction:vehicle") ?? "")))
     if kind == "" {
         count(mut out.skipped, "restriction with a condition or for other vehicles")
         return
     }
-    if (value_of(tags, "except") ?? "").contains("motorcar") {
-        return
+    for who in (value_of(tags, "except") ?? "").split(";") {
+        let w = who.trim()
+        if w == "motorcar" || w == "motor_vehicle" || w == "vehicle" {
+            return
+        }
     }
     let only = kind.starts_with("only_")
     let from: Vec<i64> = []
@@ -413,22 +417,60 @@ priv fn speed_value(v: str) -> Option<f64> {
     if leading_number(digits) is .Some(n) {
         return if n.1 == "" && n.0 >= 5.0 && n.0 <= 130.0 { .Some(n.0 * kmh) } else { .None }
     }
-    let speed: f64 = if country == "GB" || country == "UK" {
-        if place == "nsl_single" { 60.0 * 1.609344 } else if place == "nsl_dual" || place == "motorway" { 70.0 * 1.609344 } else if place == "nsl_restricted" || place == "urban" { 30.0 * 1.609344 } else { return .None }
-    } else if place == "urban" {
-        50.0
-    } else if place == "rural" {
-        if country == "DE" || country == "AT" { 100.0 } else if country == "FR" || country == "NL" || country == "ES" { 80.0 } else { 90.0 }
-    } else if place == "trunk" {
-        100.0
-    } else if place == "motorway" {
-        if country == "NL" { 100.0 } else if country == "BE" || country == "ES" || country == "CH" { 120.0 } else { 130.0 }
-    } else if place == "living_street" {
-        if country == "DE" { 7.0 } else { 20.0 }
-    } else {
+    if country == "GB" || country == "UK" {
+        let mph: f64 = if place == "nsl_single" { 60.0 } else if place == "nsl_dual" || place == "motorway" { 70.0 } else if place == "nsl_restricted" { 30.0 } else { return .None }
+        return .Some(mph * 0.44704)
+    }
+    let .Some(row) = country_limits(country) else {
+        return .None
+    }
+    let speed: f64 = if place == "urban" { row.0 } else if place == "rural" { row.1 } else if place == "trunk" { row.2 } else if place == "motorway" { row.3 } else if place == "living_street" { row.4 } else { 0.0 }
+    if speed == 0.0 {
         return .None
     }
     .Some(speed * kmh)
+}
+
+/// Implicit limits in km/h: urban, rural, trunk, motorway, living street; 0 where the wiki gives
+/// none. From the OpenStreetMap wiki, `Key:maxspeed` (NL: `Default speed limits`), read
+/// 2026-12-27. `DE:motorway` has no limit and is read as `maxspeed=none` is.
+priv fn country_limits(country: str) -> Option<(f64, f64, f64, f64, f64)> {
+    let row: (f64, f64, f64, f64, f64) = match country {
+        "AR" => (40.0, 110.0, 0.0, 130.0, 0.0),
+        "AT" => (50.0, 100.0, 100.0, 130.0, 7.0),
+        "BE" => (0.0, 0.0, 120.0, 120.0, 20.0),
+        "BE-BRU" => (30.0, 70.0, 0.0, 0.0, 0.0),
+        "BE-VLG" => (50.0, 70.0, 0.0, 0.0, 0.0),
+        "BE-WAL" => (50.0, 90.0, 0.0, 0.0, 0.0),
+        "BG" => (50.0, 90.0, 120.0, 140.0, 20.0),
+        "BY" => (60.0, 90.0, 0.0, 110.0, 20.0),
+        "CH" => (50.0, 80.0, 100.0, 120.0, 0.0),
+        "CZ" => (50.0, 90.0, 110.0, 130.0, 20.0),
+        "DE" => (50.0, 100.0, 0.0, 130.0, 7.0),
+        "DK" => (50.0, 80.0, 0.0, 130.0, 0.0),
+        "EE" => (50.0, 90.0, 0.0, 0.0, 0.0),
+        "ES" => (50.0, 90.0, 90.0, 120.0, 20.0),
+        "FI" => (50.0, 80.0, 0.0, 0.0, 0.0),
+        "FR" => (50.0, 80.0, 0.0, 130.0, 0.0),
+        "GR" => (50.0, 90.0, 110.0, 130.0, 20.0),
+        "HU" => (50.0, 90.0, 110.0, 130.0, 20.0),
+        "IT" => (50.0, 90.0, 110.0, 130.0, 0.0),
+        "LT" => (50.0, 90.0, 0.0, 0.0, 0.0),
+        "NL" => (50.0, 80.0, 100.0, 130.0, 15.0),
+        "NO" => (50.0, 80.0, 0.0, 0.0, 0.0),
+        "PT" => (50.0, 90.0, 100.0, 120.0, 0.0),
+        "RO" => (50.0, 90.0, 100.0, 130.0, 0.0),
+        "RS" => (50.0, 80.0, 100.0, 130.0, 10.0),
+        "RU" => (60.0, 90.0, 0.0, 110.0, 20.0),
+        "SE" => (50.0, 70.0, 0.0, 0.0, 0.0),
+        "SI" => (50.0, 90.0, 110.0, 130.0, 0.0),
+        "SK" => (50.0, 90.0, 90.0, 130.0, 20.0),
+        "TR" => (50.0, 90.0, 110.0, 0.0, 20.0),
+        "UA" => (50.0, 90.0, 110.0, 130.0, 20.0),
+        "ZA" => (60.0, 100.0, 0.0, 120.0, 0.0),
+        _ => return .None,
+    }
+    .Some(row)
 }
 
 /// Counts a tag whose value makes no sense.
@@ -573,7 +615,9 @@ priv fn read_sides(tags: Vec<Tag>, two_way: bool, reversed: bool, left_hand: boo
 priv fn read_road(w: Way, class: u64, row: RoadClass, left_hand: bool, mut skipped: Vec<Skipped>) -> Road {
     let junction = value_of(w.tags, "junction") ?? ""
     let ring = junction == "roundabout" || junction == "circular"
-    let oneway = value_of(w.tags, "oneway") ?? (if ring || row.name == "motorway" || row.name == "motorway_link" { "yes" } else { "no" })
+    // The key that names cars most closely wins.
+    let oneway = value_of(w.tags, "oneway:motorcar") ?? (value_of(w.tags, "oneway:motor_vehicle") ?? (value_of(w.tags, "oneway:vehicle")
+        ?? (value_of(w.tags, "oneway") ?? (if ring || row.name == "motorway" { "yes" } else { "no" }))))
     let reversed = oneway == "-1" || oneway == "reverse"
     let one = reversed || oneway == "yes" || oneway == "true" || oneway == "1"
     if !one && oneway != "no" && oneway != "false" && oneway != "0" {
