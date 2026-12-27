@@ -4,7 +4,6 @@ Package {
     name: "osm_xml"
     version: "0.2.0"
     caps: []
-    test_caps: [.Scheduler]
     deps: [Dep { name: "xml", source: .Blood }, Dep { name: "proto", source: .Blood }]
     test_deps: [Dep { name: "verify", source: .Blood }]
 }

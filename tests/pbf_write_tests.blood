@@ -126,13 +126,3 @@ test "refuses what the format cannot hold" {
     assert pbf_write_refused(Document { ways: [Way { id: 1, refs: [], info: Info { version: -1 } }] })
     assert pbf_write_refused(Document { relations: [Relation { id: 1, members: [Member { role: "", kind: .Other, id: 2 }] }] })
 }
-
-test "a fault is the same on many cores" {
-    let doc = Document {}
-    for i in 0..30_000i64 {
-        doc.nodes.push(Node { id: i, lat: if i == 9_000 || i == 20_000 { 91.0 } else { 1.0 }, lon: 2.0 })
-    }
-    let many = provide { std.tasks.PoolTasks } { try write_pbf_parallel(doc) }
-    assert many is .Err(e) && e.id == 9_000
-    assert many == try write_pbf(doc)
-}

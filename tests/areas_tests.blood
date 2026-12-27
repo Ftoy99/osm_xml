@@ -283,7 +283,8 @@ test "the short way for simple rings gives what the long way gives" (seed: u64) 
         let index = doc.index()
         if simple_ring(doc, index, refs) is .Some(ring) {
             taken += 1
-            match try assemble(doc, index, [0], [false]) {
+            let spare: u64 = 1000
+            match try assemble(doc, index, [0], [false], mut spare) {
                 .Ok(long) => {
                     assert long.len() == 1 && long[0].holes.len() == 0
                     assert long[0].outer == ring
@@ -293,23 +294,6 @@ test "the short way for simple rings gives what the long way gives" (seed: u64) 
         }
     }
     assert taken > 20
-}
-
-test "areas are the same on many cores" {
-    let doc = nested_doc()
-    // More of them than one core takes at a time, some broken.
-    for i in 0..1000i64 {
-        let id = 1_000_000 + 10 * i
-        for k in 0..4i64 {
-            let north: f64 = if k > 1 && (i % 9 != 0 || k != 2) { 0.001 } else { 0.0 }
-            let east: f64 = if k == 1 || k == 2 { 0.001 } else { 0.0 }
-            doc.nodes.push(Node { id: id + k, lat: 50.0 + north, lon: 0.01 * i.to_f64() + east })
-        }
-        doc.ways.push(Way { id, refs: [id, id + 1, id + 2, if i % 11 == 0 { 7 } else { id + 3 }, id], tags: [Tag { key: "building", value: "yes" }] })
-    }
-    let one = doc.areas()
-    assert one.areas.len() > 700 && one.problems.len() > 50
-    assert (provide { std.tasks.PoolTasks } { doc.areas_parallel() }) == one
 }
 
 test "two nodes at one spot count as one" {

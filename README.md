@@ -117,20 +117,14 @@ let buildings = doc.filter({ _, _, tags => osm_xml.value_of(tags, "building") is
 let bytes = osm_xml.write_pbf(buildings)?
 ```
 
-A large map on all cores. Your program provides them, so the package still needs no permission:
-
-```blood
-let doc = provide { std.tasks.PoolTasks } { osm_xml.parse_pbf_parallel(bytes, osm_xml.Options {})? }
-```
-
 ## What is in it
 
 | To | Use |
 |---|---|
-| **Read** | `parse` for `.osm`, `parse_pbf` for `.osm.pbf` (`parse_pbf_parallel` on all cores), `parse_json` for answers of Overpass and the OpenStreetMap API, `parse_opl`; `Reader` and `PbfReader` for one element at a time, from files you do not want in memory |
-| **Write** | `write` for `.osm`, `write_pbf` for `.osm.pbf` (`write_pbf_parallel` on all cores), `write_json`, `write_opl`, `to_geojson` and `Area.geojson` |
+| **Read** | `parse` for `.osm`, `parse_pbf` for `.osm.pbf`, `parse_json` for answers of Overpass and the OpenStreetMap API, `parse_opl`; `Reader` and `PbfReader` for one element at a time, from files you do not want in memory |
+| **Write** | `write` for `.osm`, `write_pbf` for `.osm.pbf`, `write_json`, `write_opl`, `to_geojson` and `Area.geojson` |
 | **Find** | `NameIndex` by name and address; `AreaIndex` for the areas a point is in; `places` with `PlaceIndex`; `select`, `value_of`, `index`; `address`, `building` |
-| **Measure** | `areas` (`areas_parallel` on all cores) with holes and islands: `square_metres`, `contains`, `center`; `coordinates`, `length_metres`, `bounding_box` |
+| **Measure** | `areas` with holes and islands: `square_metres`, `contains`, `center`; `coordinates`, `length_metres`, `bounding_box` |
 | **Drive** | `roads`: lanes, widths, speeds, turn arrows, bridges, sidewalks, cycleways, signals, signs, crossings, turn restrictions |
 | **Route** | `network` for cars, bikes or people on foot; `route_between`, `routes`, `table`, `reachable`, `nearest`; `directions`; `match_track` for a recorded GPS track; `stats`, `largest_part`, `bearing`, `graphml` |
 | **Visit** | `OpeningHours`: `state`, `next_change`, `with_place` for sunrise and sunset; `transit`: bus, tram and train lines with stops and shape |
@@ -155,18 +149,15 @@ All of Monaco, 45,011 map elements, on a Ryzen 9 7900 with one core. Best of ten
 | Network and a table of distances | **62 ms**, 24 MB | OSMnx 1,534 ms, 1,105 MB | **24×** |
 | Match a GPS track to the streets | **44 ms**, 24 MB | leuvenmapmatching 2,533 ms, 1,109 MB | **58×** |
 | Which places are open, and until when | 19 ms, 18 MB | opening-hours-py **6 ms**, 35 MB | 0.3× |
-| Roads with lanes, speeds and signs | **20 ms**, 18 MB | | |
-| Bus, tram and train lines | **17 ms**, 18 MB | | |
-| Search by name | **80 ms**, 19 MB | | |
-| Write and read as JSON | **86 ms**, 34 MB | | |
 
-On all 16 cores, with a larger map (Luxembourg, 4.3 million elements):
+Four more jobs, for which we had no Python tool that does the same:
 
-| Job | One core | All cores |
-|---|---|---|
-| `parse_pbf_parallel` | 1.02 s | **0.30 s** |
-| `areas_parallel` | 1.51 s | **0.26 s** |
-| `write_pbf_parallel` | 1.33 s | **0.31 s** |
+| Job | osm_xml |
+|---|---|
+| Roads with lanes, speeds and signs | 20 ms, 18 MB |
+| Bus, tram and train lines | 17 ms, 18 MB |
+| Search by name | 80 ms, 19 MB |
+| Write and read as JSON | 86 ms, 34 MB |
 
 **Is that fair?** `osmium` is C++ inside. It is slow when Python handles every element, and quicker when C++ does the work, as for areas and writing. The time for Python starts after its imports, ours with the program. For opening hours we read the whole map, while the Python program is handed only the places. The tools also differ in what they call a walking network: 4,329 junctions here, 3,094 in OSMnx, 3,656 in pyrosm.
 

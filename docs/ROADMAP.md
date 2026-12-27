@@ -10,6 +10,7 @@ No dates. What is there today is in the [README](../README.md). The names in bra
 ## Later
 
 **Files**
+- Read, write and build areas on all cores (osmium). It works, about four times as fast, but Blood then refuses the package in every project that does not grant it `.Scheduler`. So it needs a package of its own.
 - `.osm.pbf` blocks packed with lz4 or zstd, and way positions stored in the file (osmium).
 - Keep a map up to date from the minutely, hourly or daily change files, given their bytes (pyosmium, Osmosis).
 - Changeset files (osmium, paulmach/osm).
