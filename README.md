@@ -128,21 +128,6 @@ let buildings = doc.filter({ _, _, tags => osm_xml.value_of(tags, "building") is
 let bytes = osm_xml.write_pbf(buildings)?
 ```
 
-### Larger maps
-
-To protect your program from harmful files, a reader stops at 10 million elements (tags and node references count too) and 256 MiB. A city or a country can have more. Then you get an `Error` of kind `Limit`, and can allow more:
-
-```blood
-let doc = osm_xml.parse_pbf(bytes, osm_xml.Options { max_elements: 50_000_000 })?
-```
-
-| Map from Geofabrik, December 2026 | Elements | Reading it | Memory |
-|---|---|---|---|
-| Luxembourg, 48 MB | 14.5 million | 2 s | 0.8 GB |
-| Berlin, 101 MB | 32.5 million | 5 s | 1.8 GB |
-
-If you need only a part of a large map, `TagSieve` and `CutSieve` filter and cut it while reading. All railways of Berlin took 14 s and 175 MB that way, the file itself included.
-
 ## What is in it
 
 | To | Use |
