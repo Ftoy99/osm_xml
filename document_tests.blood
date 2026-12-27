@@ -34,6 +34,20 @@ test "tags and picking" {
     assert none.nodes.is_empty() && none.ways.is_empty() && none.relations.is_empty()
 }
 
+test "lengths are within 0.6 % of the distance on the WGS84 ellipsoid" {
+    // Latitude and longitude of both ends, and the known length in metres.
+    let known: [(f64, f64, f64, f64, f64); 4] = [
+        // A degree of latitude at the equator and at the pole, a degree of the equator, and
+        // from the equator to the pole.
+        (0.0, 0.0, 1.0, 0.0, 110574.389), (89.0, 0.0, 90.0, 0.0, 111693.865),
+        (0.0, 0.0, 0.0, 1.0, 111319.491), (0.0, 0.0, 90.0, 0.0, 10001965.729),
+    ]
+    for k in known {
+        let got = length_metres([LatLon { lat: k.0, lon: k.1 }, LatLon { lat: k.2, lon: k.3 }])
+        assert std.f64.abs(got - k.4) <= 0.006 * k.4
+    }
+}
+
 test "coordinates, closed ways, length and box" {
     let doc = Document {
         nodes: [place(1, 0.0, 0.0), place(2, 0.0, 1.0), place(3, 1.0, 1.0), Node { id: 4, lat: 0.0, lon: 0.0, deleted: true }],
