@@ -14,6 +14,8 @@ blood pkg add github:Ftoy99/osm_xml@v0.1.0
 
 Needs Blood 0.0.25.
 
+Why not just `osm`? That name is left free in case Blood gets an official package for it. This one is made by the community and does more than XML, despite its name.
+
 ## Use
 
 ```blood
@@ -59,7 +61,7 @@ Every public name has a comment that says what it does and where its limits are.
 
 ## Good to know
 
-- **Files are not trusted.** Bad input gives an `Error` with a kind, the element's id and the place in the file. `Options` holds the limits on size, nesting and counts; one file may have 256 MiB by default.
+- **Files are not trusted.** Bad input gives an `Error` with a kind, the element's id and the place in the file. `Options` holds the limits on size, nesting and counts: 256 MiB for one file by default, and a `.pbf` file may unpack to four times that.
 - **Tags are full of typos.** One that cannot be read never stops `roads`: it is counted in `skipped`, and the road gets the default of its class. The defaults are common European values, not measured ones; pass your own in `RoadOptions.classes`. Speeds such as `DE:rural` are read for the countries the OpenStreetMap wiki gives a number for.
 - **Written files read back as the same document**, but for the coordinates of deleted nodes, if they stay within the reader's limits, which `write` does not check.
 - **Lengths** are on a sphere, within 0.6 % of the true distance.
