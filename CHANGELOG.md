@@ -2,7 +2,7 @@
 
 What changed for people who use the package, newest first. How versions work: [README](README.md#versions).
 
-## 0.1.0, not released yet
+## 0.1.0, 2026-12-27
 
 The first version, for Blood 0.0.24 and 0.0.25.
 
