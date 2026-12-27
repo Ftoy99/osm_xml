@@ -18,3 +18,14 @@ jobs:
     uses: ./.github/workflows/check.yml
     with:
       blood: ${{ matrix.blood }}
+  # The one check that master requires, so that the list of versions above can change freely.
+  passed:
+    name: tests passed
+    needs: blood
+    if: always() # A skipped check would count as passed.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: ${{ needs.blood.result }}
+        run: test "$RESULT" = success
