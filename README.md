@@ -43,13 +43,16 @@ let out = osm_xml.write(doc)?
 | `Document.index`, `select`, `value_of` | elements by id, elements by tag, the value of a tag |
 | `Document.coordinates`, `bounding_box`, `length_metres`, `Way.is_closed` | geometry |
 | `read_roads` | roads with lanes, widths, speeds, turn arrows, bridges, sidewalks and cycleways; signals, signs, crossings, turning circles; turn restrictions; building outlines; and a count of what was not understood |
-| `write` | the text of a `.osm` file that reads back as the same document |
+| `write` | the text of a `.osm` file |
 
 ## Good to know
 
 - Files are not trusted. Bad input gives an `Error` with a kind, the element's id and the place in the file. Size, nesting and counts are limited; `Options` holds the limits, 256 MiB for one file by default.
 - A tag that cannot be read never stops `read_roads`. It is counted in `skipped`, and the road gets the default of its class. Those defaults are common European values, not measured ones; pass your own in `RoadOptions.classes`.
 - Lengths are on a sphere, within 0.6 % of the true distance.
+- What `write` gives reads back as the same document (but for the coordinates of deleted nodes) if it stays within the reader's limits, which `write` does not check: escaping makes values longer, and a document you built can have more than 1000 tags on one element. Raise `Options` to read such a file.
+- An `&` in a value that is read and starts no XML entity or character reference is an error. A literal tab or line break in a value is read as a space, as XML says.
+- Speeds such as `DE:rural` are read for the countries and road kinds the OpenStreetMap wiki gives a number for. Others are counted as unreadable.
 - User names in a file are not read.
 - Tested only with small invented files and damaged versions of them. No large real extract has been tried yet.
 - Not here yet: `.osm.pbf`, areas from relations, routes, GeoJSON. See [ROADMAP.md](ROADMAP.md).
