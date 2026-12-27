@@ -9,6 +9,11 @@ What changed for people who use the package, newest first. How versions work: [R
   - `length` of `NetworkEdge`, `NetworkStats`, `Route` and `Reach`, and `Snap.distance`, are now `metres`; `NetworkStats.street_length` is `street_metres`.
   - `time` of `NetworkEdge`, `Route` and `Reach` is now `seconds`.
   - `width` of `RoadClass` and `Road` is now `width_metres`.
+- **Search:** `NameIndex` finds places, streets and addresses by name, without a server. `AreaIndex` tells which areas a point is in, the smallest first.
+- **Routes:** `Network.directions` turns a route into steps: turns, forks, roundabout exits, names, metres and seconds. `Network.match_track` finds the streets a recorded GPS track went along.
+- **Files:** read and write OSM JSON (`parse_json`, `write_json`), OPL (`parse_opl`, `write_opl`) and `.poly` outlines (`parse_poly`, `write_poly`).
+- **Large maps:** `TagSieve` and `CutSieve` filter and cut while reading, for files larger than memory.
+- **Opening hours:** years, week numbers, Easter, and sunrise, sunset, dawn and dusk (with `OpeningHours.with_place`). Values with these gave an error before.
 
 ## 0.1.0, 2026-12-27
 

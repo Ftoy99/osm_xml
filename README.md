@@ -7,7 +7,7 @@
 
 **OpenStreetMap in [Blood](https://blood-lang.org). Reads a map 16× faster than `osmium` in Python, and builds its street network 38× faster than OSMnx.**
 
-Read and write map files, find places, measure areas, plan routes, check opening hours, and get the roads with their lanes, speeds and signs. No access to files or network (`caps: []`): you hand it bytes and get plain data back. Its only dependencies are Blood's own `xml` and `proto`.
+Read and write map files, search by name, find places, measure areas, plan routes with directions, check opening hours, and get the roads with their lanes, speeds and signs. No access to files or network (`caps: []`): you hand it bytes and get plain data back. Its only dependencies are Blood's own `xml` and `proto`.
 
 [Start](#start) · [Recipes](#recipes) · [What is in it](#what-is-in-it) · [How fast](#how-fast) · [Good to know](#good-to-know) · [Versions](#versions) · [Roadmap](docs/ROADMAP.md)
 
@@ -80,6 +80,35 @@ let when = osm_xml.LocalTime { year: 2027, month: 1, day: 4, hour: 12, minute: 3
 let state = hours.state(when, osm_xml.Holidays {})       // .Some(.Closed)
 ```
 
+Search by name or address, and tell in which town the result is:
+
+```blood
+let names = osm_xml.NameIndex.new(doc)
+let towns: Vec<osm_xml.Area> = []
+for area in doc.areas().areas {
+    if osm_xml.value_of(area.tags, "boundary") == .Some("administrative") {
+        towns.push(area.clone())
+    }
+}
+let borders = osm_xml.AreaIndex.new(towns)
+for hit in names.find("12 rue du nord", 5) {
+    for i in borders.at(hit.at) {                        // the smallest first
+        let town = osm_xml.value_of(towns[i].tags, "name")
+    }
+}
+```
+
+What to tell the driver:
+
+```blood
+let streets = doc.network(osm_xml.NetworkOptions {})
+if streets.route_between(here, there, .Time) is .Some(way) && streets.directions(way) is .Some(steps) {
+    for step in steps {
+        // step.maneuver (.Left, .Roundabout { exit }, ...), step.name, step.metres, step.seconds
+    }
+}
+```
+
 Every park as a shape for a web map:
 
 ```blood
@@ -99,18 +128,33 @@ let buildings = doc.filter({ _, _, tags => osm_xml.value_of(tags, "building") is
 let bytes = osm_xml.write_pbf(buildings)?
 ```
 
+### Larger maps
+
+To protect your program from harmful files, a reader stops at 10 million elements (tags and node references count too) and 256 MiB. A city or a country can have more. Then you get an `Error` of kind `Limit`, and can allow more:
+
+```blood
+let doc = osm_xml.parse_pbf(bytes, osm_xml.Options { max_elements: 50_000_000 })?
+```
+
+| Map from Geofabrik, December 2026 | Elements | Reading it | Memory |
+|---|---|---|---|
+| Luxembourg, 48 MB | 14.5 million | 2 s | 0.8 GB |
+| Berlin, 101 MB | 32.5 million | 5 s | 1.8 GB |
+
+If you need only a part of a large map, `TagSieve` and `CutSieve` filter and cut it while reading. All railways of Berlin took 14 s and 175 MB that way, the file itself included.
+
 ## What is in it
 
 | To | Use |
 |---|---|
-| **Read** | `parse` for `.osm`, `parse_pbf` for `.osm.pbf`; `Reader` and `PbfReader` for one element at a time, from files you do not want in memory |
-| **Write** | `write` for `.osm`, `write_pbf` for `.osm.pbf`, `to_geojson` and `Area.geojson` |
-| **Find** | `select`, `value_of`, `index`; `places` with `PlaceIndex`; `address`, `building` |
+| **Read** | `parse` for `.osm`, `parse_pbf` for `.osm.pbf`, `parse_json` for answers of Overpass and the OpenStreetMap API, `parse_opl`; `Reader` and `PbfReader` for one element at a time, from files you do not want in memory |
+| **Write** | `write` for `.osm`, `write_pbf` for `.osm.pbf`, `write_json`, `write_opl`, `to_geojson` and `Area.geojson` |
+| **Find** | `NameIndex` by name and address; `AreaIndex` for the areas a point is in; `places` with `PlaceIndex`; `select`, `value_of`, `index`; `address`, `building` |
 | **Measure** | `areas` with holes and islands: `square_metres`, `contains`, `center`; `coordinates`, `length_metres`, `bounding_box` |
 | **Drive** | `roads`: lanes, widths, speeds, turn arrows, bridges, sidewalks, cycleways, signals, signs, crossings, turn restrictions |
-| **Route** | `network` for cars, bikes or people on foot; `route_between`, `routes`, `table`, `reachable`, `nearest`; `stats`, `largest_part`, `bearing`, `graphml` |
-| **Visit** | `OpeningHours`: `state`, `next_change`; `transit`: bus, tram and train lines with stops and shape |
-| **Cut and tidy** | `filter`, `with_ids`, `cut`, `cut_polygon`, `cut_area`, `parents`, `missing_refs`, `sort`, `renumber`, `tag_counts`, `summary` |
+| **Route** | `network` for cars, bikes or people on foot; `route_between`, `routes`, `table`, `reachable`, `nearest`; `directions`; `match_track` for a recorded GPS track; `stats`, `largest_part`, `bearing`, `graphml` |
+| **Visit** | `OpeningHours`: `state`, `next_change`, `with_place` for sunrise and sunset; `transit`: bus, tram and train lines with stops and shape |
+| **Cut and tidy** | `filter`, `with_ids`, `cut`, `cut_polygon`, `cut_area`, `TagSieve` and `CutSieve` for files larger than memory, `parse_poly` and `write_poly` for outlines, `parents`, `missing_refs`, `sort`, `renumber`, `tag_counts`, `summary` |
 | **Update** | `parse_changes`, `write_changes`, `apply`, `changes_between`, `merge`, `at_time` |
 
 Every one of them has a comment in the source that says what it does and where its limits are.
@@ -147,8 +191,8 @@ uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
 - **Lengths** are on a sphere, within 0.6 % of the true distance.
 - **The 180th meridian:** `cut` and GeoJSON do not split a shape there. An area around a pole is reported, not computed.
 - **User names** in a file are not read.
-- **Opening hours** it does not understand, such as sunrise or a year, give an error, never a guess.
-- **Tested** with invented, random and damaged files, and with Monaco as `.osm` and `.osm.pbf`, where nothing got lost. Larger maps and systems other than Linux have not been tried yet.
+- **Opening hours** it does not understand, such as an open end (`17:00+`), give an error, never a guess.
+- **Tested** with invented, random and damaged files, and with Monaco, Luxembourg and Berlin, which come back the same after writing and reading. Directions and matched tracks have not been compared with those of other tools, and systems other than Linux have not been tried yet.
 - **The name:** `osm` is left free in case Blood gets an official package. This one is made by the community, and does more than XML.
 
 ## Versions
@@ -166,9 +210,9 @@ Before its own 1.0, a new Blood may break older code. So a new Blood can need a 
 | Folder | |
 |---|---|
 | `src/` | the data model and `Document` |
-| `src/format/` | `.osm`, `.osm.pbf`, `.osc`, GeoJSON |
-| `src/map/` | areas, places, map tools, opening hours, public transport |
-| `src/streets/` | roads, networks, routes |
+| `src/format/` | `.osm`, `.osm.pbf`, `.osc`, JSON, OPL, `.poly`, GeoJSON |
+| `src/map/` | areas, places, search, map tools, opening hours, public transport |
+| `src/streets/` | roads, networks, routes, directions, matched tracks |
 | `tests/` | named after the file they test; `readme_tests` runs the recipes above |
 | `examples/`, `benchmark/` | programs of their own, not part of the package |
 

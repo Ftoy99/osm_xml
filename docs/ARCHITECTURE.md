@@ -14,8 +14,8 @@ Everything starts with bytes, becomes a `Document`, and goes on from there:
 |---|---|---|
 | `src/types.blood`, `src/document.blood` | the data model, lookup by id, geometry of ways | nothing else |
 | `src/format/` | one file per direction of a format | the data model |
-| `src/map/` | areas, places, tools, opening hours, transport | the data model |
-| `src/streets/` | roads, networks, routes | the data model |
+| `src/map/` | areas, places, search, tools, opening hours, transport | the data model |
+| `src/streets/` | roads, networks, routes, directions, matched tracks | the data model |
 
 The last column is the aim. Blood does not check it, as all files share the namespace `osm_xml`. GeoJSON, for one, needs areas.
 
