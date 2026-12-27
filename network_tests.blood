@@ -1,0 +1,134 @@
+namespace osm_xml
+
+fn map_tags(text: str) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    for part in std.text.split(text, " ") {
+        if !part.is_empty() {
+            let pair = try { std.text.split_once(part, "=")? } catch {
+                NotFound { .. } => std.text.Pair { before: "", after: "" }
+            }
+            out.push(Tag { key: pair.before.clone(), value: pair.after.clone() })
+        }
+    }
+    out
+}
+
+/// A node `east` and `north` hundredths of a degree from 0, 0.
+fn map_node(mut doc: Document, id: i64, east: f64, north: f64, tags: str) {
+    doc.nodes.push(Node { id, lat: north / 100.0, lon: east / 100.0, tags: map_tags(tags) })
+}
+
+fn map_way(mut doc: Document, id: i64, refs: Vec<i64>, tags: str) {
+    doc.ways.push(Way { id, refs: refs.clone(), tags: map_tags(tags) })
+}
+
+/// Two nodes joined by one way with the tags asked about.
+fn map_one(tags: str) -> Document {
+    let doc = Document {}
+    map_node(mut doc, 1, 0.0, 0.0, "")
+    map_node(mut doc, 2, 1.0, 0.0, "")
+    map_way(mut doc, 10, [1, 2], tags)
+    doc
+}
+
+/// Which of 1 -> 2 and 2 -> 1 the mode has.
+fn map_dirs(tags: str, mode: NetworkMode) -> (bool, bool) {
+    let net = map_one(tags).network(.{ mode })
+    let forward = false
+    let backward = false
+    for e in net.edges {
+        if net.nodes[e.from].id == 1 {
+            forward = true
+        } else {
+            backward = true
+        }
+    }
+    (forward, backward)
+}
+
+test "which ways each mode may use" {
+    let cases: [(str, bool, bool, bool); 14] = [
+        ("highway=residential", true, true, true),
+        ("highway=motorway", true, false, false),
+        ("highway=footway", false, false, true),
+        ("highway=footway access=yes", false, false, true),
+        ("highway=footway bicycle=yes", false, true, true),
+        ("highway=cycleway", false, true, false),
+        ("highway=steps", false, false, true),
+        ("highway=primary access=no", false, false, false),
+        ("highway=primary access=no foot=yes", false, false, true),
+        ("highway=primary motor_vehicle=no", false, true, true),
+        ("highway=residential access=private", false, false, false),
+        ("highway=construction", false, false, false),
+        ("highway=trunk motorroad=yes", true, false, false),
+        ("building=yes", false, false, false),
+    ]
+    for c in cases {
+        let (tags, car, bike, foot) = c
+        assert map_dirs(tags, .Car).0 == car
+        assert map_dirs(tags, .Bicycle).0 == bike
+        assert map_dirs(tags, .Foot).0 == foot
+    }
+    assert map_one("highway=service access=private").network(.{ private: true }).edges.len() == 2
+}
+
+test "oneway, roundabouts and contraflow" {
+    assert map_dirs("highway=residential oneway=yes", .Car) == (true, false)
+    assert map_dirs("highway=residential oneway=-1", .Car) == (false, true)
+    assert map_dirs("highway=residential junction=roundabout", .Car) == (true, false)
+    assert map_dirs("highway=residential junction=roundabout", .Foot) == (true, true)
+    assert map_dirs("highway=residential oneway=yes", .Bicycle) == (true, false)
+    assert map_dirs("highway=residential oneway=yes oneway:bicycle=no", .Bicycle) == (true, true)
+    assert map_dirs("highway=residential oneway=yes cycleway:left=opposite_lane", .Bicycle) == (true, true)
+    assert map_dirs("highway=residential oneway=reversible", .Car) == (false, false)
+    assert map_dirs("highway=residential motor_vehicle:backward=no", .Car) == (true, false)
+}
+
+test "speeds come from maxspeed, then the class, which the caller may change" {
+    let fast = map_one("highway=residential maxspeed=36").network(.{})
+    assert std.f64.abs(fast.edges[0].time - fast.edges[0].length / 10.0) < 1.0e-9
+    let mine: Vec<ClassSpeed> = [ClassSpeed { class: "residential", kmh: 72.0 }, ClassSpeed { class: "residential", kmh: -1.0 }]
+    let changed = map_one("highway=residential").network(.{ speeds: mine })
+    assert std.f64.abs(changed.edges[0].time - changed.edges[0].length / 20.0) < 1.0e-9
+}
+
+test "nodes between junctions are merged, gaps are counted, bollards stop cars" {
+    let doc = Document {}
+    for i in 0..5 {
+        map_node(mut doc, (i + 1).to_i64(), i.to_i64().to_f64(), 0.0, if i == 2 { "barrier=bollard" } else { "" })
+    }
+    map_way(mut doc, 10, [1, 2, 4, 5], "highway=residential name=Long")
+    let net = doc.network(.{})
+    assert net.nodes.len() == 2 && net.edges.len() == 2
+    assert net.edges[0].points.len() == 4 && net.edges[0].name == "Long"
+    // The bollard at 3 is a node that cars reach but do not pass.
+    doc.ways[0].refs = [1, 2, 3, 4, 5]
+    let shut = doc.network(.{})
+    let a = shut.node_of(1) ?? 0
+    let b = shut.node_of(5) ?? 0
+    let middle = shut.node_of(3) ?? 0
+    assert shut.route(a, b, .Length).is_none()
+    assert shut.route(a, middle, .Length).is_some()
+    assert doc.network(.{ mode: .Foot }).route(0, 1, .Length).is_some()
+    // A node that is not there cuts the way.
+    doc.ways[0].refs = [1, 2, 99, 4, 5]
+    let cut = doc.network(.{})
+    assert cut.missing_nodes == 1 && cut.nodes.len() == 4 && cut.edges.len() == 4
+    assert cut.stats().edges == 4 && cut.stats().length > 2000.0 && cut.stats().length < 2500.0
+}
+
+test "the largest connected part leaves out islands and traps" {
+    let doc = Document {}
+    for i in 0..6 {
+        map_node(mut doc, (i + 1).to_i64(), i.to_i64().to_f64(), 0.0, "")
+    }
+    map_way(mut doc, 10, [1, 2], "highway=residential")
+    map_way(mut doc, 11, [2, 3], "highway=residential")
+    // In but never out.
+    map_way(mut doc, 12, [3, 4], "highway=residential oneway=yes")
+    map_way(mut doc, 13, [5, 6], "highway=residential")
+    let part = doc.network(.{}).largest_part()
+    assert part.nodes.len() == 3 && part.edges.len() == 4
+    assert part.node_of(4).is_none() && part.node_of(5).is_none()
+    assert Document {}.network(.{}).largest_part().nodes.is_empty()
+}

@@ -1,0 +1,319 @@
+namespace osm_xml
+
+/// A crossroads at node 1: west 2, north 3, east 4, south 5, ways 12 to 15 to them.
+fn cross_map() -> Document {
+    let doc = Document {}
+    map_node(mut doc, 1, 0.0, 0.0, "")
+    let ends: [(i64, f64, f64); 4] = [(2, -1.0, 0.0), (3, 0.0, 1.0), (4, 1.0, 0.0), (5, 0.0, -1.0)]
+    for end in ends {
+        map_node(mut doc, end.0, end.1, end.2, "")
+        map_way(mut doc, end.0 + 10, [end.0, 1], "highway=residential name=S${end.0}")
+    }
+    doc
+}
+
+fn map_restriction(mut doc: Document, id: i64, tags: str, from: i64, via: i64, to: i64) {
+    let kind: MemberKind = if via >= 10 { .Way } else { .Node }
+    doc.relations.push(Relation {
+        id,
+        tags: map_tags("type=restriction $tags"),
+        members: [
+            Member { role: "from", kind: .Way, id: from },
+            Member { role: "via", kind, id: via },
+            Member { role: "to", kind: .Way, id: to },
+        ],
+    })
+}
+
+fn map_goes(net: Network, a: i64, b: i64) -> bool {
+    net.route(net.node_of(a) ?? 0, net.node_of(b) ?? 0, .Length).is_some()
+}
+
+test "turn restrictions, for traffic on either side" {
+    // Coming from the west the turn north is to the left, from the east to the right: the
+    // first is what is banned in right-hand traffic, the second in left-hand traffic.
+    let sides: [(i64, i64, i64, str); 2] = [(2, 12, 4, "no_left_turn"), (4, 14, 2, "no_right_turn")]
+    for side in sides {
+        let (start, from, across, kind) = side
+        let doc = cross_map()
+        map_restriction(mut doc, 100, "restriction=$kind", from, 1, 13)
+        let net = doc.network(.{})
+        // Only by going on to the end of another arm and turning back.
+        let around = net.route(net.node_of(start) ?? 0, net.node_of(3) ?? 0, .Length)
+        assert around is .Some(r) && r.edges.len() == 4
+        assert map_goes(net, start, across)
+        assert doc.network(.{ mode: .Foot }).route(0, 1, .Length).is_some()
+    }
+    let only = cross_map()
+    map_restriction(mut only, 100, "restriction=only_straight_on", 12, 1, 14)
+    let net = only.network(.{})
+    assert net.route(net.node_of(2) ?? 0, net.node_of(5) ?? 0, .Length) is .Some(r) && r.edges.len() == 4
+    // `except` frees bikes, `restriction:bicycle` binds only them.
+    let bike = cross_map()
+    map_restriction(mut bike, 100, "restriction=only_straight_on except=bicycle", 12, 1, 14)
+    assert bike.network(.{ mode: .Bicycle }).route(1, 4, .Length) is .Some(r) && r.edges.len() == 2
+    bike.relations[0].tags = map_tags("type=restriction restriction:bicycle=only_straight_on")
+    assert bike.network(.{ mode: .Bicycle }).route(1, 4, .Length) is .Some(s) && s.edges.len() == 4
+    assert bike.network(.{}).route(1, 4, .Length) is .Some(t) && t.edges.len() == 2
+}
+
+test "a restriction that names nothing is counted, not applied" {
+    let doc = cross_map()
+    map_restriction(mut doc, 100, "restriction=no_left_turn", 12, 9, 13)
+    map_restriction(mut doc, 101, "restriction=no_left_turn", 99, 1, 13)
+    let net = doc.network(.{})
+    assert net.ignored_restrictions == 2
+    assert net.route(1, 2, .Length) is .Some(r) && r.edges.len() == 2
+}
+
+test "a restriction over a via way" {
+    // Two crossroads 1 and 6 joined by way 20: no turning back over it.
+    let doc = Document {}
+    let places: [(i64, f64, f64); 6] = [(1, 0.0, 0.0), (6, 0.0, 1.0), (2, -1.0, 0.0), (7, -1.0, 1.0), (4, 1.0, 0.0), (8, 1.0, 1.0)]
+    for p in places {
+        map_node(mut doc, p.0, p.1, p.2, "")
+    }
+    map_way(mut doc, 12, [2, 1], "highway=residential")
+    map_way(mut doc, 14, [1, 4], "highway=residential")
+    map_way(mut doc, 20, [1, 6], "highway=residential")
+    map_way(mut doc, 17, [6, 7], "highway=residential")
+    map_way(mut doc, 18, [6, 8], "highway=residential")
+    map_restriction(mut doc, 100, "restriction=no_u_turn", 12, 20, 17)
+    let net = doc.network(.{})
+    assert net.ignored_restrictions == 0
+    let a = net.node_of(2) ?? 0
+    let b = net.node_of(7) ?? 0
+    assert net.route(a, b, .Length) is .Some(r) && r.edges.len() == 5
+    // Starting on the via way, or coming the other way, is free.
+    assert net.route(net.node_of(4) ?? 0, b, .Length) is .Some(s) && s.edges.len() == 3
+    let reach = net.reachable(a, .Length, 1.0e9)
+    assert reach.len() == 6 && reach[0].length == 0.0
+}
+
+test "length, time, names and what can be reached" {
+    let doc = Document {}
+    map_node(mut doc, 1, 0.0, 0.0, "")
+    map_node(mut doc, 2, 1.0, 1.0, "")
+    map_node(mut doc, 3, 2.0, 0.0, "")
+    map_way(mut doc, 10, [1, 3], "highway=living_street name=Short")
+    map_way(mut doc, 11, [1, 2], "highway=primary name=Fast maxspeed=100")
+    map_way(mut doc, 12, [2, 3], "highway=primary name=Fast maxspeed=100")
+    let net = doc.network(.{})
+    let none = Route { length: 0.0, time: 0.0, edges: [], points: [], names: [] }
+    let short = net.route(0, 2, .Length) ?? none.clone()
+    let quick = net.route(0, 2, .Time) ?? none.clone()
+    assert short.names == ["Short"] && short.points.len() == 2
+    assert quick.names == ["Fast"] && quick.length > short.length && quick.time < short.time
+    assert net.route(0, 0, .Length) is .Some(here) && here.edges.is_empty() && here.length == 0.0
+    assert net.route(0, 7, .Length).is_none()
+    assert net.reachable(0, .Length, 0.0).len() == 1
+    assert net.reachable(0, .Length, short.length + 1.0).len() == 3
+    assert net.reachable(0, .Time, quick.time / 4.0).len() == 1
+    assert net.reachable(0, .Length, std.f64.NAN).is_empty()
+}
+
+test "nearest edge and routes between coordinates" {
+    let doc = cross_map()
+    let net = doc.network(.{})
+    let near: LatLon = LatLon { lat: 0.0001, lon: -0.005 }
+    assert net.nearest(near) is .Some(s) && net.edges[s.edge].way == 12 && std.f64.abs(s.fraction - 0.5) < 0.01 && std.f64.abs(s.distance - 11.1) < 0.2
+    let north: LatLon = LatLon { lat: 0.0025, lon: 0.0001 }
+    assert net.route_between(near, north, .Length) is .Some(r) && r.edges.len() == 2 && r.points.len() == 3 && std.f64.abs(r.length - 834.0) < 2.0
+    let further: LatLon = LatLon { lat: 0.0, lon: -0.002 }
+    assert net.route_between(near, further, .Length) is .Some(one) && one.edges.len() == 1 && one.points.len() == 2 && std.f64.abs(one.length - 333.6) < 2.0
+    assert net.route_between(further, near, .Length) is .Some(back) && back.edges.len() == 1 && std.f64.abs(back.length - 333.6) < 2.0
+    // Against a one-way street there is no way, which is an answer.
+    let single = map_one("highway=residential oneway=yes").network(.{})
+    let left: LatLon = LatLon { lat: 0.0, lon: 0.002 }
+    let right: LatLon = LatLon { lat: 0.0, lon: 0.008 }
+    assert single.route_between(left, right, .Time).is_some()
+    assert single.route_between(right, left, .Time).is_none()
+    let nowhere: LatLon = LatLon { lat: std.f64.NAN, lon: 0.0 }
+    assert net.nearest(nowhere).is_none() && Document {}.network(.{}).nearest(near).is_none()
+}
+
+/// A grid of `side` by `side` junctions, every block its own way, some missing or one-way,
+/// with random turn restrictions.
+fn map_random(seed: u64, side: u64) -> Document {
+    let rng = std.rand.seeded(seed)
+    let doc = Document {}
+    for y in 0..side {
+        for x in 0..side {
+            let id = (y * side + x + 1000).to_i64()
+            map_node(mut doc, id, x.to_f64() + 0.6 * rng.unit(), y.to_f64() + 0.6 * rng.unit(), "")
+        }
+    }
+    for y in 0..side {
+        for x in 0..side {
+            let here = y * side + x
+            let neighbours: Vec<u64> = []
+            if x + 1 < side {
+                neighbours.push(here + 1)
+            }
+            if y + 1 < side {
+                neighbours.push(here + side)
+            }
+            for other in neighbours {
+                if rng.below(8) > 0 {
+                    let tags = if rng.below(4) == 0 { "highway=residential oneway=yes" } else { "highway=residential" }
+                    let refs: Vec<i64> = if rng.below(2) == 0 { [(here + 1000).to_i64(), (other + 1000).to_i64()] } else { [(other + 1000).to_i64(), (here + 1000).to_i64()] }
+                    map_way(mut doc, (doc.ways.len() + 10).to_i64(), refs, tags)
+                }
+            }
+        }
+    }
+    let ways = doc.ways.len()
+    for i in 0..3 * side * side {
+        let from = rng.below(ways)
+        let via = rng.below(ways)
+        let to = rng.below(ways)
+        let a = doc.ways[from]
+        let b = doc.ways[via]
+        if rng.below(3) == 0 {
+            if from != via && via != to && from != to && (a.refs.contains(b.refs[0]) || a.refs.contains(b.refs[1])) {
+                map_restriction(mut doc, i.to_i64(), "restriction=no_u_turn", a.id, b.id, doc.ways[to].id)
+            }
+        } else {
+            let node = a.refs[rng.below(2)]
+            if b.refs.contains(node) && from != via {
+                let kind = if rng.below(3) == 0 { "only_straight_on" } else { "no_left_turn" }
+                doc.relations.push(Relation {
+                    id: i.to_i64(),
+                    tags: map_tags("type=restriction restriction=$kind"),
+                    members: [
+                        Member { role: "from", kind: .Way, id: a.id },
+                        Member { role: "via", kind: .Node, id: node },
+                        Member { role: "to", kind: .Way, id: b.id },
+                    ],
+                })
+            }
+        }
+    }
+    doc
+}
+
+/// Whether the relations allow edge `next` after `before` and `last`, read straight from them.
+fn map_allowed(doc: Document, net: Network, before: Option<u64>, last: u64, next: u64) -> bool {
+    let l = net.edges[last]
+    let n = net.edges[next]
+    let at = net.nodes[l.to].id
+    let only = false
+    let chosen = false
+    for r in doc.relations {
+        let from = r.members[0].id
+        let via = r.members[1]
+        let to = r.members[2].id
+        let no = value_of(r.tags, "restriction") != .Some("only_straight_on")
+        if via.kind == .Node {
+            if from != l.way || via.id != at {
+                continue
+            }
+            if no {
+                if n.way == to {
+                    return false
+                }
+            } else {
+                // A restriction to a way that cannot be taken there is not applied.
+                let possible = false
+                for e in net.edges {
+                    if e.way == to && net.nodes[e.from].id == via.id {
+                        possible = true
+                    }
+                }
+                if possible {
+                    only = true
+                    if n.way == to {
+                        chosen = true
+                    }
+                }
+            }
+        } else if before is .Some(b) && net.edges[b].way == from && l.way == via.id && n.way == to {
+            if net.edges[b].to == l.from {
+                return false
+            }
+        }
+    }
+    !only || chosen
+}
+
+/// Bellman-Ford over the last two edges.
+fn map_slow(doc: Document, net: Network, from: u64, to: u64) -> f64 {
+    if from == to {
+        return 0.0
+    }
+    let count = net.edges.len()
+    // cost[b * count + a]: `a` was travelled last, `b` before it, `count` for none.
+    let cost: Vec<f64> = Vec.filled((count + 1) * count, std.f64.INFINITY)
+    for a in 0..count {
+        if net.edges[a].from == from {
+            cost[count * count + a] = net.edges[a].length
+        }
+    }
+    let changed = true
+    while changed {
+        changed = false
+        for state in 0..cost.len() {
+            if cost[state] == std.f64.INFINITY {
+                continue
+            }
+            let b = state / count
+            let a = state % count
+            let before: Option<u64> = if b == count { .None } else { .Some(b) }
+            for c in 0..count {
+                if net.edges[c].from == net.edges[a].to && map_allowed(doc, net, before, a, c) {
+                    let through = cost[state] + net.edges[c].length
+                    if through < cost[a * count + c] {
+                        cost[a * count + c] = through
+                        changed = true
+                    }
+                }
+            }
+        }
+    }
+    let best = std.f64.INFINITY
+    for state in 0..cost.len() {
+        if net.edges[state % count].to == to {
+            best = std.f64.min(best, cost[state])
+        }
+    }
+    best
+}
+
+test "routes equal a plain slow search" (seed: u64) {
+    for k in 0..6 {
+        let doc = map_random(seed * 100 + k, 4)
+        let net = doc.network(.{})
+        for from in 0..net.nodes.len() {
+            for to in 0..net.nodes.len() {
+                let slow = map_slow(doc, net, from, to)
+                if net.route(from, to, .Length) is .Some(r) {
+                    assert std.f64.abs(r.length - slow) < 1.0e-6
+                    let again = net.route(from, to, .Length)
+                    assert again is .Some(s) && s.edges == r.edges
+                } else {
+                    assert slow == std.f64.INFINITY
+                }
+            }
+        }
+    }
+}
+
+test "the nearest edge equals a search of all of them" (seed: u64) {
+    let net = map_random(seed, 8).network(.{})
+    let rng = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let at: LatLon = LatLon { lat: rng.unit() * 0.1 - 0.01, lon: rng.unit() * 0.1 - 0.01 }
+        let best = std.f64.INFINITY
+        for e in net.edges {
+            let a = e.points[0]
+            let b = e.points[1]
+            let vx = b.lon - a.lon
+            let vy = b.lat - a.lat
+            let t = std.f64.clamp(((at.lon - a.lon) * vx + (at.lat - a.lat) * vy) / (vx * vx + vy * vy), 0.0, 1.0)
+            let x = a.lon + t * vx - at.lon
+            let y = a.lat + t * vy - at.lat
+            best = std.f64.min(best, std.f64.sqrt(x * x + y * y) * 111195.08)
+        }
+        assert net.nearest(at) is .Some(s) && std.f64.abs(s.distance - best) < 0.01
+    }
+}
