@@ -5,6 +5,10 @@ What changed for people who use the package, newest first. How versions work: [R
 ## 0.2.0, not released yet
 
 - **Changes your code:** speeds are in km/h everywhere, and the names say so. `RoadClass.speed` is now `RoadClass.kmh`. `Road.speed_forward` and `Road.speed_backward`, which were in m/s, are now `Road.kmh_forward` and `Road.kmh_backward`: drop your `* 3.6`.
+- **Changes your code:** distances, times and widths have their unit in the name. The numbers are the same.
+  - `length` of `NetworkEdge`, `NetworkStats`, `Route` and `Reach`, and `Snap.distance`, are now `metres`; `NetworkStats.street_length` is `street_metres`.
+  - `time` of `NetworkEdge`, `Route` and `Reach` is now `seconds`.
+  - `width` of `RoadClass` and `Road` is now `width_metres`.
 
 ## 0.1.0, 2026-12-27
 

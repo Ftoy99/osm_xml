@@ -38,7 +38,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError, osm_x
     // The way to the palace, on foot.
     let streets = doc.network(osm_xml.NetworkOptions { mode: .Foot })
     if streets.route_between(casino, palace, .Time) is .Some(way) {
-        std.sys.Stdio.write_out("Palace: ${std.f64.round(way.length)} m, ${std.f64.round(way.time / 60.0)} min\n")?
+        std.sys.Stdio.write_out("Palace: ${std.f64.round(way.metres)} m, ${std.f64.round(way.seconds / 60.0)} min\n")?
     }
 }
 ```

@@ -18,14 +18,14 @@ pub struct RoadClass {
     pub rank: u64
     /// Lanes of a one-way road. Two-way roads have one each way.
     pub lanes: u64
-    /// Of one lane, in metres.
-    pub width: f64
+    /// Of one lane.
+    pub width_metres: f64
     /// The speed where `maxspeed` does not say.
     pub kmh: f64
 }
 
 priv fn class_of(name: str, rank: u64, lanes: u64, width: f64, kmh: f64) -> RoadClass {
-    RoadClass { name: name.clone(), rank, lanes, width, kmh }
+    RoadClass { name: name.clone(), rank, lanes, width_metres: width, kmh }
 }
 
 /// The classes used where `RoadOptions.classes` is empty. Lane counts, widths and speeds are
@@ -115,8 +115,8 @@ pub struct Road {
     pub forward: u64
     pub backward: u64
     pub both_ways: u64
-    /// Of one lane, in metres.
-    pub width: f64
+    /// Of one lane.
+    pub width_metres: f64
     pub default_width: bool
     /// The speed limit in each direction.
     pub kmh_forward: f64
@@ -730,7 +730,7 @@ priv fn read_road(w: Way, class: u64, row: RoadClass, left_hand: bool, mut skipp
 
     // A car needs more than its lane in a turn, and here there is no other lane to borrow from.
     let single: f64 = if ring { 4.5 } else { 3.5 }
-    let width = if forward + backward + middle == 1 { std.f64.max(row.width, single) } else { row.width }
+    let width = if forward + backward + middle == 1 { std.f64.max(row.width_metres, single) } else { row.width_metres }
     let default_width = true
     if value_of(w.tags, "width") is .Some(v) {
         let each = (metres(v) ?? 0.0) / (forward + backward + middle).to_f64()
@@ -779,7 +779,7 @@ priv fn read_road(w: Way, class: u64, row: RoadClass, left_hand: bool, mut skipp
     }
     Road {
         way: w.id, refs: w.refs.clone(), tags: w.tags.clone(), class, class_name: row.name.clone(),
-        forward, backward, both_ways: middle, width, default_width,
+        forward, backward, both_ways: middle, width_metres: width, default_width,
         kmh_forward: speed_f ?? row.kmh,
         kmh_backward: speed_b ?? row.kmh,
         default_speed: (forward > 0 && speed_f.is_none()) || (backward > 0 && speed_b.is_none()),

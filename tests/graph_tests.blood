@@ -25,14 +25,14 @@ test "graphml escapes what a name may hold" {
 test "figures of a crossroads" {
     let s = cross_map().network(.{}).stats()
     assert s.streets == 4 && s.dead_ends == 4 && s.streets_per_node == 1.6
-    assert std.f64.abs(s.street_length - s.length / 4.0) < 1.0e-9 && std.f64.abs(s.circuity - 1.0) < 1.0e-9
+    assert std.f64.abs(s.street_metres - s.metres / 4.0) < 1.0e-9 && std.f64.abs(s.circuity - 1.0) < 1.0e-9
     // A node where two ways meet end to end is no dead end.
     let two = map_one("highway=residential")
     map_node(mut two, 3, 2.0, 0.0, "")
     map_way(mut two, 11, [2, 3], "highway=residential")
     assert two.network(.{}).stats().dead_ends == 2
     let none = Document {}.network(.{}).stats()
-    assert none.circuity == 0.0 && none.streets_per_node == 0.0 && none.street_length == 0.0
+    assert none.circuity == 0.0 && none.streets_per_node == 0.0 && none.street_metres == 0.0
 }
 
 /// Every route from the end of `path` to `to` that passes no node twice, by trying all.
@@ -44,7 +44,7 @@ fn graph_all(net: Network, node: u64, to: u64, mut seen: Vec<bool>, length: f64,
     seen[node] = true
     for e in net.edges {
         if e.from == node && !seen[e.to] {
-            graph_all(net, e.to, to, mut seen, length + e.length, mut out)
+            graph_all(net, e.to, to, mut seen, length + e.metres, mut out)
         }
     }
     seen[node] = false
@@ -71,7 +71,7 @@ test "the k best routes and tables equal trying everything" (seed: u64) {
             let got = net.routes(from, to, .Length, 5)
             assert got.len() == std.num.min(every.len(), 5)
             for i in 0..got.len() {
-                assert std.f64.abs(got[i].length - every[i]) < 1.0e-6
+                assert std.f64.abs(got[i].metres - every[i]) < 1.0e-6
                 for j in 0..i {
                     assert got[j].edges != got[i].edges
                 }
