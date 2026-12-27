@@ -182,7 +182,8 @@ test "implied and car-specific oneway" {
 }
 
 test "implicit limits of countries" {
-    let known: [(str, f64); 12] = [
+    let known: [(str, f64); 14] = [
+        ("IN:urban", 70.0), ("IL:trunk", 100.0),
         ("CH:rural", 80.0), ("DK:rural", 80.0), ("NO:rural", 80.0), ("SE:rural", 70.0), ("RU:urban", 60.0), ("IT:trunk", 110.0),
         ("ES:rural", 90.0), ("NL:motorway", 130.0), ("NL:living_street", 15.0), ("AT:motorway", 130.0), ("BE-VLG:rural", 70.0), ("BE-BRU:urban", 30.0),
     ]
@@ -191,7 +192,7 @@ test "implicit limits of countries" {
             std.test.fail_msg("${s.0}: ${speed_value(s.0) ?? 0.0}")
         }
     }
-    for unknown in ["XX:urban", "BE:rural", "NO:motorway", "DK:trunk", "GB:urban", "CH:living_street", "DE:school"] {
+    for unknown in ["IL:rural", "XX:urban", "BE:rural", "NO:motorway", "DK:trunk", "GB:urban", "CH:living_street", "DE:school", "PL:urban"] {
         assert speed_value(unknown).is_none()
     }
 }
