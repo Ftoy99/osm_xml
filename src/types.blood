@@ -126,6 +126,7 @@ pub struct Options {
     /// more than four times this.
     pub max_bytes: u64 = 268_435_456
     /// Markup elements of every kind, each tag and node reference included.
+    /// Raise it for a large map: Luxembourg has 15 million, Berlin 33 million (1.8 GB in memory).
     pub max_elements: u64 = 10_000_000
     /// Levels of nesting. OpenStreetMap files use 3.
     pub max_depth: u64 = 8

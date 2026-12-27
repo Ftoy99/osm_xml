@@ -4,19 +4,13 @@ No dates. What is there today is in the [README](../README.md). The names in bra
 
 ## Next
 
-- **Larger maps**, a city and a country: speed, memory, and which tags `roads` does not understand there.
-- **OSM JSON**, read and write: what the Overpass API answers with (paulmach/osm, osmtogeojson).
-- **Which areas is this point in**, the smallest first: district, city, country (countryboundaries, GeoDesk, Nominatim).
-- **Directions** for a route: turn left, second exit, arrive. As data, so that every app can word them itself (OSRM, Valhalla, GraphHopper).
-- **Match a recorded track** to streets (OSRM, Valhalla, barefoot, fmm).
-- **Work on a map larger than memory:** filter and cut while reading (osmium, Osmosis).
+- **Larger maps:** tags that `roads` skips in a whole city, and less memory.
+- **Matched tracks** tried on real recordings, and directions on foot and by bike compared with other tools (OSRM, Valhalla).
 
 ## Later
 
 **Files**
-- Polygon files (`.poly`) to cut with, and the `.opl` format (osmium).
 - `.osm.pbf` blocks packed with lz4 or zstd, and way positions stored in the file (osmium).
-- Read a file in parallel, one block per core (osmium).
 - Keep a map up to date from the minutely, hourly or daily change files, given their bytes (pyosmium, Osmosis).
 - Changeset files (osmium, paulmach/osm).
 
@@ -30,8 +24,6 @@ No dates. What is there today is in the [README](../README.md). The names in bra
 - Lanes and junctions as shapes, not only as numbers (osm2streets).
 
 **Places**
-- Search by name and address, offline (Nominatim, Photon).
-- The rest of `opening_hours`: years, sunrise and sunset, week numbers, Easter (opening_hours.js, opening-hours-rs).
 - Buildings in 3D from their parts, heights and roof shapes (OSM2World).
 
 **Shapes**
