@@ -249,3 +249,23 @@ test "a document gives the same roads as its text" {
     assert a.roads.len() == 1 && a.marks.len() == 1 && a.skipped.len() == 3
     assert a.nodes == b.nodes && a.roads == b.roads && a.marks == b.marks && a.restrictions == b.restrictions && a.skipped == b.skipped
 }
+
+test "a circular junction is one-way unless tagged otherwise, for roads and the network alike" {
+    // The wiki: such junctions generally are one-way, and the two-way ones say `oneway=no`.
+    let cases: [(str, bool); 4] = [
+        ("highway=residential junction=circular", true),
+        ("highway=residential junction=roundabout", true),
+        ("highway=residential junction=circular oneway=no", false),
+        ("highway=residential", false),
+    ]
+    for case in cases {
+        let doc = map_one(case.0)
+        let .Ok(roads) = try doc.roads(.{}) else {
+            assert false
+            return
+        }
+        assert roads.roads[0].oneway == case.1
+        assert doc.network(.{}).edges.len() == if case.1 { 1 } else { 2 }
+        assert doc.network(.{ mode: .Foot }).edges.len() == 2
+    }
+}

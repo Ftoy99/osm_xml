@@ -197,6 +197,14 @@ fn map_allowed(doc: Document, net: Network, before: Option<u64>, last: u64, next
     let l = net.edges[last]
     let n = net.edges[next]
     let at = net.nodes[l.to].id
+    // No turning back where one can go on.
+    if n.way == l.way && n.to == l.from && n.points.len() == l.points.len() {
+        for i in 0..net.edges.len() {
+            if i != next && net.edges[i].from == l.to {
+                return false
+            }
+        }
+    }
     let only = false
     let chosen = false
     for r in doc.relations {
@@ -316,4 +324,91 @@ test "the nearest edge equals a search of all of them" (seed: u64) {
         }
         assert net.nearest(at) is .Some(s) && std.f64.abs(s.metres - best) < 0.01
     }
+}
+
+test "a forbidden turn is not got round by turning back" {
+    // From the west the turn north is banned; a spur to the east has a dead end.
+    let doc = cross_map()
+    map_restriction(mut doc, 100, "restriction=no_left_turn", 12, 1, 13)
+    // A side street at the end of the eastern arm: going on there is possible.
+    map_node(mut doc, 6, 2.0, 0.0, "")
+    map_node(mut doc, 7, 1.0, 1.0, "")
+    map_way(mut doc, 20, [4, 6], "highway=residential")
+    map_way(mut doc, 21, [4, 7], "highway=residential")
+    let net = doc.network(.{})
+    let from = net.node_of(2) ?? 0
+    let to = net.node_of(3) ?? 0
+    let none = Route { metres: 0.0, seconds: 0.0, edges: [], points: [], names: [] }
+    let way = net.route(from, to, .Length) ?? none
+    // On to node 4 and a dead end behind it, never back where it came from.
+    assert way.edges.len() > 2
+    for i in 1..way.edges.len() {
+        let a = net.edges[way.edges[i - 1]]
+        let b = net.edges[way.edges[i]]
+        if a.from == b.to {
+            assert net.nodes[a.to].id != 4 && net.nodes[a.to].id != 1
+        }
+    }
+    // Without any dead end or way round there is none.
+    let line = map_one("highway=residential").network(.{})
+    assert line.route(0, 1, .Length).is_some()
+}
+
+test "an only_u_turn restriction and a dead end allow turning back" {
+    let doc = cross_map()
+    map_restriction(mut doc, 100, "restriction=only_u_turn", 12, 1, 12)
+    let net = doc.network(.{})
+    let way = net.route(net.node_of(2) ?? 0, net.node_of(3) ?? 0, .Length)
+    assert way.is_none()
+    let back = net.route(net.node_of(2) ?? 0, net.node_of(2) ?? 0, .Length)
+    assert back.is_some()
+}
+
+test "a coordinate on a junction may be reached and left by any of its streets" {
+    // A one-way square: into node 1 from the west only, out of it to the east.
+    let doc = Document {}
+    map_node(mut doc, 1, 0.0, 0.0, "")
+    map_node(mut doc, 2, -1.0, 0.0, "")
+    map_node(mut doc, 3, 1.0, 0.0, "")
+    map_node(mut doc, 4, 0.0, 1.0, "")
+    map_way(mut doc, 12, [2, 1], "highway=residential oneway=yes")
+    map_way(mut doc, 13, [1, 3], "highway=residential oneway=yes")
+    map_way(mut doc, 14, [4, 1], "highway=residential")
+    map_way(mut doc, 34, [3, 4], "highway=residential")
+    let net = doc.network(.{})
+    let one: LatLon = LatLon { lat: 0.0, lon: 0.0 }
+    let four: LatLon = LatLon { lat: 0.01, lon: 0.0 }
+    let none = Route { metres: 0.0, seconds: 0.0, edges: [], points: [], names: [] }
+    let to = net.route_between(four, one, .Length) ?? none.clone()
+    assert to.edges.len() == 1 && net.edges[to.edges[0]].way == 14 && std.f64.abs(to.metres - 1112.0) < 2.0
+    let from = net.route_between(one, four, .Length) ?? none.clone()
+    assert from.edges.len() == 1 && net.edges[from.edges[0]].way == 14
+    assert net.route_between(one, one, .Length) is .Some(here) && here.metres == 0.0
+}
+
+test "a street that only leads to a barrier is no way on" {
+    // East of node 4 only a gate: turning back at 4 is all there is.
+    let doc = cross_map()
+    map_restriction(mut doc, 100, "restriction=no_left_turn", 12, 1, 13)
+    map_node(mut doc, 6, 2.0, 0.0, "barrier=gate access=no")
+    map_way(mut doc, 20, [4, 6], "highway=residential")
+    // No dead end to the south either.
+    doc.ways.retain { w => w.id != 15 }
+    let net = doc.network(.{})
+    assert net.route(net.node_of(2) ?? 0, net.node_of(3) ?? 0, .Length) is .Some(r) && r.edges.len() == 4
+}
+
+test "an only_u_turn restriction is followed where other streets leave" {
+    // In from the west, on to the north is banned: round by node 1, where all must turn back.
+    let doc = cross_map()
+    doc.ways.retain { w => w.id == 12 }
+    map_node(mut doc, 8, -2.0, 0.0, "")
+    map_node(mut doc, 9, -1.0, 1.0, "")
+    map_way(mut doc, 30, [8, 2], "highway=residential oneway=yes")
+    map_way(mut doc, 31, [2, 9], "highway=residential oneway=yes")
+    map_way(mut doc, 13, [3, 1], "highway=residential")
+    map_restriction(mut doc, 100, "restriction=no_left_turn", 30, 2, 31)
+    map_restriction(mut doc, 101, "restriction=only_u_turn", 12, 1, 12)
+    let net = doc.network(.{})
+    assert net.route(net.node_of(8) ?? 0, net.node_of(9) ?? 0, .Length) is .Some(r) && r.edges.len() == 4
 }
