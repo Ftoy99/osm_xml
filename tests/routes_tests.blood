@@ -87,7 +87,7 @@ test "a restriction over a via way" {
     // Starting on the via way, or coming the other way, is free.
     assert net.route(net.node_of(4) ?? 0, b, .Length) is .Some(s) && s.edges.len() == 3
     let reach = net.reachable(a, .Length, 1.0e9)
-    assert reach.len() == 6 && reach[0].length == 0.0
+    assert reach.len() == 6 && reach[0].metres == 0.0
 }
 
 test "length, time, names and what can be reached" {
@@ -99,16 +99,16 @@ test "length, time, names and what can be reached" {
     map_way(mut doc, 11, [1, 2], "highway=primary name=Fast maxspeed=100")
     map_way(mut doc, 12, [2, 3], "highway=primary name=Fast maxspeed=100")
     let net = doc.network(.{})
-    let none = Route { length: 0.0, time: 0.0, edges: [], points: [], names: [] }
+    let none = Route { metres: 0.0, seconds: 0.0, edges: [], points: [], names: [] }
     let short = net.route(0, 2, .Length) ?? none.clone()
     let quick = net.route(0, 2, .Time) ?? none.clone()
     assert short.names == ["Short"] && short.points.len() == 2
-    assert quick.names == ["Fast"] && quick.length > short.length && quick.time < short.time
-    assert net.route(0, 0, .Length) is .Some(here) && here.edges.is_empty() && here.length == 0.0
+    assert quick.names == ["Fast"] && quick.metres > short.metres && quick.seconds < short.seconds
+    assert net.route(0, 0, .Length) is .Some(here) && here.edges.is_empty() && here.metres == 0.0
     assert net.route(0, 7, .Length).is_none()
     assert net.reachable(0, .Length, 0.0).len() == 1
-    assert net.reachable(0, .Length, short.length + 1.0).len() == 3
-    assert net.reachable(0, .Time, quick.time / 4.0).len() == 1
+    assert net.reachable(0, .Length, short.metres + 1.0).len() == 3
+    assert net.reachable(0, .Time, quick.seconds / 4.0).len() == 1
     assert net.reachable(0, .Length, std.f64.NAN).is_empty()
 }
 
@@ -116,12 +116,12 @@ test "nearest edge and routes between coordinates" {
     let doc = cross_map()
     let net = doc.network(.{})
     let near: LatLon = LatLon { lat: 0.0001, lon: -0.005 }
-    assert net.nearest(near) is .Some(s) && net.edges[s.edge].way == 12 && std.f64.abs(s.fraction - 0.5) < 0.01 && std.f64.abs(s.distance - 11.1) < 0.2
+    assert net.nearest(near) is .Some(s) && net.edges[s.edge].way == 12 && std.f64.abs(s.fraction - 0.5) < 0.01 && std.f64.abs(s.metres - 11.1) < 0.2
     let north: LatLon = LatLon { lat: 0.0025, lon: 0.0001 }
-    assert net.route_between(near, north, .Length) is .Some(r) && r.edges.len() == 2 && r.points.len() == 3 && std.f64.abs(r.length - 834.0) < 2.0
+    assert net.route_between(near, north, .Length) is .Some(r) && r.edges.len() == 2 && r.points.len() == 3 && std.f64.abs(r.metres - 834.0) < 2.0
     let further: LatLon = LatLon { lat: 0.0, lon: -0.002 }
-    assert net.route_between(near, further, .Length) is .Some(one) && one.edges.len() == 1 && one.points.len() == 2 && std.f64.abs(one.length - 333.6) < 2.0
-    assert net.route_between(further, near, .Length) is .Some(back) && back.edges.len() == 1 && std.f64.abs(back.length - 333.6) < 2.0
+    assert net.route_between(near, further, .Length) is .Some(one) && one.edges.len() == 1 && one.points.len() == 2 && std.f64.abs(one.metres - 333.6) < 2.0
+    assert net.route_between(further, near, .Length) is .Some(back) && back.edges.len() == 1 && std.f64.abs(back.metres - 333.6) < 2.0
     // Against a one-way street there is no way, which is an answer.
     let single = map_one("highway=residential oneway=yes").network(.{})
     let left: LatLon = LatLon { lat: 0.0, lon: 0.002 }
@@ -246,7 +246,7 @@ fn map_slow(doc: Document, net: Network, from: u64, to: u64) -> f64 {
     let cost: Vec<f64> = Vec.filled((count + 1) * count, std.f64.INFINITY)
     for a in 0..count {
         if net.edges[a].from == from {
-            cost[count * count + a] = net.edges[a].length
+            cost[count * count + a] = net.edges[a].metres
         }
     }
     let changed = true
@@ -261,7 +261,7 @@ fn map_slow(doc: Document, net: Network, from: u64, to: u64) -> f64 {
             let before: Option<u64> = if b == count { .None } else { .Some(b) }
             for c in 0..count {
                 if net.edges[c].from == net.edges[a].to && map_allowed(doc, net, before, a, c) {
-                    let through = cost[state] + net.edges[c].length
+                    let through = cost[state] + net.edges[c].metres
                     if through < cost[a * count + c] {
                         cost[a * count + c] = through
                         changed = true
@@ -287,7 +287,7 @@ test "routes equal a plain slow search" (seed: u64) {
             for to in 0..net.nodes.len() {
                 let slow = map_slow(doc, net, from, to)
                 if net.route(from, to, .Length) is .Some(r) {
-                    assert std.f64.abs(r.length - slow) < 1.0e-6
+                    assert std.f64.abs(r.metres - slow) < 1.0e-6
                     let again = net.route(from, to, .Length)
                     assert again is .Some(s) && s.edges == r.edges
                 } else {
@@ -314,6 +314,6 @@ test "the nearest edge equals a search of all of them" (seed: u64) {
             let y = a.lat + t * vy - at.lat
             best = std.f64.min(best, std.f64.sqrt(x * x + y * y) * 111195.08)
         }
-        assert net.nearest(at) is .Some(s) && std.f64.abs(s.distance - best) < 0.01
+        assert net.nearest(at) is .Some(s) && std.f64.abs(s.metres - best) < 0.01
     }
 }

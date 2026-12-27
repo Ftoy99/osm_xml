@@ -87,10 +87,10 @@ test "oneway, roundabouts and contraflow" {
 
 test "speeds come from maxspeed, then the class, which the caller may change" {
     let fast = map_one("highway=residential maxspeed=36").network(.{})
-    assert std.f64.abs(fast.edges[0].time - fast.edges[0].length / 10.0) < 1.0e-9
+    assert std.f64.abs(fast.edges[0].seconds - fast.edges[0].metres / 10.0) < 1.0e-9
     let mine: Vec<ClassSpeed> = [ClassSpeed { class: "residential", kmh: 72.0 }, ClassSpeed { class: "residential", kmh: -1.0 }]
     let changed = map_one("highway=residential").network(.{ speeds: mine })
-    assert std.f64.abs(changed.edges[0].time - changed.edges[0].length / 20.0) < 1.0e-9
+    assert std.f64.abs(changed.edges[0].seconds - changed.edges[0].metres / 20.0) < 1.0e-9
 }
 
 test "nodes between junctions are merged, gaps are counted, bollards stop cars" {
@@ -115,7 +115,7 @@ test "nodes between junctions are merged, gaps are counted, bollards stop cars" 
     doc.ways[0].refs = [1, 2, 99, 4, 5]
     let cut = doc.network(.{})
     assert cut.missing_nodes == 1 && cut.nodes.len() == 4 && cut.edges.len() == 4
-    assert cut.stats().edges == 4 && cut.stats().length > 2000.0 && cut.stats().length < 2500.0
+    assert cut.stats().edges == 4 && cut.stats().metres > 2000.0 && cut.stats().metres < 2500.0
 }
 
 test "the largest connected part leaves out islands and traps" {

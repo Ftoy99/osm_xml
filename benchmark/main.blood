@@ -16,7 +16,7 @@ fn routes(doc: osm_xml.Document) -> str {
     let metres = 0.0
     for i in 0..200 {
         if net.route((i * 7919) % n, (i * 104729 + 13) % n, .Length) is .Some(way) {
-            metres += way.length
+            metres += way.metres
         }
     }
     "$metres m"

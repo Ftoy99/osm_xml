@@ -72,9 +72,9 @@ test "lane counts from every combination of tags" {
             std.test.fail_msg("${c.0}: ${s.forward} ${s.backward} ${s.both_ways} ${t.len()}")
         }
     }
-    assert road_of("highway=residential width=8", false)?.0.width == 4.0
+    assert road_of("highway=residential width=8", false)?.0.width_metres == 4.0
     let (narrow, counted) = road_of("highway=residential width=2", false)?
-    assert narrow.width == 3.25 && narrow.default_width && counted.len() == 1
+    assert narrow.width_metres == 3.25 && narrow.default_width && counted.len() == 1
     assert road_of("highway=residential bridge=yes", false)?.0.level == 1 && road_of("highway=residential tunnel=yes", false)?.0.level == -1
     assert road_of("highway=residential bridge=yes layer=2", false)?.0.level == 2
     assert road_of("highway=residential tunnel=building_passage", false)?.0.level == 0
@@ -216,9 +216,9 @@ test "latitude limit, caller's classes and bad files" {
     assert roads_outcome("<osm>", 90.0) == "Syntax 0"
 
     let file = "<osm><way id=\"1\"><tag k=\"highway\" v=\"track\"/></way><way id=\"2\"><tag k=\"highway\" v=\"primary\"/></way></osm>"
-    let own: Vec<RoadClass> = [RoadClass { name: "track", rank: 0, lanes: 1, width: 4.0, kmh: 36.0 }]
+    let own: Vec<RoadClass> = [RoadClass { name: "track", rank: 0, lanes: 1, width_metres: 4.0, kmh: 36.0 }]
     let out = read_roads(file, RoadOptions { classes: own })?
-    assert out.roads.len() == 1 && out.roads[0].way == 1 && out.roads[0].width == 4.0 && close_to(out.roads[0].kmh_forward, 36.0)
+    assert out.roads.len() == 1 && out.roads[0].way == 1 && out.roads[0].width_metres == 4.0 && close_to(out.roads[0].kmh_forward, 36.0)
     assert skips(out.skipped) == "highway:primary=1;"
 }
 

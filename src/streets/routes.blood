@@ -12,10 +12,10 @@ pub enum RouteBy { Length, Time }
 /// A way through the network.
 @derive(Eq, Show)
 pub struct Route {
-    /// Metres.
-    pub length: f64
-    /// Seconds.
-    pub time: f64
+    /// The length.
+    pub metres: f64
+    /// The travel time.
+    pub seconds: f64
     /// Positions in `Network.edges`. Between two coordinates the first and last are travelled
     /// in part.
     pub edges: Vec<u64>
@@ -30,10 +30,10 @@ pub struct Route {
 pub struct Reach {
     /// Position in `Network.nodes`.
     pub node: u64
-    /// Metres.
-    pub length: f64
-    /// Seconds.
-    pub time: f64
+    /// The length.
+    pub metres: f64
+    /// The travel time.
+    pub seconds: f64
 }
 
 /// The point of the network nearest to a coordinate.
@@ -45,8 +45,8 @@ pub struct Snap {
     pub fraction: f64
     /// The point on the edge.
     pub place: LatLon
-    /// Metres from the coordinate asked about.
-    pub distance: f64
+    /// From the coordinate asked about.
+    pub metres: f64
 }
 
 // Turn restrictions. A search is at a node, or at the start of one or more restrictions: the
@@ -479,8 +479,8 @@ priv fn net_along(net: Network, from: u64, edges: Vec<u64>) -> Route {
     let time = 0.0
     let points: Vec<LatLon> = [net.nodes[from].place]
     for e in edges {
-        length += net.edges[e].length
-        time += net.edges[e].time
+        length += net.edges[e].metres
+        time += net.edges[e].seconds
         for i in 1..net.edges[e].points.len() {
             points.push(net.edges[e].points[i])
         }
@@ -496,7 +496,7 @@ priv fn net_route_of(net: Network, move edges: Vec<u64>, move points: Vec<LatLon
             names.push(name)
         }
     }
-    Route { length, time, edges, points, names }
+    Route { metres: length, seconds: time, edges, points, names }
 }
 
 /// The edges from the start to `state`.
@@ -532,8 +532,8 @@ pub fn Network.route(net: Network, from: u64, to: u64, by: RouteBy) -> Option<Ro
 }
 
 priv fn net_order(a: Route, b: Route, by: RouteBy) -> Ordering {
-    let x = if by == .Length { a.length } else { a.time }
-    let y = if by == .Length { b.length } else { b.time }
+    let x = if by == .Length { a.metres } else { a.seconds }
+    let y = if by == .Length { b.metres } else { b.seconds }
     if x < y { .Less } else if x > y { .Greater } else { net_path_order(a.edges, b.edges) }
 }
 
@@ -641,7 +641,7 @@ priv fn Network.flood(net: Network, from: u64, by: RouteBy, limit: f64, wanted: 
         let at = net.node_at(q.state)
         if !done[at] {
             done[at] = true
-            out.push(Reach { node: at, length: label.length, time: label.time })
+            out.push(Reach { node: at, metres: label.length, seconds: label.time })
             if !wanted.is_empty() && wanted[at] {
                 missing -= 1
                 if missing == 0 {
@@ -684,7 +684,7 @@ pub fn Network.table(net: Network, from: Vec<u64>, to: Vec<u64>, by: RouteBy) ->
     for s in from {
         let found = net.flood(s, by, std.f64.INFINITY, wanted, left)
         for r in found {
-            value[r.node] = .Some(if by == .Length { r.length } else { r.time })
+            value[r.node] = .Some(if by == .Length { r.metres } else { r.seconds })
         }
         let row: Vec<Option<f64>> = []
         for t in to {
@@ -716,8 +716,8 @@ priv fn net_cut(e: NetworkEdge, from: f64, to: f64, mut out: Vec<LatLon>) {
         let b = e.points[i]
         let step = net_straight(a, b)
         let next = along + step
-        let low = from * e.length
-        let high = to * e.length
+        let low = from * e.metres
+        let high = to * e.metres
         if out.is_empty() && next >= low {
             out.push(net_between(a, b, if step > 0.0 { (low - along) / step } else { 0.0 }))
         }
@@ -761,12 +761,12 @@ pub fn Network.route_between(net: Network, from: LatLon, to: LatLon, by: RouteBy
             let share = g.1 - (1.0 - s.1)
             if s.0 == g.0 && share >= 0.0 {
                 let e = net.edges[s.0]
-                let cost = share * if by == .Length { e.length } else { e.time }
+                let cost = share * if by == .Length { e.metres } else { e.seconds }
                 if cost < best {
                     best = cost
                     direct = .Some((s.0, 1.0 - s.1, g.1))
-                    length = share * e.length
-                    time = share * e.time
+                    length = share * e.metres
+                    time = share * e.seconds
                 }
             }
         }
@@ -777,8 +777,8 @@ pub fn Network.route_between(net: Network, from: LatLon, to: LatLon, by: RouteBy
         let e = net.edges[s.0]
         let p = net.rules.start[s.0]
         let state = if p == std.u64.MAX { e.to } else { net.nodes.len() + p }
-        let l = s.1 * e.length
-        let t = s.1 * e.time
+        let l = s.1 * e.metres
+        let t = s.1 * e.seconds
         let label = Label { cost: if by == .Length { l } else { t }, length: l, time: t, state: std.u64.MAX, edge: s.0 }
         Frontier.offer(mut f, state, label) { => net.ahead(e.to, goal, by) }
     }
@@ -988,6 +988,6 @@ pub fn Network.nearest(net: Network, at: LatLon) -> Option<Snap> {
         along += net_straight(e.points[i - 1], e.points[i])
     }
     along += net_straight(e.points[k - 1], place)
-    let fraction = if e.length > 0.0 { std.f64.clamp(along / e.length, 0.0, 1.0) } else { 0.0 }
-    .Some(Snap { edge, fraction, place, distance: std.f64.sqrt(best) })
+    let fraction = if e.metres > 0.0 { std.f64.clamp(along / e.metres, 0.0, 1.0) } else { 0.0 }
+    .Some(Snap { edge, fraction, place, metres: std.f64.sqrt(best) })
 }

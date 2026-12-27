@@ -25,7 +25,7 @@ fn describe(text: str) -> str fails { osm_xml.Error } {
         let from = osm_xml.LatLon { lat: b.min_lat, lon: b.min_lon }
         let to = osm_xml.LatLon { lat: b.max_lat, lon: b.max_lon }
         if net.route_between(from, to, .Length) is .Some(way) {
-            out.push("on foot from corner to corner: ${std.f64.round(way.length)} m, ${std.f64.round(way.time / 60.0)} min\n")
+            out.push("on foot from corner to corner: ${std.f64.round(way.metres)} m, ${std.f64.round(way.seconds / 60.0)} min\n")
         }
     }
     out

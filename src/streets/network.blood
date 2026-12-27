@@ -45,10 +45,10 @@ pub struct NetworkEdge {
     pub from: u64
     /// Where the edge ends.
     pub to: u64
-    /// Metres.
-    pub length: f64
-    /// Seconds.
-    pub time: f64
+    /// The length.
+    pub metres: f64
+    /// The travel time.
+    pub seconds: f64
     /// The id of the OpenStreetMap way.
     pub way: i64
     /// The `name` tag, or `ref`, or empty.
@@ -99,12 +99,12 @@ pub struct NetworkStats {
     pub nodes: u64
     /// Directed.
     pub edges: u64
-    /// Metres of street.
-    pub length: f64
+    /// Of all streets together, two-way ones once.
+    pub metres: f64
     /// Pieces of street, two-way ones once.
     pub streets: u64
-    /// Metres.
-    pub street_length: f64
+    /// The average length of a piece of street.
+    pub street_metres: f64
     /// Ends of streets per node; a loop has both at its node.
     pub streets_per_node: f64
     /// Nodes with one street.
@@ -122,7 +122,7 @@ pub fn Network.stats(net: Network) -> NetworkStats {
     for i in 0..net.edges.len() {
         if i < (net.twin[i] ?? std.u64.MAX) {
             let e = net.edges[i]
-            length += e.length
+            length += e.metres
             straight += net_straight(net.nodes[e.from].place, net.nodes[e.to].place)
             streets += 1
             at[e.from] += 1
@@ -136,8 +136,8 @@ pub fn Network.stats(net: Network) -> NetworkStats {
         }
     }
     NetworkStats {
-        nodes: net.nodes.len(), edges: net.edges.len(), length, streets, dead_ends,
-        street_length: if streets == 0 { 0.0 } else { length / streets.to_f64() },
+        nodes: net.nodes.len(), edges: net.edges.len(), metres: length, streets, dead_ends,
+        street_metres: if streets == 0 { 0.0 } else { length / streets.to_f64() },
         streets_per_node: if net.nodes.is_empty() { 0.0 } else { (2 * streets).to_f64() / net.nodes.len().to_f64() },
         circuity: if straight > 0.0 { length / straight } else { 0.0 },
     }
@@ -262,7 +262,7 @@ priv fn net_travel(way: Way, options: NetworkOptions, classes: Vec<RoadClass>) -
         ways = net_oneway(value_of(way.tags, "oneway:foot") ?? "")
     } else {
         // The roads reader reads `oneway` and `maxspeed`, so both agree.
-        let row = RoadClass { name: highway.clone(), rank: 0, lanes: 1, width: 3.0, kmh }
+        let row = RoadClass { name: highway.clone(), rank: 0, lanes: 1, width_metres: 3.0, kmh }
         let ignored: Vec<Skipped> = []
         let road = read_road(way, 0, row, false, mut ignored)
         along = if road.reversed { road.kmh_backward } else { road.kmh_forward }
@@ -324,13 +324,13 @@ priv fn Draft.add(mut d: Draft, way: Way, from: u64, to: u64, move points: Vec<L
     let first = d.edges.len()
     let both = travel.forward > 0.0 && travel.backward > 0.0
     if travel.forward > 0.0 {
-        d.edges.push(NetworkEdge { from, to, length, time: length / travel.forward, way: way.id, name: name.clone(), points: points.clone() })
+        d.edges.push(NetworkEdge { from, to, metres: length, seconds: length / travel.forward, way: way.id, name: name.clone(), points: points.clone() })
         d.along.push(true)
         d.twin.push(if both { Option.Some(first + 1) } else { .None })
     }
     if travel.backward > 0.0 {
         points.reverse()
-        d.edges.push(NetworkEdge { from: to, to: from, length, time: length / travel.backward, way: way.id, name, points })
+        d.edges.push(NetworkEdge { from: to, to: from, metres: length, seconds: length / travel.backward, way: way.id, name, points })
         d.along.push(false)
         d.twin.push(if both { Option.Some(first) } else { .None })
     }
@@ -445,10 +445,10 @@ priv fn net_finish(move nodes: Vec<NetworkNode>, move edges: Vec<NetworkEdge>, m
     let top_speed = 1.0
     for i in 0..edges.len() {
         let from = edges[i].from
-        out[next[from]] = Arc { edge: i, to: edges[i].to, length: edges[i].length, time: edges[i].time }
+        out[next[from]] = Arc { edge: i, to: edges[i].to, length: edges[i].metres, time: edges[i].seconds }
         next[from] += 1
-        if edges[i].time > 0.0 {
-            top_speed = std.f64.max(top_speed, edges[i].length / edges[i].time)
+        if edges[i].seconds > 0.0 {
+            top_speed = std.f64.max(top_speed, edges[i].metres / edges[i].seconds)
         }
     }
     let tree = net_tree(edges, twin)

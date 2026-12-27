@@ -63,7 +63,7 @@ pub fn Network.graphml(net: Network) -> str fails { std.Malformed } {
     }
     for i in 0..net.edges.len() {
         let e = net.edges[i]
-        out.push_str("<edge id=\"$i\" source=\"${net.nodes[e.from].id}\" target=\"${net.nodes[e.to].id}\"><data key=\"length\">${e.length}</data><data key=\"travel_time\">${e.time}</data><data key=\"osmid\">${e.way}</data><data key=\"name\">")
+        out.push_str("<edge id=\"$i\" source=\"${net.nodes[e.from].id}\" target=\"${net.nodes[e.to].id}\"><data key=\"length\">${e.metres}</data><data key=\"travel_time\">${e.seconds}</data><data key=\"osmid\">${e.way}</data><data key=\"name\">")
         graph_escaped(mut out, e.name)
         out.push_str("</data><data key=\"geometry\">LINESTRING (")
         for k in 0..e.points.len() {
