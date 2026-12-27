@@ -184,64 +184,102 @@ priv fn count(mut list: Vec<Skipped>, what: str) {
 
 /// Reads the roads for cars of a `.osm` file and what stands along them.
 pub fn read_roads(text: str, options: RoadOptions) -> Roads fails { Error } {
-    let classes: Vec<RoadClass> = if options.classes.is_empty() { default_road_classes() } else { options.classes.clone() }
+    let classes = classes_of(options)
     let reader = Reader.new(options.read)
-    let out = Roads { nodes: [], roads: [], marks: [], turning_circles: [], restrictions: [], buildings: [], skipped: [] }
-    // Roads are read after all nodes, so that the counts of their tags come last.
+    let out = no_roads()
     let ways: Vec<(u64, Way)> = []
     let sent: u64 = 0
     while true {
-        match next_from(mut reader, text, mut sent)? {
-            .Node(n) => {
-                if !n.deleted {
-                    if !(std.f64.abs(n.lat) <= options.max_lat) {
-                        fail Error { kind: .BadValue, id: n.id, at: reader.scanner.offset(), what: "lat is out of range" }
-                    }
-                    out.nodes.push(Position { id: n.id, lat: n.lat, lon: n.lon })
-                    read_mark(n.id, n.tags, mut out)
-                }
-            },
-            .Way(w) => {
-                if !w.deleted {
-                    let way = w.clone()
-                    way.refs.clear()
-                    for r in w.refs {
-                        if way.refs.is_empty() || way.refs[way.refs.len() - 1] != r {
-                            way.refs.push(r)
-                        }
-                    }
-                    let highway = value_of(way.tags, "highway") ?? ""
-                    if highway.is_empty() {
-                        if (value_of(way.tags, "building") ?? "no") != "no" {
-                            if way.refs.len() >= 4 && way.refs[0] == way.refs[way.refs.len() - 1] {
-                                out.buildings.push(way.refs.clone())
-                            } else {
-                                count(mut out.skipped, "building without a closed outline")
-                            }
-                        }
-                    } else if road_class(classes, way.tags, highway, mut out.skipped) is .Some(class) {
-                        for t in way.tags {
-                            if t.key.starts_with("parking:") && t.value != "no" && t.value != "none" && !t.value.starts_with("no_") {
-                                count(mut out.skipped, "parking along a road")
-                                break
-                            }
-                        }
-                        ways.push((class, way.clone()))
-                    }
-                }
-            },
-            .Relation(x) => {
-                if !x.deleted {
-                    if (value_of(x.tags, "building") ?? "no") != "no" {
-                        count(mut out.skipped, "building made of several outlines")
-                    }
-                    read_restriction(x.id, x.tags, x.members, mut out)
-                }
-            },
-            .Bounds(_) | .NeedMore => {},
-            .Eof => break,
+        let step = next_from(mut reader, text, mut sent)?
+        if step is .Eof {
+            break
         }
+        gather(step, reader.scanner.offset(), classes, options, mut out, mut ways)?
     }
+    finish_roads(ways, classes, options, move out)
+}
+
+/// The same for a document that is already in memory, from any format. `options.read` is not
+/// used, and `Error.at` is 0.
+pub fn Document.roads(doc: Document, options: RoadOptions) -> Roads fails { Error } {
+    let classes = classes_of(options)
+    let out = no_roads()
+    let ways: Vec<(u64, Way)> = []
+    for n in doc.nodes {
+        gather(.Node(n.clone()), 0, classes, options, mut out, mut ways)?
+    }
+    for w in doc.ways {
+        gather(.Way(w.clone()), 0, classes, options, mut out, mut ways)?
+    }
+    for x in doc.relations {
+        gather(.Relation(x.clone()), 0, classes, options, mut out, mut ways)?
+    }
+    finish_roads(ways, classes, options, move out)
+}
+
+priv fn classes_of(options: RoadOptions) -> Vec<RoadClass> {
+    if options.classes.is_empty() { default_road_classes() } else { options.classes.clone() }
+}
+
+priv fn no_roads() -> Roads {
+    Roads { nodes: [], roads: [], marks: [], turning_circles: [], restrictions: [], buildings: [], skipped: [] }
+}
+
+/// Takes one element. Roads wait in `ways` with their class until all nodes are there, so that
+/// the counts of their tags come last.
+priv fn gather(step: Step, at: u64, classes: Vec<RoadClass>, options: RoadOptions, mut out: Roads, mut ways: Vec<(u64, Way)>) fails { Error } {
+    match step {
+        .Node(n) => {
+            if !n.deleted {
+                if !(std.f64.abs(n.lat) <= options.max_lat) {
+                    fail Error { kind: .BadValue, id: n.id, at, what: "lat is out of range" }
+                }
+                out.nodes.push(Position { id: n.id, lat: n.lat, lon: n.lon })
+                read_mark(n.id, n.tags, mut out)
+            }
+        },
+        .Way(w) => {
+            if !w.deleted {
+                let way = w.clone()
+                way.refs.clear()
+                for r in w.refs {
+                    if way.refs.is_empty() || way.refs[way.refs.len() - 1] != r {
+                        way.refs.push(r)
+                    }
+                }
+                let highway = value_of(way.tags, "highway") ?? ""
+                if highway.is_empty() {
+                    if (value_of(way.tags, "building") ?? "no") != "no" {
+                        if way.refs.len() >= 4 && way.refs[0] == way.refs[way.refs.len() - 1] {
+                            out.buildings.push(way.refs.clone())
+                        } else {
+                            count(mut out.skipped, "building without a closed outline")
+                        }
+                    }
+                } else if road_class(classes, way.tags, highway, mut out.skipped) is .Some(class) {
+                    for t in way.tags {
+                        if t.key.starts_with("parking:") && t.value != "no" && t.value != "none" && !t.value.starts_with("no_") {
+                            count(mut out.skipped, "parking along a road")
+                            break
+                        }
+                    }
+                    ways.push((class, way.clone()))
+                }
+            }
+        },
+        .Relation(x) => {
+            if !x.deleted {
+                if (value_of(x.tags, "building") ?? "no") != "no" {
+                    count(mut out.skipped, "building made of several outlines")
+                }
+                read_restriction(x.id, x.tags, x.members, mut out)
+            }
+        },
+        .Bounds(_) | .NeedMore | .Eof => {},
+    }
+}
+
+priv fn finish_roads(ways: Vec<(u64, Way)>, classes: Vec<RoadClass>, options: RoadOptions, move out: Roads) -> Roads {
     // Sorted and without repeats, so that callers can search them by id. The sort need not be
     // stable, so repeats of an id are ordered by position.
     out.nodes.sort_by { (a: Position, b: Position) -> Ordering =>

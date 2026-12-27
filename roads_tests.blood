@@ -237,3 +237,11 @@ test "the more specific restriction key wins" {
     let found = read_roads(text, RoadOptions {})?
     assert found.restrictions.len() == 1 && found.restrictions[0].only
 }
+
+test "a document gives the same roads as its text" {
+    let text = "<osm><node id=\"2\" lat=\"1\" lon=\"2\"><tag k=\"highway\" v=\"stop\"/></node><node id=\"1\" lat=\"1\" lon=\"2.1\"/><node id=\"1\" lat=\"1\" lon=\"2.2\"/><way id=\"9\"><nd ref=\"1\"/><nd ref=\"1\"/><nd ref=\"2\"/><tag k=\"highway\" v=\"primary\"/><tag k=\"lanes\" v=\"many\"/></way><relation id=\"5\"><tag k=\"building\" v=\"yes\"/></relation></osm>"
+    let a = read_roads(text, RoadOptions {})?
+    let b = parse(text, Options {})?.roads(RoadOptions {})?
+    assert a.roads.len() == 1 && a.marks.len() == 1 && a.skipped.len() == 3
+    assert a.nodes == b.nodes && a.roads == b.roads && a.marks == b.marks && a.restrictions == b.restrictions && a.skipped == b.skipped
+}

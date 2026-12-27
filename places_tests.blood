@@ -1,0 +1,82 @@
+namespace osm_xml
+
+priv fn shop(id: i64, lat: f64, lon: f64, what: str) -> Node {
+    Node { id, lat, lon, tags: [Tag { key: "shop", value: what.clone() }] }
+}
+
+test "places from nodes and areas by key and values" {
+    let doc = Document {
+        nodes: [
+            shop(1, 0.0, 0.0, "bakery"), shop(2, 0.0, 0.001, "butcher"), Node { id: 3, lat: 0.0, lon: 0.0 },
+            Node { id: 4, lat: 0.0, lon: 0.001 }, Node { id: 5, lat: 0.001, lon: 0.0 },
+        ],
+        ways: [Way { id: 7, refs: [3, 4, 5, 3], tags: [Tag { key: "shop", value: "mall" }, Tag { key: "name", value: "Hall" }] }],
+    }
+    let areas = doc.areas()
+    assert doc.places(areas, "shop", []).len() == 3
+    let two = doc.places(areas, "shop", ["bakery", "mall"])
+    assert two.len() == 2 && two[0].id == 1 && two[1].kind == .Way && two[1].name == "Hall"
+    assert areas.areas[0].contains(two[1].at)
+    assert doc.places(areas, "amenity", []).len() == 0
+}
+
+test "nearest and within agree with looking at every place" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let all: Vec<Place> = []
+    for i in 0..300 {
+        // Around the 180th meridian and, every other seed, a pole.
+        let lat = rng.range_f64(-0.5, 0.5) + if seed % 2 == 0 { 0.0 } else { 89.4 }
+        let lon = turn(180.0 + rng.range_f64(-0.5, 0.5))
+        all.push(Place { kind: .Node, id: i.cast_signed(), at: LatLon { lat, lon }, name: "", tags: [] })
+    }
+    let p = LatLon { lat: if seed % 2 == 0 { 0.1 } else { 89.5 }, lon: -179.9 }
+    let far: Vec<f64> = []
+    for place in all {
+        far.push(apart(p, place.at))
+    }
+    std.slice.sort_f64(mut far)
+    let index = PlaceIndex.new(move all)
+    let near = index.nearest(p, 5)
+    assert near.len() == 5
+    for k in 0..5 {
+        assert near[k].metres == far[k]
+    }
+    let close = index.within(p, 20000.0)
+    let want: u64 = 0
+    for d in far {
+        if d <= 20000.0 {
+            want += 1
+        }
+    }
+    assert close.len() == want
+}
+
+test "boxes, and queries that have no answer" {
+    let index = PlaceIndex.new([
+        Place { kind: .Node, id: 1, at: LatLon { lat: 0.0, lon: 179.9 }, name: "", tags: [] },
+        Place { kind: .Node, id: 2, at: LatLon { lat: 0.0, lon: 0.0 }, name: "", tags: [] },
+    ])
+    let across = index.in_box(Bounds { min_lat: -1.0, min_lon: 179.0, max_lat: 1.0, max_lon: -179.0 })
+    assert across.len() == 1 && across[0].id == 1
+    assert index.in_box(Bounds { min_lat: -1.0, min_lon: -1.0, max_lat: 1.0, max_lon: 1.0 })[0].id == 2
+    let lost = LatLon { lat: std.f64.from_bits(0x7ff8_0000_0000_0000u64), lon: 0.0 }
+    assert index.nearest(lost, 3).len() == 0 && index.within(lost, 10.0).len() == 0
+    assert index.nearest(LatLon { lat: 0.0, lon: 0.0 }, 10).len() == 2
+    assert index.within(LatLon { lat: 0.0, lon: 0.0 }, -1.0).len() == 0
+}
+
+test "addresses and buildings, readable or not" {
+    let a = address([Tag { key: "addr:street", value: "Long Lane" }, Tag { key: "addr:housenumber", value: "12a" }])
+    assert a is .Some(x) && x.street == "Long Lane" && x.house_number == "12a" && x.city == ""
+    assert address([Tag { key: "name", value: "Long Lane" }]).is_none()
+    assert building([Tag { key: "building", value: "no" }]).is_none()
+    let tall = building([
+        Tag { key: "building", value: "yes" }, Tag { key: "height", value: "12.5 m" },
+        Tag { key: "min_height", value: "10'6\"" }, Tag { key: "building:levels", value: "many" },
+    ])
+    assert tall is .Some(b) && (b.height ?? 0.0) == 12.5 && std.f64.abs((b.min_height ?? 0.0) - 3.2004) < 1.0e-9
+    assert tall is .Some(b) && b.levels.is_none()
+    for bad in ["", "-3", "nan", "inf", "tall", "'", "3'4", "m"] {
+        assert height_of(bad).is_none()
+    }
+}

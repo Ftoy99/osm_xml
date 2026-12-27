@@ -1,0 +1,753 @@
+/// Areas: closed ways, and `multipolygon` and `boundary` relations with their holes.
+///
+/// Edges are straight in latitude and longitude. An edge takes the short way round, so areas
+/// across the 180th meridian work; a ring around a pole is reported, not built.
+namespace osm_xml
+
+/// One closed line: the first node and point are repeated at the end. Outer rings run
+/// anticlockwise and holes clockwise, each from its smallest node id.
+@derive(Eq, Show)
+pub struct Ring {
+    pub nodes: Vec<i64>
+    pub points: Vec<LatLon>
+}
+
+/// An outer ring and the holes in it. An island in a hole is a polygon of its own.
+@derive(Eq, Show)
+pub struct Polygon {
+    pub outer: Ring
+    pub holes: Vec<Ring>
+}
+
+/// `kind` and `id` name the way or relation the area was made from.
+@derive(Eq, Show)
+pub struct Area {
+    pub kind: MemberKind
+    pub id: i64
+    pub tags: Vec<Tag>
+    pub polygons: Vec<Polygon>
+}
+
+/// Why something that should be an area is not one. `Open`: a ring does not close. `Crossing`:
+/// rings cross or share an edge. `Missing`: a member way or a node is deleted or not in the
+/// document. `Polar`: a ring goes round a pole. `TooComplex`: more work than real data needs.
+@derive(Copy, Eq, Show)
+pub enum ProblemKind { Open, Crossing, Missing, Polar, TooComplex }
+
+/// `node` is a node where the fault is, 0 where there is none to name. For a missing way it
+/// is the id of the way.
+@derive(Copy, Eq, Show)
+pub struct Problem {
+    pub kind: MemberKind
+    pub id: i64
+    pub what: ProblemKind
+    pub node: i64
+}
+
+@derive(Eq, Show)
+pub struct Areas {
+    pub areas: Vec<Area> = []
+    pub problems: Vec<Problem> = []
+}
+
+/// Whether the tags make a closed way an area rather than a round line (a roundabout, a
+/// fence): `area=no` or `area=yes` decides, else the list of the OSM wiki page
+/// "Overpass turbo/Polygon Features".
+pub fn tags_mean_area(tags: Vec<Tag>) -> bool {
+    if value_of(tags, "area") is .Some(v) {
+        return v != "no"
+    }
+    for t in tags {
+        let v: str = t.value.clone()
+        let yes = match t.key.clone() {
+            "area:highway" | "amenity" | "boundary" | "building" | "building:part" | "craft" | "golf" |
+            "historic" | "indoor" | "landuse" | "leisure" | "military" | "office" | "place" |
+            "public_transport" | "ruins" | "shop" | "tourism" => v != "no",
+            "aeroway" => v != "no" && v != "taxiway",
+            "man_made" => v != "no" && v != "cutline" && v != "embankment" && v != "pipeline",
+            "natural" => v != "no" && v != "coastline" && v != "cliff" && v != "ridge" && v != "arete" &&
+                v != "tree_row",
+            "barrier" => v == "city_wall" || v == "ditch" || v == "hedge" || v == "retaining_wall" ||
+                v == "wall" || v == "spikes",
+            "highway" => v == "services" || v == "rest_area" || v == "escape" || v == "elevator",
+            "power" => v == "plant" || v == "substation" || v == "generator" || v == "transformer",
+            "railway" => v == "station" || v == "turntable" || v == "roundhouse" || v == "platform",
+            "waterway" => v == "riverbank" || v == "dock" || v == "boatyard" || v == "dam",
+            _ => false,
+        }
+        if yes {
+            return true
+        }
+    }
+    false
+}
+
+/// The areas of the document: first those of closed ways whose tags mean an area, then those of
+/// relations, each in file order. A fault costs only the area it is in. Which rings are holes
+/// follows from how they lie in each other; the roles `outer` and `inner` are not trusted.
+pub fn Document.areas(doc: Document) -> Areas {
+    let index = doc.index()
+    let out = Areas {}
+    let refs: u64 = 0
+    for w in doc.ways {
+        refs += w.refs.len()
+    }
+    // Bounds the work when many relations name the same long way.
+    let spare: u64 = 32 * refs + 100_000
+    for i in 0..doc.ways.len() {
+        if doc.ways[i].deleted || !doc.ways[i].is_closed() || !tags_mean_area(doc.ways[i].tags) ||
+            index.way(doc.ways[i].id) != Option.Some(i) {
+            continue
+        }
+        let id = doc.ways[i].id
+        match try assemble(doc, index, [i], mut spare) {
+            .Ok(polygons) => out.areas.push(Area { kind: .Way, id, tags: doc.ways[i].tags.clone(), polygons }),
+            .Err(f) => out.problems.push(Problem { kind: .Way, id, what: f.what, node: f.node }),
+        }
+    }
+    for i in 0..doc.relations.len() {
+        if doc.relations[i].deleted || index.relation(doc.relations[i].id) != Option.Some(i) {
+            continue
+        }
+        let kind = value_of(doc.relations[i].tags, "type") ?? ""
+        if kind != "multipolygon" && kind != "boundary" {
+            continue
+        }
+        let id = doc.relations[i].id
+        let ways: Vec<u64> = []
+        let lost: Option<i64> = .None
+        for m in doc.relations[i].members {
+            if m.kind != .Way || (m.role != "outer" && m.role != "inner" && m.role != "") {
+                continue
+            }
+            if index.way(m.id) is .Some(w) && !doc.ways[w].deleted {
+                ways.push(w)
+            } else {
+                lost = .Some(m.id)
+            }
+        }
+        if lost is .Some(way) {
+            out.problems.push(Problem { kind: .Relation, id, what: .Missing, node: way })
+            continue
+        }
+        match try assemble(doc, index, ways, mut spare) {
+            .Ok(polygons) => out.areas.push(Area { kind: .Relation, id, tags: doc.relations[i].tags.clone(), polygons }),
+            .Err(f) => out.problems.push(Problem { kind: .Relation, id, what: f.what, node: f.node }),
+        }
+    }
+    out
+}
+
+@derive(Copy)
+priv struct Fault { what: ProblemKind, node: i64 }
+
+priv const NONE: u64 = 18446744073709551615
+
+priv fn turn(lon: f64) -> f64 {
+    lon - 360.0 * std.f64.floor((lon + 180.0) / 360.0)
+}
+
+/// Longitudes of a ring made continuous, the whole ring shifted to start in [-180, 180).
+priv fn unwrapped(points: Vec<LatLon>) -> Vec<f64> {
+    let x: Vec<f64> = []
+    if points.len() == 0 {
+        return x
+    }
+    x.push(points[0].lon)
+    let west = points[0].lon
+    for i in 1..points.len() {
+        let next = x[i - 1] + turn(points[i].lon - points[i - 1].lon)
+        x.push(next)
+        west = std.f64.min(west, next)
+    }
+    let shift = turn(west) - west
+    for v in mut x {
+        v += shift
+    }
+    x
+}
+
+priv fn assemble(doc: Document, index: Index, ways: [u64], mut spare: u64) -> Vec<Polygon> fails { Fault } {
+    // Edges between node ids, smaller first: member order and way direction are gone here.
+    let pairs: Vec<(i64, i64)> = []
+    let ids: Vec<i64> = []
+    for w in ways {
+        let count = doc.ways[w].refs.len()
+        if count > spare {
+            fail Fault { what: .TooComplex, node: 0 }
+        }
+        spare -= count
+        for k in 0..count {
+            let a = doc.ways[w].refs[k]
+            ids.push(a)
+            if k + 1 < count {
+                let b = doc.ways[w].refs[k + 1]
+                if a != b {
+                    pairs.push(if a < b { (a, b) } else { (b, a) })
+                }
+            }
+        }
+    }
+    ids.sort()
+    ids.dedup()
+    pairs.sort_by { (a: (i64, i64), b: (i64, i64)) -> Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    }
+    let at: Vec<LatLon> = []
+    for id in ids {
+        let .Some(n) = index.node(id) else {
+            fail Fault { what: .Missing, node: id }
+        }
+        let lat = doc.nodes[n].lat
+        let lon = doc.nodes[n].lon
+        if doc.nodes[n].deleted || !(std.f64.abs(lat) <= 90.0 && std.f64.abs(lon) <= 180.0) {
+            fail Fault { what: .Missing, node: id }
+        }
+        at.push(LatLon { lat, lon })
+    }
+    if pairs.len() == 0 {
+        fail Fault { what: .Open, node: 0 }
+    }
+    let ends: Vec<(u64, u64, u64)> = []
+    for e in 0..pairs.len() {
+        if e > 0 && pairs[e] == pairs[e - 1] {
+            fail Fault { what: .Crossing, node: pairs[e].0 }
+        }
+        let a = ids.binary_search(pairs[e].0) catch { std.NotFound => 0 }
+        let b = ids.binary_search(pairs[e].1) catch { std.NotFound => 0 }
+        ends.push((a, b, e))
+        ends.push((b, a, e))
+    }
+    ends.sort_by { (a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    }
+    // Node i has the ends first[i] to first[i + 1]; next[i] is the first one not yet walked.
+    let first: Vec<u64> = []
+    for i in 0..ends.len() {
+        while first.len() <= ends[i].0 {
+            first.push(i)
+        }
+    }
+    while first.len() <= ids.len() {
+        first.push(ends.len())
+    }
+    for i in 0..ids.len() {
+        if (first[i + 1] - first[i]) % 2 != 0 {
+            fail Fault { what: .Open, node: ids[i] }
+        }
+    }
+    let rings = cycles(first, ends, pairs.len())
+    nest(rings, ids, at, pairs.len())?
+}
+
+/// Splits the edges into rings that visit no node twice, starting at the smallest ids.
+priv fn cycles(first: Vec<u64>, ends: Vec<(u64, u64, u64)>, edges: u64) -> Vec<Vec<u64>> {
+    let nodes = first.len() - 1
+    let next = first.clone()
+    let used = Vec.filled(edges, false)
+    let place = Vec.filled(nodes, NONE)
+    let rings: Vec<Vec<u64>> = []
+    let path: Vec<u64> = []
+    for start in 0..nodes {
+        path.clear()
+        path.push(start)
+        place[start] = 0
+        while true {
+            let top = path[path.len() - 1]
+            while next[top] < first[top + 1] && used[ends[next[top]].2] {
+                next[top] += 1
+            }
+            if next[top] == first[top + 1] {
+                break
+            }
+            let to = ends[next[top]].1
+            used[ends[next[top]].2] = true
+            if place[to] == NONE {
+                place[to] = path.len()
+                path.push(to)
+                continue
+            }
+            let ring: Vec<u64> = []
+            for k in place[to]..path.len() {
+                ring.push(path[k])
+                if k > place[to] {
+                    place[path[k]] = NONE
+                }
+            }
+            ring.push(to)
+            path.truncate(place[to] + 1)
+            rings.push(move ring)
+        }
+        place[start] = NONE
+    }
+    rings
+}
+
+/// One edge in the plane, x the unwrapped longitude.
+@derive(Copy)
+priv struct Side {
+    x1: f64
+    y1: f64
+    x2: f64
+    y2: f64
+    a: u64
+    b: u64
+    ring: u64
+}
+
+priv fn orient(ax: f64, ay: f64, bx: f64, by: f64, cx: f64, cy: f64) -> i64 {
+    let v = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+    if v > 0.0 { 1 } else if v < 0.0 { -1 } else { 0 }
+}
+
+/// Whether two edges cross or lie on each other. Meeting at a point is allowed.
+priv fn cross(s: Side, t: Side, shift: f64) -> bool {
+    let u1 = t.x1 - shift
+    let u2 = t.x2 - shift
+    let o1 = orient(s.x1, s.y1, s.x2, s.y2, u1, t.y1)
+    let o2 = orient(s.x1, s.y1, s.x2, s.y2, u2, t.y2)
+    if o1 == 0 && o2 == 0 {
+        // On one line: compare along the longer axis of s.
+        let flat = std.f64.abs(s.x2 - s.x1) >= std.f64.abs(s.y2 - s.y1)
+        let (p, q) = if flat { (s.x1, s.x2) } else { (s.y1, s.y2) }
+        let (r, w) = if flat { (u1, u2) } else { (t.y1, t.y2) }
+        return std.f64.min(std.f64.max(p, q), std.f64.max(r, w)) > std.f64.max(std.f64.min(p, q), std.f64.min(r, w))
+    }
+    if s.a == t.a || s.a == t.b || s.b == t.a || s.b == t.b {
+        return false
+    }
+    o1 * o2 < 0 && orient(u1, t.y1, u2, t.y2, s.x1, s.y1) * orient(u1, t.y1, u2, t.y2, s.x2, s.y2) < 0
+}
+
+/// Checks that the rings do not cross and sorts them into outer rings and holes.
+priv fn nest(rings: Vec<Vec<u64>>, ids: Vec<i64>, at: Vec<LatLon>, edges: u64) -> Vec<Polygon> fails { Fault } {
+    let built: Vec<Ring> = []
+    let sides: Vec<Side> = []
+    let starts: Vec<u64> = []
+    for r in 0..rings.len() {
+        let points: Vec<LatLon> = []
+        let nodes: Vec<i64> = []
+        for n in rings[r] {
+            points.push(at[n])
+            nodes.push(ids[n])
+        }
+        let x = unwrapped(points)
+        if std.f64.abs(x[x.len() - 1] - x[0]) > 1.0 {
+            fail Fault { what: .Polar, node: nodes[0] }
+        }
+        starts.push(sides.len())
+        for k in 1..points.len() {
+            sides.push(Side {
+                x1: x[k - 1], y1: points[k - 1].lat, x2: x[k], y2: points[k].lat,
+                a: rings[r][k - 1], b: rings[r][k], ring: r,
+            })
+        }
+        built.push(Ring { nodes, points })
+    }
+    let boxes: Vec<Rect> = []
+    for s in sides {
+        boxes.push(Rect {
+            x1: std.f64.min(s.x1, s.x2), y1: std.f64.min(s.y1, s.y2),
+            x2: std.f64.max(s.x1, s.x2), y2: std.f64.max(s.y1, s.y2),
+        })
+    }
+    let tree = Tree.new(boxes)
+    let work: u64 = 512 * edges + 1_000_000
+    let near: Vec<u64> = []
+    let offsets = [-360.0f64, 0.0, 360.0]
+    let all = boxes[0]
+    for b in boxes {
+        all = all.join(b)
+    }
+    for i in 0..sides.len() {
+        for shift in offsets {
+            let b = boxes[i]
+            if b.x2 + shift < all.x1 || b.x1 + shift > all.x2 {
+                continue
+            }
+            near.clear()
+            tree.find(Rect { x1: b.x1 + shift, y1: b.y1, x2: b.x2 + shift, y2: b.y2 }, mut near, mut work)
+            if work == 0 {
+                fail Fault { what: .TooComplex, node: ids[sides[i].a] }
+            }
+            for j in near {
+                if j != i && cross(sides[i], sides[j], shift) {
+                    fail Fault { what: .Crossing, node: ids[sides[i].a] }
+                }
+            }
+        }
+    }
+    // The rings around each ring: a line east from the middle of one of its edges crosses
+    // each of them an odd number of times.
+    let around: Vec<Vec<u64>> = []
+    for r in 0..built.len() {
+        let s = sides[starts[r]]
+        let px = (s.x1 + s.x2) / 2.0
+        let py = (s.y1 + s.y2) / 2.0
+        let crossed: Vec<u64> = []
+        for shift in offsets {
+            near.clear()
+            tree.find(Rect { x1: px + shift, y1: py, x2: 1000.0, y2: py }, mut near, mut work)
+            if work == 0 {
+                fail Fault { what: .TooComplex, node: ids[s.a] }
+            }
+            for j in near {
+                let t = sides[j]
+                if t.ring != r && (t.y1 > py) != (t.y2 > py) &&
+                    t.x1 + (py - t.y1) / (t.y2 - t.y1) * (t.x2 - t.x1) > px + shift {
+                    crossed.push(t.ring)
+                }
+            }
+        }
+        crossed.sort()
+        let outside: Vec<u64> = []
+        let odd = false
+        for k in 0..crossed.len() {
+            odd = !odd
+            if k + 1 == crossed.len() || crossed[k + 1] != crossed[k] {
+                if odd {
+                    outside.push(crossed[k])
+                }
+                odd = false
+            }
+        }
+        around.push(move outside)
+    }
+    let order: Vec<(Vec<i64>, u64)> = []
+    for r in 0..built.len() {
+        built[r] = turned(built[r], around[r].len() % 2 == 0)
+        order.push((built[r].nodes.clone(), r))
+    }
+    order.sort_by { (a: (Vec<i64>, u64), b: (Vec<i64>, u64)) -> Ordering => compare_ids(a.0, b.0) }
+    let polygons: Vec<Polygon> = []
+    let polygon = Vec.filled(built.len(), NONE)
+    for entry in order {
+        let r = entry.1
+        if around[r].len() % 2 == 0 {
+            polygon[r] = polygons.len()
+            polygons.push(Polygon { outer: built[r].clone(), holes: [] })
+        }
+    }
+    for entry in order {
+        let r = entry.1
+        let depth = around[r].len()
+        if depth % 2 == 1 {
+            for parent in around[r] {
+                if around[parent].len() == depth - 1 && polygon[parent] != NONE {
+                    polygons[polygon[parent]].holes.push(built[r].clone())
+                    break
+                }
+            }
+        }
+    }
+    polygons
+}
+
+priv fn compare_ids(a: Vec<i64>, b: Vec<i64>) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] {
+            return a[i].cmp(b[i])
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+/// The ring from its smallest node id, anticlockwise if `anticlockwise`.
+priv fn turned(ring: Ring, anticlockwise: bool) -> Ring {
+    let count = ring.nodes.len() - 1
+    let least: u64 = 0
+    for i in 1..count {
+        if ring.nodes[i] < ring.nodes[least] {
+            least = i
+        }
+    }
+    let forward = (signed_size(ring.points) > 0.0) == anticlockwise
+    let out = Ring { nodes: [], points: [] }
+    for k in 0..=count {
+        let i = if forward { (least + k) % count } else { (least + count - k % count) % count }
+        out.nodes.push(ring.nodes[i])
+        out.points.push(ring.points[i])
+    }
+    out
+}
+
+/// Square metres on a sphere, positive for an anticlockwise ring.
+priv fn signed_size(points: Vec<LatLon>) -> f64 {
+    let x = unwrapped(points)
+    let degree = std.f64.PI / 180.0
+    let total = 0.0
+    if points.len() == 0 {
+        return total
+    }
+    let base = std.f64.sin(points[0].lat * degree)
+    for i in 1..points.len() {
+        let up = std.f64.sin(points[i - 1].lat * degree) + std.f64.sin(points[i].lat * degree) - 2.0 * base
+        total += (x[i - 1] - x[i]) * degree * up / 2.0
+    }
+    total * EARTH_RADIUS * EARTH_RADIUS
+}
+
+priv fn polygon_size(p: Polygon) -> f64 {
+    let total = std.f64.abs(signed_size(p.outer.points))
+    for h in p.holes {
+        total -= std.f64.abs(signed_size(h.points))
+    }
+    total
+}
+
+/// The size in square metres on a sphere, holes taken off.
+pub fn Area.square_metres(a: Area) -> f64 {
+    let total = 0.0
+    for p in a.polygons {
+        total += polygon_size(p)
+    }
+    total
+}
+
+priv fn odd_east(points: Vec<LatLon>, p: LatLon) -> bool {
+    let x = unwrapped(points)
+    let inside = false
+    if points.len() == 0 {
+        return inside
+    }
+    let west = x[0]
+    for v in x {
+        west = std.f64.min(west, v)
+    }
+    let px = west + std.f64.rem_euclid(p.lon - west, 360.0)
+    for i in 1..points.len() {
+        let y1 = points[i - 1].lat
+        let y2 = points[i].lat
+        if (y1 > p.lat) != (y2 > p.lat) && x[i - 1] + (p.lat - y1) / (y2 - y1) * (x[i] - x[i - 1]) > px {
+            inside = !inside
+        }
+    }
+    inside
+}
+
+/// Whether the point is in the area and not in a hole. On the edge it may be either.
+pub fn Area.contains(a: Area, p: LatLon) -> bool {
+    let inside = false
+    for polygon in a.polygons {
+        inside = inside != odd_east(polygon.outer.points, p)
+        for h in polygon.holes {
+            inside = inside != odd_east(h.points, p)
+        }
+    }
+    inside
+}
+
+/// A point inside the largest polygon, for a label or a distance. It is the middle of the
+/// widest stretch halfway up, not the centroid.
+pub fn Area.center(a: Area) -> LatLon {
+    if a.polygons.len() == 0 {
+        return LatLon { lat: 0.0, lon: 0.0 }
+    }
+    let largest: u64 = 0
+    let size = polygon_size(a.polygons[0])
+    for i in 1..a.polygons.len() {
+        let next = polygon_size(a.polygons[i])
+        if next > size {
+            largest = i
+            size = next
+        }
+    }
+    let south = 90.0
+    let north = -90.0
+    for p in a.polygons[largest].outer.points {
+        south = std.f64.min(south, p.lat)
+        north = std.f64.max(north, p.lat)
+    }
+    // A height between two rows of corners, so that the line meets no corner.
+    let middle = (south + north) / 2.0
+    let below = south
+    let above = north
+    for p in a.polygons[largest].outer.points {
+        if p.lat <= middle { below = std.f64.max(below, p.lat) } else { above = std.f64.min(above, p.lat) }
+    }
+    for h in a.polygons[largest].holes {
+        for p in h.points {
+            if p.lat <= middle { below = std.f64.max(below, p.lat) } else { above = std.f64.min(above, p.lat) }
+        }
+    }
+    let y = (below + above) / 2.0
+    let meets: Vec<f64> = []
+    let west = unwrapped(a.polygons[largest].outer.points)[0]
+    meet(a.polygons[largest].outer.points, west, y, mut meets)
+    for h in a.polygons[largest].holes {
+        meet(h.points, west, y, mut meets)
+    }
+    std.slice.sort_f64(mut meets)
+    let best = a.polygons[largest].outer.points[0]
+    let width = 0.0
+    loop (i: u64 = 0) {
+        if i + 1 >= meets.len() {
+            break
+        }
+        if meets[i + 1] - meets[i] > width {
+            width = meets[i + 1] - meets[i]
+            best = LatLon { lat: y, lon: turn((meets[i] + meets[i + 1]) / 2.0) }
+        }
+        continue(i + 2)
+    }
+    best
+}
+
+/// The longitudes where a ring passes the height `y`, in the turn of the world nearest `near`.
+priv fn meet(points: Vec<LatLon>, near: f64, y: f64, mut out: Vec<f64>) {
+    let x = unwrapped(points)
+    if x.len() == 0 {
+        return
+    }
+    let shift = 360.0 * std.f64.floor((near - x[0]) / 360.0 + 0.5)
+    for i in 1..points.len() {
+        let y1 = points[i - 1].lat
+        let y2 = points[i].lat
+        if (y1 > y) != (y2 > y) {
+            out.push(x[i - 1] + (y - y1) / (y2 - y1) * (x[i] - x[i - 1]) + shift)
+        }
+    }
+}
+
+/// The smallest box around the area. Across the 180th meridian `min_lon` is greater than
+/// `max_lon`: the box runs east from `min_lon` to `max_lon`.
+pub fn Area.bounds(a: Area) -> Bounds {
+    let south = 90.0
+    let north = -90.0
+    let spans: Vec<(f64, f64)> = []
+    let end = -1000.0
+    for polygon in a.polygons {
+        let x = unwrapped(polygon.outer.points)
+        if x.len() == 0 {
+            continue
+        }
+        let west = x[0]
+        let east = x[0]
+        for i in 0..x.len() {
+            west = std.f64.min(west, x[i])
+            east = std.f64.max(east, x[i])
+            south = std.f64.min(south, polygon.outer.points[i].lat)
+            north = std.f64.max(north, polygon.outer.points[i].lat)
+        }
+        spans.push((west, east))
+        end = std.f64.max(end, east)
+    }
+    spans.sort_by { (a: (f64, f64), b: (f64, f64)) -> Ordering =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal }
+    }
+    // The box starts after the widest gap round the globe.
+    let reach = end - 360.0
+    let edge = end
+    let gap = 0.0
+    let min_lon = -180.0
+    let max_lon = 180.0
+    for s in spans {
+        if s.0 - reach > gap {
+            gap = s.0 - reach
+            // Left as they are unless out of range, so that nothing is rounded.
+            min_lon = if s.0 < 180.0 { s.0 } else { s.0 - 360.0 }
+            max_lon = if edge <= 180.0 { edge } else { edge - 360.0 }
+        }
+        if s.1 > reach {
+            reach = s.1
+            edge = s.1
+        }
+    }
+    Bounds { min_lat: south, min_lon, max_lat: north, max_lon }
+}
+
+@derive(Copy)
+priv struct Rect {
+    x1: f64
+    y1: f64
+    x2: f64
+    y2: f64
+}
+
+priv fn Rect.meets(a: Rect, b: Rect) -> bool {
+    a.x1 <= b.x2 && b.x1 <= a.x2 && a.y1 <= b.y2 && b.y1 <= a.y2
+}
+
+priv fn Rect.join(a: Rect, b: Rect) -> Rect {
+    Rect {
+        x1: std.f64.min(a.x1, b.x1), y1: std.f64.min(a.y1, b.y1),
+        x2: std.f64.max(a.x2, b.x2), y2: std.f64.max(a.y2, b.y2),
+    }
+}
+
+priv const FAN: u64 = 16
+
+/// A packed tree of boxes, so that edges are not compared each with each.
+priv struct Tree {
+    order: Vec<u64>
+    // levels[0] holds the boxes in `order`; each next level one box for FAN of the one below.
+    levels: Vec<Vec<Rect>>
+}
+
+priv fn Tree.new(boxes: Vec<Rect>) -> Tree {
+    let keys: Vec<(f64, f64, u64)> = []
+    for i in 0..boxes.len() {
+        keys.push((boxes[i].x1 + boxes[i].x2, boxes[i].y1 + boxes[i].y2, i))
+    }
+    // Sort into upright strips, then each strip by height.
+    keys.sort_by { (a: (f64, f64, u64), b: (f64, f64, u64)) -> Ordering =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.2.cmp(b.2) }
+    }
+    let strip = std.num.max(FAN, FAN * std.f64.sqrt((boxes.len() / FAN).to_f64()).to_u64())
+    loop (from: u64 = 0) {
+        if from >= keys.len() {
+            break
+        }
+        let to = std.num.min(keys.len(), from + strip)
+        std.slice.sort_by(mut keys.items.slice_mut(from, to)) { (a: (f64, f64, u64), b: (f64, f64, u64)) -> Ordering =>
+            if a.1 < b.1 { Ordering.Less } else if a.1 > b.1 { Ordering.Greater } else { a.2.cmp(b.2) }
+        }
+        continue(to)
+    }
+    let order: Vec<u64> = []
+    let leaves: Vec<Rect> = []
+    for k in keys {
+        order.push(k.2)
+        leaves.push(boxes[k.2])
+    }
+    let levels: Vec<Vec<Rect>> = []
+    levels.push(move leaves)
+    while levels[levels.len() - 1].len() > FAN {
+        let top = levels.len() - 1
+        let up: Vec<Rect> = []
+        for i in 0..levels[top].len() {
+            if i % FAN == 0 {
+                up.push(levels[top][i])
+            } else {
+                up[i / FAN] = up[i / FAN].join(levels[top][i])
+            }
+        }
+        levels.push(move up)
+    }
+    Tree { order, levels }
+}
+
+/// Adds the numbers of the boxes that meet `q`. `work` falls by one for each box looked at;
+/// at 0 the search stops and the answer is not complete.
+priv fn Tree.find(tree: Tree, q: Rect, mut out: Vec<u64>, mut work: u64) {
+    let open: Vec<(u64, u64)> = []
+    let top = tree.levels.len() - 1
+    for i in 0..tree.levels[top].len() {
+        open.push((top, i))
+    }
+    while open.len() > 0 && work > 0 {
+        let (level, i) = open[open.len() - 1]
+        open.truncate(open.len() - 1)
+        work -= 1
+        if !tree.levels[level][i].meets(q) {
+            continue
+        }
+        if level == 0 {
+            out.push(tree.order[i])
+            continue
+        }
+        for k in i * FAN..std.num.min((i + 1) * FAN, tree.levels[level - 1].len()) {
+            open.push((level - 1, k))
+        }
+    }
+}
