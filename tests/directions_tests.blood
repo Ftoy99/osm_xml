@@ -226,6 +226,23 @@ test "turning back, and routes that do not fit" {
     assert net.directions(odd).is_some()
 }
 
+/// Checks that each step is as long as the shape up to the next one. Gives the number of steps.
+fn step_lengths(net: Network, route: Route) -> u64 {
+    let _ = step_told(net, route)
+    let steps = net.directions(route) ?? []
+    let at: u64 = 0
+    for i in 1..steps.len() {
+        let piece: Vec<LatLon> = [route.points[at]]
+        while at + 1 < route.points.len() && (i + 1 == steps.len() || net_straight(route.points[at], steps[i].place) > 0.01) {
+            at += 1
+            piece.push(route.points[at])
+        }
+        // A sliver at an end goes with its neighbour.
+        assert std.f64.abs(length_metres(piece) - steps[i - 1].metres) < 1.0
+    }
+    steps.len()
+}
+
 test "each step is as long as the shape between it and the next" (seed: u64) {
     let net = map_random(seed, 6).network(.{})
     let rng = std.rand.seeded(seed)
@@ -236,22 +253,22 @@ test "each step is as long as the shape between it and the next" (seed: u64) {
         let .Some(route) = net.route_between(from, to, .Length) else {
             continue
         }
-        let .Some(steps) = net.directions(route) else {
-            assert false
-            return
+        checked += step_lengths(net, route)
+    }
+    assert checked > 100
+}
+
+test "trips from and to the very corners have steps of the right length" (seed: u64) {
+    let net = map_random(seed, 5).network(.{})
+    let rng = std.rand.seeded(seed)
+    let checked: u64 = 0
+    for _ in 0..150 {
+        let from = net.nodes[rng.range_u64(0, net.nodes.len())].place
+        let to = net.nodes[rng.range_u64(0, net.nodes.len())].place
+        let .Some(route) = net.route_between(from, to, .Time) else {
+            continue
         }
-        let _ = step_told(net, route)
-        let at: u64 = 0
-        for i in 1..steps.len() {
-            let piece: Vec<LatLon> = [route.points[at]]
-            while at + 1 < route.points.len() && (i + 1 == steps.len() || net_straight(route.points[at], steps[i].place) > 0.01) {
-                at += 1
-                piece.push(route.points[at])
-            }
-            // A sliver at an end goes with its neighbour.
-            assert std.f64.abs(length_metres(piece) - steps[i - 1].metres) < 1.0
-            checked += 1
-        }
+        checked += step_lengths(net, route)
     }
     assert checked > 100
 }
