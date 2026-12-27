@@ -1,8 +1,13 @@
+<p align="center"><img src="docs/banner.png" alt="osm_xml: OpenStreetMap for Blood. A street map of Monaco, and two benchmarks: reading a map takes 23 ms against 392 ms with osmium in Python, building its street network 29 ms against 1,111 ms with OSMnx." width="100%"></p>
+
 # osm_xml
 
 [![test](https://github.com/Ftoy99/osm_xml/actions/workflows/test.yml/badge.svg)](https://github.com/Ftoy99/osm_xml/actions/workflows/test.yml)
+[![licence: MIT](https://img.shields.io/badge/licence-MIT-blue)](LICENSE)
 
-Work with [OpenStreetMap](https://www.openstreetmap.org) data in [Blood](https://blood-lang.org): read map files, find places, measure areas, plan routes, and get the roads with their lanes, speeds and signs.
+**OpenStreetMap in [Blood](https://blood-lang.org). Reads a map 16× faster than `osmium` in Python, and builds its street network 38× faster than OSMnx.**
+
+Read and write map files, find places, measure areas, plan routes, and get the roads with their lanes, speeds and signs.
 
 It needs no access to files or the network (`caps: []`): you hand it the bytes and get plain data back. It depends only on Blood's own `xml` and `proto`.
 
@@ -50,14 +55,41 @@ blood run town.main -- examples/town.osm
 | | |
 |---|---|
 | **Read** | `parse` for `.osm`, `parse_pbf` for `.osm.pbf` (raw or zlib blocks). `Reader` and `PbfReader` give one element at a time from chunks of any size, for files you do not want in memory |
-| **Write** | `write` gives `.osm`, `to_geojson` and `Area.geojson` give GeoJSON |
+| **Write** | `write` gives `.osm`, `write_pbf` gives `.osm.pbf`, `to_geojson` and `Area.geojson` give GeoJSON |
 | **Find** | `Document.index` by id, `select` by tag, `places` with `PlaceIndex` for what is near a point or in a box, `address` and `building` for the usual tags |
 | **Measure** | `coordinates`, `length_metres`, `bounding_box`, and `areas` with holes and islands: `square_metres`, `contains`, `center` |
 | **Roads for cars** | `Document.roads` or `read_roads`: lanes, widths, speeds, turn arrows, bridges, sidewalks and cycleways; signals, signs and crossings; turn restrictions; building outlines; and a count of what was not understood |
 | **Routes** | `Document.network` for cars, bikes or people on foot; `route` and `route_between` by length or time, with turn restrictions; `reachable`, `nearest`, `largest_part`, `stats` |
-| **Change** | `parse_changes` and `write_changes` for `.osc`, `apply`, `changes_between` two documents, `merge`, `cut` to a box, `at_time` for history files |
+| **Opening hours** | `OpeningHours.parse`, then `state` (open at this local time?) and `next_change`. What it does not know, such as sunrise or a year, it says so instead of guessing |
+| **Public transport** | `Document.transit`: lines with their number, operator and colour, stops in order, and shape |
+| **Sort out** | `filter` and `with_ids` with everything they refer to, `cut` to a box, `cut_polygon`, `cut_area`, `parents`, `missing_refs`, `sort`, `renumber`, `tag_counts`, `summary` |
+| **Change** | `parse_changes` and `write_changes` for `.osc`, `apply`, `changes_between` two documents, `merge`, `at_time` for history files |
 
 Every public name has a comment that says what it does and where its limits are.
+
+## How fast
+
+A map of Monaco (`.osm.pbf`, 0.7 MB, 48,636 elements) on a Ryzen 9 7900 that was also doing other work. Each tool ran ten times and the fastest run counts.
+
+| Job | osm_xml | Python | |
+|---|---|---|---|
+| Read everything into memory | **23 ms**, 13 MB | osmium 392 ms, 52 MB | **16×** |
+| Build the walking network | **29 ms**, 17 MB | OSMnx 1,111 ms, 1,217 MB | **38×** |
+| | | pyrosm 1,356 ms, 259 MB | **46×** |
+| Network and 200 routes | **62 ms**, 19 MB | OSMnx 1,637 ms, 1,217 MB | **26×** |
+| Build all areas | **40 ms**, 15 MB | osmium 65 ms, 33 MB | **1.6×** |
+
+Two things to know when reading it. `osmium` is C++ inside: it is slow when Python handles every element, and quick when C++ does the work, as for the areas. And the tools do not agree on what a walking network is, so their numbers of junctions differ (4,703 here, 3,345 in OSMnx, 3,956 in pyrosm).
+
+The results were compared as well: all areas have the same size as in `osmium`, and 200 routes the same length as `networkx` finds on the same network.
+
+Run it on your own map, for example one from [Geofabrik](https://download.geofabrik.de):
+
+```sh
+blood build --release bench.main -o build/bench
+uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
+    python benchmark/compare.py build/bench monaco-latest.osm.pbf
+```
 
 ## Good to know
 
@@ -68,7 +100,7 @@ Every public name has a comment that says what it does and where its limits are.
 - **The 180th meridian:** `cut` and GeoJSON do not split a shape there. An area around a pole is reported, not computed.
 - **User names** in a file are not read.
 - **How far it is tested:** with invented, random and damaged files, and with Monaco as `.osm` and `.osm.pbf`: nothing was lost by reading and writing, and the areas agree with those Python's Shapely computes. No country or large city has been tried yet.
-- **Not here:** writing `.osm.pbf`, downloading maps, drawing them. See [ROADMAP.md](ROADMAP.md).
+- **Not here:** downloading maps and drawing them. See [ROADMAP.md](ROADMAP.md).
 
 Found a mistake? Open an issue, best with a few lines of `.osm` that show it.
 
