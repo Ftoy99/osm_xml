@@ -1,0 +1,160 @@
+/// Lookup by id, picking by tag, and the geometry of ways in a `Document`.
+namespace osm_xml
+
+/// Mean radius of the Earth in metres.
+const EARTH_RADIUS: f64 = 6371008.8
+
+/// Ids of one kind of element, ascending, each with its position in the document.
+priv struct Ids { list: Vec<(i64, u64)> }
+
+priv fn ids_of(move list: Vec<(i64, u64)>) -> Ids {
+    list.sort_by { (a: (i64, u64), b: (i64, u64)) -> Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+    }
+    Ids { list }
+}
+
+priv fn Ids.find(ids: Ids, id: i64) -> Option<u64> {
+    let low: u64 = 0
+    let high = ids.list.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if ids.list[middle].0 < id {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low < ids.list.len() && ids.list[low].0 == id { .Some(ids.list[low].1) } else { .None }
+}
+
+/// Finds elements by id. Made by `Document.index`; make it again after changing the document.
+/// Each call gives the position in the document's list, the first one where an id repeats.
+pub struct Index {
+    priv nodes: Ids
+    priv ways: Ids
+    priv relations: Ids
+}
+
+pub fn Document.index(doc: Document) -> Index {
+    let nodes: Vec<(i64, u64)> = []
+    for i in 0..doc.nodes.len() {
+        nodes.push((doc.nodes[i].id, i))
+    }
+    let ways: Vec<(i64, u64)> = []
+    for i in 0..doc.ways.len() {
+        ways.push((doc.ways[i].id, i))
+    }
+    let relations: Vec<(i64, u64)> = []
+    for i in 0..doc.relations.len() {
+        relations.push((doc.relations[i].id, i))
+    }
+    Index { nodes: ids_of(move nodes), ways: ids_of(move ways), relations: ids_of(move relations) }
+}
+
+pub fn Index.node(index: Index, id: i64) -> Option<u64> {
+    index.nodes.find(id)
+}
+
+pub fn Index.way(index: Index, id: i64) -> Option<u64> {
+    index.ways.find(id)
+}
+
+pub fn Index.relation(index: Index, id: i64) -> Option<u64> {
+    index.relations.find(id)
+}
+
+priv fn picked(tags: Vec<Tag>, key: str, value: Option<str>) -> bool {
+    for t in tags {
+        if t.key == key {
+            if value is .Some(v) {
+                if t.value == v {
+                    return true
+                }
+            } else {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// The elements with a tag `key`, and with that `value` if one is given. Only those: the nodes
+/// of a picked way are not added.
+pub fn Document.select(doc: Document, key: str, value: Option<str>) -> Document {
+    let out = Document { bounds: doc.bounds }
+    for n in doc.nodes {
+        if picked(n.tags, key, value) {
+            out.nodes.push(n.clone())
+        }
+    }
+    for w in doc.ways {
+        if picked(w.tags, key, value) {
+            out.ways.push(w.clone())
+        }
+    }
+    for x in doc.relations {
+        if picked(x.tags, key, value) {
+            out.relations.push(x.clone())
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq, Show)
+pub struct LatLon {
+    pub lat: f64
+    pub lon: f64
+}
+
+/// Where the nodes of `way` are, in order. Nothing if one of them is deleted or not in the
+/// document, as happens at the edge of an extract: a line across the gap would be wrong.
+pub fn Document.coordinates(doc: Document, index: Index, way: Way) -> Option<Vec<LatLon>> {
+    let out: Vec<LatLon> = Vec.with_capacity(way.refs.len())
+    for r in way.refs {
+        let .Some(i) = index.node(r) else {
+            return .None
+        }
+        if doc.nodes[i].deleted {
+            return .None
+        }
+        out.push(LatLon { lat: doc.nodes[i].lat, lon: doc.nodes[i].lon })
+    }
+    .Some(out)
+}
+
+/// The first and last node are the same.
+pub fn Way.is_closed(w: Way) -> bool {
+    w.refs.len() > 1 && w.refs[0] == w.refs[w.refs.len() - 1]
+}
+
+/// The length of a line in metres, on a sphere: within 0.6 % of the distance on the ellipsoid.
+pub fn length_metres(line: Vec<LatLon>) -> f64 {
+    let degree = std.f64.PI / 180.0
+    let total = 0.0
+    for i in 1..line.len() {
+        let a = line[i - 1]
+        let b = line[i]
+        let up = std.f64.sin((b.lat - a.lat) * degree / 2.0)
+        let across = std.f64.sin((b.lon - a.lon) * degree / 2.0)
+        let h = up * up + std.f64.cos(a.lat * degree) * std.f64.cos(b.lat * degree) * across * across
+        total += 2.0 * EARTH_RADIUS * std.f64.asin(std.f64.sqrt(std.f64.min(h, 1.0)))
+    }
+    total
+}
+
+/// The box around all nodes that are not deleted, whatever `bounds` says. Nothing without
+/// such a node. A document across the 180th meridian gets a box round the other way.
+pub fn Document.bounding_box(doc: Document) -> Option<Bounds> {
+    let box: Option<Bounds> = .None
+    for n in doc.nodes {
+        if !n.deleted {
+            let b = box ?? Bounds { min_lat: n.lat, min_lon: n.lon, max_lat: n.lat, max_lon: n.lon }
+            box = .Some(Bounds {
+                min_lat: std.f64.min(b.min_lat, n.lat), min_lon: std.f64.min(b.min_lon, n.lon),
+                max_lat: std.f64.max(b.max_lat, n.lat), max_lon: std.f64.max(b.max_lon, n.lon),
+            })
+        }
+    }
+    box
+}

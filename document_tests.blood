@@ -1,0 +1,55 @@
+namespace osm_xml
+
+priv fn place(id: i64, lat: f64, lon: f64) -> Node {
+    Node { id, lat, lon }
+}
+
+test "lookup by id, the first of a repeated one" {
+    let doc = Document {
+        nodes: [place(9, 1.0, 0.0), place(-4, 2.0, 0.0), place(9, 3.0, 0.0), place(5, 4.0, 0.0)],
+        ways: [Way { id: 2, refs: [] }],
+        relations: [Relation { id: 8, members: [] }, Relation { id: 1, members: [] }],
+    }
+    let index = doc.index()
+    assert index.node(9) == .Some(0) && index.node(-4) == .Some(1) && index.node(5) == .Some(3)
+    assert index.node(-5) == .None && index.node(6) == .None && index.node(10) == .None
+    assert index.way(2) == .Some(0) && index.way(9) == .None
+    assert index.relation(1) == .Some(1) && index.relation(8) == .Some(0)
+    assert Document {}.index().node(1) == .None
+}
+
+test "tags and picking" {
+    let cafe: Vec<Tag> = [Tag { key: "amenity", value: "cafe" }, Tag { key: "amenity", value: "bar" }]
+    assert value_of(cafe, "amenity") == .Some("cafe") && value_of(cafe, "name") == .None
+    let doc = Document {
+        nodes: [Node { id: 1, lat: 0.0, lon: 0.0, tags: cafe.clone() }, place(2, 0.0, 0.0)],
+        ways: [Way { id: 3, refs: [1], tags: [Tag { key: "amenity", value: "school" }] }],
+        relations: [Relation { id: 4, members: [], tags: cafe.clone() }],
+    }
+    let all = doc.select("amenity", .None)
+    assert all.nodes.len() == 1 && all.ways.len() == 1 && all.relations.len() == 1
+    let bars = doc.select("amenity", .Some("bar"))
+    assert bars.nodes.len() == 1 && bars.nodes[0].id == 1 && bars.ways.is_empty() && bars.relations.len() == 1
+    let none = doc.select("shop", .None)
+    assert none.nodes.is_empty() && none.ways.is_empty() && none.relations.is_empty()
+}
+
+test "coordinates, closed ways, length and box" {
+    let doc = Document {
+        nodes: [place(1, 0.0, 0.0), place(2, 0.0, 1.0), place(3, 1.0, 1.0), Node { id: 4, lat: 0.0, lon: 0.0, deleted: true }],
+    }
+    let index = doc.index()
+    let way = Way { id: 1, refs: [1, 2, 3] }
+    let line = doc.coordinates(index, way) ?? []
+    assert line == [LatLon { lat: 0.0, lon: 0.0 }, LatLon { lat: 0.0, lon: 1.0 }, LatLon { lat: 1.0, lon: 1.0 }]
+    // One degree on the equator and one of latitude: 111 195 m each.
+    assert std.f64.abs(length_metres(line) - 222390.0) < 1.0
+    assert length_metres([LatLon { lat: 0.0, lon: 0.0 }]) == 0.0 && length_metres([]) == 0.0
+    // Opposite points: half the way round.
+    assert std.f64.abs(length_metres([LatLon { lat: 0.0, lon: 0.0 }, LatLon { lat: 0.0, lon: 180.0 }]) - 20015115.0) < 2.0
+    assert doc.coordinates(index, Way { id: 2, refs: [1, 4] }).is_none()
+    assert doc.coordinates(index, Way { id: 3, refs: [1, 99] }).is_none()
+    assert !way.is_closed() && Way { id: 4, refs: [1, 2, 3, 1] }.is_closed() && !Way { id: 5, refs: [1] }.is_closed() && !Way { id: 6, refs: [] }.is_closed()
+    assert doc.bounding_box() == .Some(Bounds { min_lat: 0.0, min_lon: 0.0, max_lat: 1.0, max_lon: 1.0 })
+    assert Document {}.bounding_box() == .None
+}

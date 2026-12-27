@@ -1,0 +1,101 @@
+/// A `Document` back to OpenStreetMap XML.
+namespace osm_xml
+
+/// XML 1.0 has no way to write most control characters, U+FFFE and U+FFFF.
+priv fn attribute_out(mut out: std.bytes.Bytes, name: str, value: str, id: i64) fails { Error } {
+    for c in value.chars() {
+        if (c < 32 && c != 9 && c != 10 && c != 13) || c == 0xFFFE || c == 0xFFFF {
+            fail bad(.BadValue, id, "a $name has a character XML cannot hold")
+        }
+    }
+    out.push_str(" $name=\"")
+    xml.escape_attr(mut out, value)
+    out.push_str("\"")
+}
+
+priv fn degrees_out(mut out: std.bytes.Bytes, name: str, x: f64, limit: f64, id: i64) fails { Error } {
+    if !(std.f64.abs(x) <= limit) {
+        fail bad(.BadValue, id, "$name is not a number in range")
+    }
+    out.push_str(" $name=\"$x\"")
+}
+
+priv fn start_out(mut out: std.bytes.Bytes, name: str, id: i64, deleted: bool, info: Info) fails { Error } {
+    out.push_str("  <$name id=\"$id\"")
+    if deleted {
+        out.push_str(" visible=\"false\"")
+    }
+    if info.version != 0 {
+        out.push_str(" version=\"${info.version}\"")
+    }
+    if info.changeset != 0 {
+        out.push_str(" changeset=\"${info.changeset}\"")
+    }
+    if info.timestamp != "" {
+        attribute_out(mut out, "timestamp", info.timestamp, id)?
+    }
+}
+
+priv fn tags_out(mut out: std.bytes.Bytes, tags: Vec<Tag>, id: i64) fails { Error } {
+    for t in tags {
+        out.push_str("    <tag")
+        attribute_out(mut out, "k", t.key, id)?
+        attribute_out(mut out, "v", t.value, id)?
+        out.push_str("/>\n")
+    }
+}
+
+/// The text of a `.osm` file: bounds, nodes, ways, relations. `parse` reads it back as the same
+/// document, apart from the coordinates of deleted nodes, which are not written. Fails with
+/// `.BadValue` on a coordinate out of range or a character XML cannot hold.
+pub fn write(doc: Document) -> str fails { Error } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<osm version=\"0.6\">\n")
+    if doc.bounds is .Some(b) {
+        out.push_str("  <bounds")
+        degrees_out(mut out, "minlat", b.min_lat, 90.0, 0)?
+        degrees_out(mut out, "minlon", b.min_lon, 180.0, 0)?
+        degrees_out(mut out, "maxlat", b.max_lat, 90.0, 0)?
+        degrees_out(mut out, "maxlon", b.max_lon, 180.0, 0)?
+        out.push_str("/>\n")
+    }
+    for n in doc.nodes {
+        start_out(mut out, "node", n.id, n.deleted, n.info)?
+        if !n.deleted {
+            degrees_out(mut out, "lat", n.lat, 90.0, n.id)?
+            degrees_out(mut out, "lon", n.lon, 180.0, n.id)?
+        }
+        out.push_str(">\n")
+        tags_out(mut out, n.tags, n.id)?
+        out.push_str("  </node>\n")
+    }
+    for w in doc.ways {
+        start_out(mut out, "way", w.id, w.deleted, w.info)?
+        out.push_str(">\n")
+        for r in w.refs {
+            out.push_str("    <nd ref=\"$r\"/>\n")
+        }
+        tags_out(mut out, w.tags, w.id)?
+        out.push_str("  </way>\n")
+    }
+    for x in doc.relations {
+        start_out(mut out, "relation", x.id, x.deleted, x.info)?
+        out.push_str(">\n")
+        for m in x.members {
+            out.push_str("    <member")
+            match m.kind {
+                .Node => out.push_str(" type=\"node\""),
+                .Way => out.push_str(" type=\"way\""),
+                .Relation => out.push_str(" type=\"relation\""),
+                .Other => {},
+            }
+            out.push_str(" ref=\"${m.id}\"")
+            attribute_out(mut out, "role", m.role, x.id)?
+            out.push_str("/>\n")
+        }
+        tags_out(mut out, x.tags, x.id)?
+        out.push_str("  </relation>\n")
+    }
+    out.push_str("</osm>\n")
+    utf8(out.view_of())?
+}

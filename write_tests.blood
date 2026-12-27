@@ -1,0 +1,93 @@
+namespace osm_xml
+
+/// Text with everything that needs escaping.
+priv fn awkward(mut t: std.Tape) -> str {
+    let pieces: [str; 12] = ["a", " ", "&", "<", ">", "\"", "'", "\n", "\r", "\t", "é", "&amp;"]
+    let out = ""
+    for _ in 0..t.pick(5) {
+        out.push(pieces[t.pick(12)])
+    }
+    out
+}
+
+priv fn some_tags(mut t: std.Tape) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    for _ in 0..t.pick(3) {
+        out.push(Tag { key: awkward(mut t), value: awkward(mut t) })
+    }
+    out
+}
+
+priv fn some_info(mut t: std.Tape) -> Info {
+    Info { version: t.pick(3).to_i64(), changeset: t.pick(3).to_i64(), timestamp: awkward(mut t) }
+}
+
+priv fn some_id(mut t: std.Tape) -> i64 {
+    t.pick(2000).to_i64() - 1000
+}
+
+priv fn some_degrees(mut t: std.Tape, limit: f64) -> f64 {
+    (t.pick(2000000001).to_f64() / 1000000000.0 - 1.0) * limit
+}
+
+priv fn some_document(mut t: std.Tape) -> Document {
+    let doc = Document {}
+    if t.pick(2) == 1 {
+        doc.bounds = .Some(Bounds {
+            min_lat: some_degrees(mut t, 90.0), min_lon: some_degrees(mut t, 180.0),
+            max_lat: some_degrees(mut t, 90.0), max_lon: some_degrees(mut t, 180.0),
+        })
+    }
+    for _ in 0..t.pick(4) {
+        let deleted = t.pick(4) == 0
+        let lat = if deleted { 0.0 } else { some_degrees(mut t, 90.0) }
+        let lon = if deleted { 0.0 } else { some_degrees(mut t, 180.0) }
+        doc.nodes.push(Node { id: some_id(mut t), lat, lon, deleted, tags: some_tags(mut t), info: some_info(mut t) })
+    }
+    for _ in 0..t.pick(3) {
+        let refs: Vec<i64> = []
+        for _ in 0..t.pick(4) {
+            refs.push(some_id(mut t))
+        }
+        doc.ways.push(Way { id: some_id(mut t), refs, deleted: t.pick(4) == 0, tags: some_tags(mut t), info: some_info(mut t) })
+    }
+    for _ in 0..t.pick(3) {
+        let members: Vec<Member> = []
+        for _ in 0..t.pick(4) {
+            let kinds: [MemberKind; 4] = [.Node, .Way, .Relation, .Other]
+            members.push(Member { role: awkward(mut t), kind: kinds[t.pick(4)], id: some_id(mut t) })
+        }
+        doc.relations.push(Relation { id: some_id(mut t), members, deleted: t.pick(4) == 0, tags: some_tags(mut t), info: some_info(mut t) })
+    }
+    doc
+}
+
+test "what is written is read back as the same document" {
+    verify.property(seed: 2, trials: 300) { mut t =>
+        let doc = some_document(mut t)
+        try {
+            parse(write(doc)?, Options {})? == doc
+        } catch {
+            Error { .. } => false,
+        }
+    }
+}
+
+/// The kind and id `write` fails with, or "written".
+priv fn written(doc: Document) -> str {
+    try {
+        let _ = write(doc)?
+        "written"
+    } catch {
+        Error { kind, id, .. } => "$kind $id".replace("ErrorKind.", ""),
+    }
+}
+
+test "what XML cannot hold is not written" {
+    assert written(Document { nodes: [Node { id: 3, lat: 91.0, lon: 0.0 }] }) == "BadValue 3"
+    assert written(Document { nodes: [Node { id: 3, lat: 0.0, lon: std.f64.NAN }] }) == "BadValue 3"
+    for bad_text in ["\u{1}", "a\u{FFFF}"] {
+        assert written(Document { nodes: [Node { id: 4, lat: 0.0, lon: 0.0, tags: [Tag { key: "k", value: bad_text.clone() }] }] }) == "BadValue 4"
+        assert written(Document { relations: [Relation { id: 5, members: [Member { role: bad_text.clone(), kind: .Way, id: 1 }] }] }) == "BadValue 5"
+    }
+}
