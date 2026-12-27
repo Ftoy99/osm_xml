@@ -26,9 +26,9 @@ priv fn road_of(tags: str, left_hand: bool) -> (Road, Vec<Skipped>) fails { Erro
 
 test "speed limits, widths and arrows are read, nonsense is not" {
     let speeds: [(str, f64); 14] = [
-        ("50", 50.0 / 3.6), ("30 mph", 13.4112), ("30mph", 13.4112), ("walk", 7.0 / 3.6), ("none", 130.0 / 3.6),
-        ("DE:urban", 50.0 / 3.6), ("DE:rural", 100.0 / 3.6), ("FR:rural", 80.0 / 3.6), ("GB:nsl_dual", 31.2928),
-        ("DE:zone:30", 30.0 / 3.6), ("DE:zone30", 30.0 / 3.6), ("NL:motorway", 130.0 / 3.6), ("RO:urban", 50.0 / 3.6), ("20 km/h", 20.0 / 3.6),
+        ("50", 50.0), ("30 mph", 48.28032), ("30mph", 48.28032), ("walk", 7.0), ("none", 130.0),
+        ("DE:urban", 50.0), ("DE:rural", 100.0), ("FR:rural", 80.0), ("GB:nsl_dual", 112.65408),
+        ("DE:zone:30", 30.0), ("DE:zone30", 30.0), ("NL:motorway", 130.0), ("RO:urban", 50.0), ("20 km/h", 20.0),
     ]
     for s in speeds {
         if !close_to(speed_value(s.0) ?? 0.0, s.1) {
@@ -79,7 +79,7 @@ test "lane counts from every combination of tags" {
     assert road_of("highway=residential bridge=yes layer=2", false)?.0.level == 2
     assert road_of("highway=residential tunnel=building_passage", false)?.0.level == 0
     let (back, _) = road_of("highway=primary oneway=-1 maxspeed:backward=30", false)?
-    assert back.reversed && back.oneway && back.forward == 1 && close_to(back.speed_forward, 30.0 / 3.6) && !back.default_speed
+    assert back.reversed && back.oneway && back.forward == 1 && close_to(back.kmh_forward, 30.0) && !back.default_speed
 }
 
 test "sidewalks and cycleways, both sides of the road" {
@@ -188,7 +188,7 @@ test "implicit limits of countries" {
         ("ES:rural", 90.0), ("NL:motorway", 130.0), ("NL:living_street", 15.0), ("AT:motorway", 130.0), ("BE-VLG:rural", 70.0), ("BE-BRU:urban", 30.0),
     ]
     for s in known {
-        if !close_to(speed_value(s.0) ?? 0.0, s.1 / 3.6) {
+        if !close_to(speed_value(s.0) ?? 0.0, s.1) {
             std.test.fail_msg("${s.0}: ${speed_value(s.0) ?? 0.0}")
         }
     }
@@ -216,9 +216,9 @@ test "latitude limit, caller's classes and bad files" {
     assert roads_outcome("<osm>", 90.0) == "Syntax 0"
 
     let file = "<osm><way id=\"1\"><tag k=\"highway\" v=\"track\"/></way><way id=\"2\"><tag k=\"highway\" v=\"primary\"/></way></osm>"
-    let own: Vec<RoadClass> = [RoadClass { name: "track", rank: 0, lanes: 1, width: 4.0, speed: 36.0 }]
+    let own: Vec<RoadClass> = [RoadClass { name: "track", rank: 0, lanes: 1, width: 4.0, kmh: 36.0 }]
     let out = read_roads(file, RoadOptions { classes: own })?
-    assert out.roads.len() == 1 && out.roads[0].way == 1 && out.roads[0].width == 4.0 && close_to(out.roads[0].speed_forward, 10.0)
+    assert out.roads.len() == 1 && out.roads[0].way == 1 && out.roads[0].width == 4.0 && close_to(out.roads[0].kmh_forward, 36.0)
     assert skips(out.skipped) == "highway:primary=1;"
 }
 

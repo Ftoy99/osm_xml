@@ -20,12 +20,12 @@ pub struct RoadClass {
     pub lanes: u64
     /// Of one lane, in metres.
     pub width: f64
-    /// km/h.
-    pub speed: f64
+    /// The speed where `maxspeed` does not say.
+    pub kmh: f64
 }
 
-priv fn class_of(name: str, rank: u64, lanes: u64, width: f64, speed: f64) -> RoadClass {
-    RoadClass { name: name.clone(), rank, lanes, width, speed }
+priv fn class_of(name: str, rank: u64, lanes: u64, width: f64, kmh: f64) -> RoadClass {
+    RoadClass { name: name.clone(), rank, lanes, width, kmh }
 }
 
 /// The classes used where `RoadOptions.classes` is empty. Lane counts, widths and speeds are
@@ -118,9 +118,9 @@ pub struct Road {
     /// Of one lane, in metres.
     pub width: f64
     pub default_width: bool
-    /// m/s.
-    pub speed_forward: f64
-    pub speed_backward: f64
+    /// The speed limit in each direction.
+    pub kmh_forward: f64
+    pub kmh_backward: f64
     /// A direction with lanes has the speed of the road class.
     pub default_speed: bool
     /// 0 is the ground: `layer`, or 1 for a bridge and -1 for a tunnel.
@@ -432,25 +432,26 @@ priv fn leading_number(v: str) -> Option<(f64, str)> {
     .Some((x, text[n..text.len()].trim()))
 }
 
-/// A `maxspeed` value in m/s.
+const KMH_PER_MPH: f64 = 1.609344
+
+/// A `maxspeed` value in km/h.
 priv fn speed_value(v: str) -> Option<f64> {
-    let kmh: f64 = 1.0 / 3.6
     if leading_number(v) is .Some(n) {
         let factor: f64 = if n.1 == "" || n.1 == "km/h" || n.1 == "kmh" || n.1 == "kph" {
-            kmh
+            1.0
         } else if n.1 == "mph" {
-            0.44704
+            KMH_PER_MPH
         } else {
             return .None
         }
         let speed = n.0 * factor
-        return if speed >= 1.0 && speed <= 100.0 { .Some(speed) } else { .None }
+        return if speed >= 3.6 && speed <= 360.0 { .Some(speed) } else { .None }
     }
     if v == "walk" {
-        return .Some(7.0 * kmh)
+        return .Some(7.0)
     }
     if v == "none" {
-        return .Some(130.0 * kmh)
+        return .Some(130.0)
     }
     // Country and place, such as DE:urban or GB:nsl_single.
     let colon = v.find(":") catch { NotFound { .. } => return .None }
@@ -459,11 +460,11 @@ priv fn speed_value(v: str) -> Option<f64> {
     // DE:30, DE:zone30, DE:zone:30.
     let digits = place.replace("zone", "").replace(":", "")
     if leading_number(digits) is .Some(n) {
-        return if n.1 == "" && n.0 >= 5.0 && n.0 <= 130.0 { .Some(n.0 * kmh) } else { .None }
+        return if n.1 == "" && n.0 >= 5.0 && n.0 <= 130.0 { .Some(n.0) } else { .None }
     }
     if country == "GB" || country == "UK" {
         let mph: f64 = if place == "nsl_single" { 60.0 } else if place == "nsl_dual" || place == "motorway" { 70.0 } else if place == "nsl_restricted" { 30.0 } else { return .None }
-        return .Some(mph * 0.44704)
+        return .Some(mph * KMH_PER_MPH)
     }
     let .Some(row) = country_limits(country) else {
         return .None
@@ -472,7 +473,7 @@ priv fn speed_value(v: str) -> Option<f64> {
     if speed == 0.0 {
         return .None
     }
-    .Some(speed * kmh)
+    .Some(speed)
 }
 
 /// Implicit limits in km/h: urban, rural, trunk, motorway, living street; 0 where the wiki gives
@@ -779,8 +780,8 @@ priv fn read_road(w: Way, class: u64, row: RoadClass, left_hand: bool, mut skipp
     Road {
         way: w.id, refs: w.refs.clone(), tags: w.tags.clone(), class, class_name: row.name.clone(),
         forward, backward, both_ways: middle, width, default_width,
-        speed_forward: speed_f ?? row.speed / 3.6,
-        speed_backward: speed_b ?? row.speed / 3.6,
+        kmh_forward: speed_f ?? row.kmh,
+        kmh_backward: speed_b ?? row.kmh,
         default_speed: (forward > 0 && speed_f.is_none()) || (backward > 0 && speed_b.is_none()),
         level, roundabout: ring, oneway: one, reversed,
         turns_forward: arrows_forward, turns_backward: arrows_backward,
