@@ -73,8 +73,7 @@ test "months, dates and comments" {
 
 test "what is not understood is refused" {
     for text in [
-        "", "sunrise-sunset", "Mo-Fr 09:00+", "Su[1] 10:00-12:00", "week 1-10 Mo 10:00-12:00",
-        "2024 Mo 10:00-12:00", "easter off", "Mo-Fr 9-17", "Mo 10:00-12:00 || \"call\"", "mo 10:00-12:00",
+        "", "sunrise+", "Mo-Fr 09:00+", "Su[1] 10:00-12:00", "Mo-Fr 9-17", "Mo 10:00-12:00 || \"call\"", "mo 10:00-12:00",
         "Mo 25:00-26:00", "PH Mo 10:00-12:00", "Jan 32 off", "Mo 10:00", "24/7 10:00-12:00", "Mo,,Tu off",
         "Jan 01,06 off", "\"open",
     ] {

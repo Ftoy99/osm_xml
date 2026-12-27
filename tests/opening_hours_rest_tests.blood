@@ -1,0 +1,323 @@
+namespace osm_xml
+
+/// `d` is written yyyymmdd.
+priv fn hours_when(d: i64, hhmm: i64) -> LocalTime {
+    LocalTime { year: d / 10000, month: d / 100 % 100, day: d % 100, hour: hhmm / 100, minute: hhmm % 100 }
+}
+
+priv fn hours_check(ok: bool, what: str) needs { std.test.Asserts } {
+    if !ok {
+        std.test.fail_msg(what)
+    }
+}
+
+priv fn hours_noon(text: str, d: i64) -> OpenState fails { HoursError } {
+    OpeningHours.parse(text)?.state(hours_when(d, 1200), Holidays {}) ?? .Unknown
+}
+
+priv fn hours_open_on(text: str, open: Vec<i64>, shut: Vec<i64>) needs { std.test.Asserts } fails { HoursError } {
+    for d in open {
+        hours_check(hours_noon(text, d)? == .Open, "$text should be open on $d")
+    }
+    for d in shut {
+        hours_check(hours_noon(text, d)? == .Closed, "$text should be closed on $d")
+    }
+}
+
+priv fn hours_refused(texts: Vec<str>) needs { std.test.Asserts } {
+    for text in texts {
+        match try OpeningHours.parse(text) {
+            .Ok(_) => std.test.fail_msg(text),
+            .Err(e) => assert e.why.len() > 0,
+        }
+    }
+}
+
+test "years and ranges of years" {
+    hours_open_on("2026", [20260101, 20261231], [20251231, 20270101])?
+    hours_open_on("2026-2028", [20260101, 20281231], [20251231, 20290101])?
+    hours_open_on("2026+", [20260101, 99990101], [20251231])?
+    hours_open_on("2026-2032/3: 10:00-14:00", [20260601, 20290601, 20320601], [20270601, 20280601, 20350601])?
+    hours_open_on("2025,2027-2028", [20250601, 20270601, 20280601], [20260601, 20290601])?
+    hours_open_on("2026 Dec 24-2027 Jan 02", [20261224, 20270102], [20251224, 20261223, 20270103, 20271231])?
+    hours_open_on("2026 Jun 10-20", [20260610, 20260620], [20260621, 20270615])?
+    hours_open_on("2026 Nov-2027 Feb", [20261101, 20270228], [20261031, 20270301])?
+    hours_open_on("2026 Dec 24,2027 Jan 01", [20261224, 20270101], [20261225, 20270102])?
+    hours_open_on("2026-2027 Jun-Aug,Dec 24", [20260701, 20271224], [20261223, 20280701])?
+    hours_open_on("Jun 10:00-20:00, 2026 Dec", [20260601, 20261201], [20271201])?
+    hours_open_on("2028 Feb 29", [20280229], [20280228])?
+    hours_open_on("Jan-Dec; 2026 Dec 24 off", [20251224], [20261224])?
+}
+
+test "ISO week numbers, leap years and the turn of the year" {
+    // 2026 starts on a Thursday, so it has 53 weeks: the last one reaches to 2027-01-03.
+    hours_open_on("week 53", [20261228, 20261231, 20270101, 20270103, 20210103, 20160103],
+        [20261227, 20270104, 20251231, 20241231])?
+    // 2024-12-30 is a Monday and begins week 1 of 2025.
+    hours_open_on("week 1", [20241230, 20250105, 20270104, 20260101], [20241229, 20250106])?
+    // 2032 is a leap year that starts on a Thursday.
+    hours_open_on("week 53", [20321231, 20330102], [20330103])?
+    // 2020-02-29 is the Saturday of week 9.
+    hours_open_on("week 9", [20200229], [20200302])?
+    hours_open_on("week 2-52/2", [20260105, 20260119, 20261221], [20260101, 20260112, 20261228])?
+    hours_open_on("week 1-10,20: Mo", [20260105, 20260511], [20260504, 20260106])?
+    hours_open_on("week 52-02", [20261221, 20261228, 20270111], [20261214, 20270118])?
+    hours_open_on("week 1, 2027 Jun 01", [20260101, 20270601], [20260601])?
+    // The year is the calendar's, the week is ISO's.
+    hours_open_on("2026 week 53", [20261231], [20270101])?
+    hours_open_on("2026 Dec week 53", [20261231], [20261227])?
+}
+
+test "Easter" {
+    for d in [20000423i64, 20080323, 20190421, 20240331, 20250420, 20260405, 20270328, 20300421, 20380425, 22850322] {
+        let day = day_number(Date { year: d / 10000, month: d / 100 % 100, day: d % 100 })
+        hours_check(hours_easter_day(d / 10000) == day, "Easter of $d")
+        assert hours_noon("easter", d)? == .Open
+    }
+    hours_open_on("easter", [], [20260404, 20260406])?
+    hours_open_on("easter -2 days", [20260403, 20270326], [20260405])?
+    hours_open_on("easter +1 day", [20260406, 20240401], [20260405])?
+    hours_open_on("easter -2 days-easter +1 day", [20260403, 20260406], [20260402, 20260407])?
+    // Ash Wednesday, 46 days before, is a day earlier in the calendar of a leap year.
+    hours_open_on("easter -46 days", [20260218, 20240214], [20260217])?
+    hours_open_on("Mar 01-easter", [20260301, 20260405, 20270328], [20260406, 20270329, 20260228])?
+    hours_open_on("easter-Jun 30", [20260405, 20260630], [20260404, 20260701])?
+    hours_open_on("easter +1 day-easter -1 day", [20260406, 20260101, 20260404], [20260405])?
+    hours_open_on("2026 easter", [20260405], [20270328])?
+    hours_open_on("2026 Mar 30-easter", [20260405], [20270328])?
+    hours_open_on("2026-2027 easter,Dec 25", [20270328, 20261225], [20280416])?
+    hours_open_on("Jan 01,easter -2 days-easter,May: Su,Fr", [20260403, 20260503], [20260406])?
+}
+
+test "new syntax that is refused" {
+    hours_refused([
+        "1899", "2028-2026", "2026/2", "2026-2028/0", "2026 Dec 24-Jan 02", "Dec 24-2027 Jan 02",
+        "2027 Jan 02-2026 Dec 24", "2026-2027 Dec 20-Jan 05", "2026+ Nov-Feb", "2026-2027 2026 Jan",
+        "2026 Jan 01,Feb 01", "Jan 01,2026 Feb 01", "2027 Feb 29", "2026 Feb 20-2027 Feb 29",
+        "week", "week 0", "week 54", "week 001", "week 10-20/0", "week 50-02/2", "week 5/2", "week 1-",
+        "easter +81 days", "easter +1", "easter+", "easter-10", "Mar-easter", "easter-Jun", "Apr 05-easter",
+        "Mar 22-easter", "easter-Apr 25", "2026 easter-Jan 01", "2026-2027 Jun 01-easter", "2026 Jan 05+",
+        "sunrise", "sunrise-sunset+", "(sunset)-22:00", "(sunset-1)-22:00", "(sunset-13:00)-22:00",
+        "2026 Jan-", "Jan- week 1", "Jan- sunrise-sunset", "(sunset-01:00-22:00", "(noon-01:00)-22:00", "10:00-(12:00)", "24/7 sunrise-sunset",
+    ])
+}
+
+priv fn hours_at_place(text: str, lat: f64, lon: f64, offset: i64) -> OpeningHours fails { HoursError } {
+    OpeningHours.parse(text)?.with_place(SunPlace { at: LatLon { lat, lon }, utc_offset_minutes: offset })?
+}
+
+/// The hours open at `at` and, within 3 minutes of `hhmm`, change.
+priv fn hours_changes_near(h: OpeningHours, at: LocalTime, hhmm: i64) needs { std.test.Asserts } {
+    let .Some(c) = h.next_change(at, Holidays {}) else {
+        std.test.fail_msg("no change")
+        return
+    }
+    let got = c.0.hour * 60 + c.0.minute
+    let want = hhmm / 100 * 60 + hhmm % 100
+    hours_check(got >= want - 3 && got <= want + 3, "${c.0.hour}:${c.0.minute}, not $hhmm")
+}
+
+test "sun times against the almanac" {
+    // London, summer time: sunrise 04:43, sunset 21:21, civil dawn 03:55, dusk 22:09.
+    let day = hours_at_place("sunrise-sunset", 51.5074, -0.1278, 60)?
+    hours_changes_near(day, hours_when(20260621, 0), 443)
+    hours_changes_near(day, hours_when(20260621, 1200), 2121)
+    let light = hours_at_place("dawn-dusk", 51.5074, -0.1278, 60)?
+    hours_changes_near(light, hours_when(20260621, 0), 355)
+    hours_changes_near(light, hours_when(20260621, 1200), 2209)
+    // In winter: 08:04 and 15:53.
+    let winter = hours_at_place("sunrise-sunset", 51.5074, -0.1278, 0)?
+    hours_changes_near(winter, hours_when(20261221, 0), 804)
+    hours_changes_near(winter, hours_when(20261221, 1200), 1553)
+    let late = hours_at_place("(sunset-01:00)-(sunset+00:30)", 51.5074, -0.1278, 0)?
+    hours_changes_near(late, hours_when(20261221, 0), 1453)
+    hours_changes_near(late, hours_when(20261221, 1500), 1623)
+    // Sydney, far from Greenwich: 05:41 and 20:05 on the December solstice.
+    let south = hours_at_place("sunrise-sunset", -33.8688, 151.2093, 660)?
+    hours_changes_near(south, hours_when(20261221, 0), 541)
+    hours_changes_near(south, hours_when(20261221, 1200), 2005)
+}
+
+test "sun ranges over midnight, or empty" {
+    // London in December: the sun sets at 15:53.
+    let h = hours_at_place("17:00-sunset", 51.5074, -0.1278, 0)?
+    assert h.state(hours_when(20261221, 1800), Holidays {}) == Option.Some(OpenState.Closed)
+    assert h.state(hours_when(20261222, 1500), Holidays {}) == Option.Some(OpenState.Closed)
+    assert h.next_change(hours_when(20261221, 0), Holidays {}).is_some()
+    let night = hours_at_place("sunset-sunrise", 51.5074, -0.1278, 0)?
+    assert night.state(hours_when(20261221, 2300), Holidays {}) == Option.Some(OpenState.Open)
+    assert night.state(hours_when(20261222, 700), Holidays {}) == Option.Some(OpenState.Open)
+    assert night.state(hours_when(20261222, 900), Holidays {}) == Option.Some(OpenState.Closed)
+    let bar = hours_at_place("sunset-02:00", 51.5074, -0.1278, 0)?
+    assert bar.state(hours_when(20261222, 159), Holidays {}) == Option.Some(OpenState.Open)
+    assert bar.state(hours_when(20261222, 200), Holidays {}) == Option.Some(OpenState.Closed)
+}
+
+test "a night ends at the next morning's sunrise" {
+    // At 64 degrees north in March the sunrise moves some 7 minutes a day.
+    let light = hours_at_place("sunrise-sunset", 64.0, 0.0, 0)?
+    let night = hours_at_place("sunset-sunrise", 64.0, 0.0, 0)?
+    let none = Holidays {}
+    for d in [20260310i64, 20260311] {
+        let .Some(rise) = light.next_change(hours_when(d, 0), none) else {
+            std.test.fail_msg("no sunrise")
+            return
+        }
+        assert night.next_change(hours_when(d, 0), none) == Option.Some((rise.0, OpenState.Closed))
+    }
+}
+
+test "without a place, or without a sun, the answer is Unknown" {
+    let h = OpeningHours.parse("Mo-Fr 09:00-18:00; Sa sunrise-sunset")?
+    let none = Holidays {}
+    // 2026-06-05 is a Friday.
+    assert h.state(hours_when(20260605, 1000), none) == Option.Some(OpenState.Open)
+    assert h.state(hours_when(20260606, 300), none) == Option.Some(OpenState.Unknown)
+    assert h.state(hours_when(20260607, 1000), none) == Option.Some(OpenState.Closed)
+    assert OpeningHours.parse("sunrise-sunset")?.next_change(hours_when(20260605, 0), none).is_none()
+    assert OpeningHours.parse("sunrise-sunset off")?.state(hours_when(20260605, 0), none) ==
+        Option.Some(OpenState.Unknown)
+    // The night after a Saturday is not known to be closed either.
+    let night = OpeningHours.parse("Sa sunset-02:00")?
+    assert night.state(hours_when(20260607, 100), none) == Option.Some(OpenState.Unknown)
+    assert night.state(hours_when(20260607, 200), none) == Option.Some(OpenState.Closed)
+    // Tromsø: midnight sun in June, polar night in December, yet civil twilight at noon.
+    for d in [20260621i64, 20261221] {
+        let polar = hours_at_place("sunrise-sunset", 69.6492, 18.9553, 60)?
+        assert polar.state(hours_when(d, 1200), none) == Option.Some(OpenState.Unknown)
+    }
+    let twilight = hours_at_place("dawn-dusk", 69.6492, 18.9553, 60)?
+    assert twilight.state(hours_when(20261221, 1200), none) == Option.Some(OpenState.Open)
+    assert hours_at_place("sunrise-sunset", 90.0, 0.0, 0)?.state(hours_when(20260321, 1200), none) ==
+        Option.Some(OpenState.Unknown)
+    // An offset that puts sunrise before midnight.
+    assert hours_at_place("sunrise-12:00", 0.0, 0.0, -720)?.state(hours_when(20260321, 1200), none).is_some()
+    assert hours_at_place("(sunrise-12:00)-12:00", 0.0, 0.0, 0)?.state(hours_when(20260321, 1100), none) ==
+        Option.Some(OpenState.Unknown)
+}
+
+test "places that do not exist are refused" {
+    for p in [(91.0f64, 0.0f64, 0i64), (0.0, 181.0, 0), (std.f64.NAN, 0.0, 0), (0.0, 0.0, 900), (0.0, 0.0, -721)] {
+        let h = OpeningHours.parse("sunrise-sunset")?
+        let place = SunPlace { at: LatLon { lat: p.0, lon: p.1 }, utc_offset_minutes: p.2 }
+        assert (try h.with_place(place)).is_err()
+    }
+}
+
+test "next_change of hours that are over, or far off" {
+    let none = Holidays {}
+    let past = OpeningHours.parse("2020 Mo 10:00-12:00")?
+    assert past.next_change(hours_when(20260101, 0), none).is_none()
+    assert past.state(hours_when(20260105, 1100), none) == Option.Some(OpenState.Closed)
+    let soon = OpeningHours.parse("2026 Dec 31 10:00-12:00")?
+    assert soon.next_change(hours_when(20260101, 0), none) ==
+        Option.Some((hours_when(20261231, 1000), OpenState.Open))
+    // Week 53 comes back only after six years here.
+    let rare = OpeningHours.parse("week 53")?
+    assert rare.next_change(hours_when(20270104, 0), none).is_none()
+}
+
+/// The next change found by asking every minute.
+priv fn hours_slow_next(h: OpeningHours, day: i64, days: i64) -> Option<(i64, OpenState)> {
+    let now = hours_state_minute(h, day * 1440)
+    for m in day * 1440 + 1..(day + days) * 1440 {
+        let s = hours_state_minute(h, m)
+        if s != now {
+            return .Some((m, s))
+        }
+    }
+    .None
+}
+
+priv fn hours_state_minute(h: OpeningHours, m: i64) -> OpenState {
+    let d = date_of(m / 1440)
+    let t = LocalTime { year: d.year, month: d.month, day: d.day, hour: m % 1440 / 60, minute: m % 60 }
+    h.state(t, Holidays {}) ?? .Unknown
+}
+
+test "next_change agrees with asking every minute" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let wide = ["", "2027 ", "2026 ", "2026+ ", "easter -2 days-easter +1 day ", "week 1,53 ", "week 2-52/2 ", "Dec 30-Jan 02 "]
+    let times = ["sunrise-sunset", "22:00-sunrise", "sunset-02:00", "10:00-12:00", "(dusk-01:00)-26:00", ""]
+    let ends = ["", " off", " unknown"]
+    for _ in 0..6 {
+        let text = "${wide[rng.range_u64(0, wide.len())]}${times[rng.range_u64(0, times.len())]}${ends[rng.range_u64(0, 3)]}"
+        text.push(if rng.range_u64(0, 2) == 0 { "; " } else { ", " })
+        text.push("${wide[rng.range_u64(0, wide.len())]}${times[rng.range_u64(1, 4)]}${ends[rng.range_u64(0, 2)]}")
+        match try OpeningHours.parse(text) {
+            .Ok(h) => {
+                if rng.range_u64(0, 2) == 0 {
+                    h = hours_at_place(text, 60.0, 10.0, 60)?
+                }
+                // Around new year and around Easter 2026.
+                let day = day_number(Date { year: 2026, month: 3, day: 30 }) + rng.range_u64(0, 8).to_i64()
+                if rng.range_u64(0, 2) == 0 {
+                    day += 271
+                }
+                let slow = hours_slow_next(h, day, 4)
+                let d = date_of(day)
+                let fast = h.next_change(LocalTime { year: d.year, month: d.month, day: d.day }, Holidays {})
+                // A change after the four days asked about counts as none.
+                let near: Option<(i64, OpenState)> = .None
+                if fast is .Some(b) {
+                    let at = day_number(Date { year: b.0.year, month: b.0.month, day: b.0.day }) * 1440 +
+                        b.0.hour * 60 + b.0.minute
+                    if at < (day + 4) * 1440 {
+                        near = .Some((at, b.1))
+                    }
+                }
+                hours_check(near == slow, text)
+            },
+            // `2026 2026` and the like.
+            .Err(e) => assert e.why.len() > 0,
+        }
+    }
+}
+
+/// The week by counting the Thursdays of the year one by one.
+priv fn hours_slow_week(day: i64) -> u64 {
+    let thursday = day
+    // 1970-01-01, day 0, was a Thursday.
+    while (thursday + 700000) % 7 > 0 {
+        thursday += 1
+    }
+    if (day + 700000) % 7 >= 1 && (day + 700000) % 7 <= 3 {
+        thursday -= 7
+    }
+    let n: u64 = 1
+    let t = thursday - 7
+    while date_of(t).year == date_of(thursday).year {
+        n += 1
+        t -= 7
+    }
+    n
+}
+
+test "ISO weeks agree with counting Thursdays" {
+    let first = day_number(Date { year: 1999, month: 12, day: 20 })
+    for day in first..first + 12000 {
+        hours_check(hours_iso_week(day) == hours_slow_week(day), "day $day")
+    }
+}
+
+test "random text of the new syntax is read or refused, never a trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let parts = [
+        "2026", "9999", "1900", "week", "easter", "day", "days", "sunrise", "dusk", "(", ")", "+", "-", " ", ",", ";",
+        ":", "/", "Jan", "Feb", "29", "10", "00", "0", "Mo", "off",
+    ]
+    for _ in 0..300 {
+        let text = ""
+        for _ in 0..rng.range_u64(0, 14) {
+            text.push(parts[rng.range_u64(0, parts.len())])
+            text.push(" ")
+        }
+        match try OpeningHours.parse(text) {
+            .Ok(h) => {
+                assert h.state(hours_when(10101, 0), Holidays {}).is_some()
+                assert h.state(hours_when(99991231, 2359), Holidays {}).is_some()
+            },
+            .Err(e) => assert e.why.len() > 0,
+        }
+    }
+}
