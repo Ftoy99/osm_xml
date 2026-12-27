@@ -232,16 +232,45 @@ test "ten thousand points" {
 // The slow way: every sequence of candidates, with route lengths by relaxing all edges until
 // nothing changes.
 
-/// From the point at `a` on to the point at `b`, over whole edges.
-fn match_slow_route(net: Network, a: Snap, b: Snap) -> f64 {
-    let at: Vec<f64> = Vec.filled(net.nodes.len(), std.f64.INFINITY)
-    at[net.edges[a.edge].to] = (1.0 - a.fraction) * net.edges[a.edge].metres
-    for round in 0..net.nodes.len() {
-        for e in net.edges {
-            at[e.to] = std.f64.min(at[e.to], at[e.from] + e.metres)
+/// Whether edge `b` may follow edge `a`: turning back only where there is no other way on.
+fn match_slow_turn(net: Network, a: u64, b: u64) -> bool {
+    let from = net.edges[a]
+    let to = net.edges[b]
+    if from.to != to.from {
+        return false
+    }
+    if from.way != to.way || from.from != to.to {
+        return true
+    }
+    for i in 0..net.edges.len() {
+        if i != b && net.edges[i].from == from.to {
+            return false
         }
     }
-    at[net.edges[b.edge].from] + b.fraction * net.edges[b.edge].metres
+    true
+}
+
+/// From the point at `a` on to the point at `b`, over whole edges.
+fn match_slow_route(net: Network, a: Snap, b: Snap) -> f64 {
+    // The metres to the end of each edge.
+    let at: Vec<f64> = Vec.filled(net.edges.len(), std.f64.INFINITY)
+    at[a.edge] = (1.0 - a.fraction) * net.edges[a.edge].metres
+    let best = std.f64.INFINITY
+    for round in 0..net.edges.len() {
+        for e in 0..net.edges.len() {
+            for f in 0..net.edges.len() {
+                if match_slow_turn(net, e, f) {
+                    at[f] = std.f64.min(at[f], at[e] + net.edges[f].metres)
+                }
+            }
+        }
+    }
+    for e in 0..net.edges.len() {
+        if match_slow_turn(net, e, b.edge) {
+            best = std.f64.min(best, at[e] + b.fraction * net.edges[b.edge].metres)
+        }
+    }
+    best
 }
 
 /// The cost of a sequence of candidates, infinite if it cannot be travelled.

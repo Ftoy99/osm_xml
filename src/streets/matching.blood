@@ -250,8 +250,7 @@ priv fn Network.match_search(net: Network, from: MatchCell, goals: Vec<Snap>, wa
 
 /// A cell that starts a part.
 priv fn Network.match_start(net: Network, snap: Snap) -> MatchCell {
-    let p = net.rules.start[snap.edge]
-    let state = if p == std.u64.MAX { net.edges[snap.edge].to } else { net.nodes.len() + p }
+    let state = net_entered(net, snap.edge)
     let cost: f64 = 0.0
     MatchCell { snap, cost, head: snap.fraction, state, prev: 0, via: [] }
 }
