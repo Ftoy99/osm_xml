@@ -47,13 +47,14 @@ fn map_dirs(tags: str, mode: NetworkMode) -> (bool, bool) {
 }
 
 test "which ways each mode may use" {
-    let cases: [(str, bool, bool, bool); 14] = [
+    let cases: [(str, bool, bool, bool); 15] = [
         ("highway=residential", true, true, true),
         ("highway=motorway", true, false, false),
         ("highway=footway", false, false, true),
         ("highway=footway access=yes", false, false, true),
         ("highway=footway bicycle=yes", false, true, true),
         ("highway=cycleway", false, true, false),
+        ("highway=bridleway", false, false, false),
         ("highway=steps", false, false, true),
         ("highway=primary access=no", false, false, false),
         ("highway=primary access=no foot=yes", false, false, true),

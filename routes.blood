@@ -380,50 +380,109 @@ priv fn Network.node_at(net: Network, state: u64) -> u64 {
 @derive(Copy, Eq, Ord)
 priv struct Queued { key: u64, state: u64 }
 
+/// The best way found to a state: the state before and the edge taken, `std.u64.MAX` without.
+@derive(Copy)
+priv struct Label { cost: f64, length: f64, time: f64, state: u64, edge: u64 }
+
 priv struct Frontier {
     queue: std.BinaryHeap<std.Reverse<Queued>>
-    cost: Vec<f64>
-    length: Vec<f64>
-    time: Vec<f64>
-    /// The state before and the edge taken; `std.u64.MAX` for no state before.
-    before: Vec<(u64, u64)>
+    labels: Vec<Label>
 }
 
 priv fn Network.frontier(net: Network) -> Frontier {
-    let states = net.nodes.len() + net.rules.paths.len()
-    Frontier {
-        queue: std.BinaryHeap.new(),
-        cost: Vec.filled(states, std.f64.INFINITY),
-        length: Vec.filled(states, 0.0),
-        time: Vec.filled(states, 0.0),
-        before: Vec.filled(states, (std.u64.MAX, std.u64.MAX)),
-    }
+    let none = Label { cost: std.f64.INFINITY, length: 0.0, time: 0.0, state: std.u64.MAX, edge: std.u64.MAX }
+    Frontier { queue: std.BinaryHeap.new(), labels: Vec.filled(net.nodes.len() + net.rules.paths.len(), none) }
 }
 
-priv fn Frontier.offer(mut f: Frontier, state: u64, before: (u64, u64), length: f64, time: f64, by: RouteBy, ahead: f64) {
-    let cost = if by == .Length { length } else { time }
-    if cost < f.cost[state] {
-        f.cost[state] = cost
-        f.length[state] = length
-        f.time[state] = time
-        f.before[state] = before
+/// Keeps `label` for `state` if it is better. `ahead` is only asked for then.
+priv fn Frontier.offer(mut f: Frontier, state: u64, label: Label, ahead: () -> f64) {
+    if label.cost < f.labels[state].cost {
+        f.labels[state] = label
         // The bits of a number that is not negative are in its order.
-        f.queue.push(std.Reverse.new(Queued { key: (cost + ahead).to_bits(), state }))
+        f.queue.push(std.Reverse.new(Queued { key: (label.cost + ahead()).to_bits(), state }))
     }
 }
 
-priv fn net_straight(a: LatLon, b: LatLon) -> f64 {
-    let line: Vec<LatLon> = [a, b]
-    length_metres(line)
+/// The label one arc further on.
+priv fn net_further(at: Label, state: u64, arc: Arc, by: RouteBy) -> Label {
+    let length = at.length + arc.length
+    let time = at.time + arc.time
+    Label { cost: if by == .Length { length } else { time }, length, time, state, edge: arc.edge }
 }
 
-/// A lower bound of the cost from `node` to `goal`.
-priv fn Network.ahead(net: Network, node: u64, goal: LatLon, by: RouteBy) -> f64 {
-    let metres = 0.999 * net_straight(net.nodes[node].place, goal)
+/// The distance along the sphere, as `length_metres` has it for two points.
+priv fn net_straight(a: LatLon, b: LatLon) -> f64 {
+    let degree = std.f64.PI / 180.0
+    let up = std.f64.sin((b.lat - a.lat) * degree / 2.0)
+    let across = std.f64.sin((b.lon - a.lon) * degree / 2.0)
+    let h = up * up + std.f64.cos(a.lat * degree) * std.f64.cos(b.lat * degree) * across * across
+    2.0 * 6371008.8 * std.f64.asin(std.f64.sqrt(std.f64.min(h, 1.0)))
+}
+
+priv fn net_point3(at: LatLon) -> Point3 {
+    let degree = std.f64.PI / 180.0
+    let ring = 6371008.8 * std.f64.cos(at.lat * degree)
+    Point3 { x: ring * std.f64.cos(at.lon * degree), y: ring * std.f64.sin(at.lon * degree), z: 6371008.8 * std.f64.sin(at.lat * degree) }
+}
+
+/// A lower bound of the cost from `node` to `goal`: the chord through the Earth, which is
+/// never longer than a way over it and takes no trigonometry.
+priv fn Network.ahead(net: Network, node: u64, goal: Point3, by: RouteBy) -> f64 {
+    let p = net.space[node]
+    let x = p.x - goal.x
+    let y = p.y - goal.y
+    let z = p.z - goal.z
+    let metres = 0.999999 * std.f64.sqrt(x * x + y * y + z * z)
     if by == .Length { metres } else { metres / net.top_speed }
 }
 
-priv fn net_route_of(net: Network, mut edges: Vec<u64>, move points: Vec<LatLon>, length: f64, time: f64) -> Route {
+/// A* from where `f` was started to node `to`; the state it arrives in. `start` may be left
+/// even if its node is blocked. From `start` the edges in `not_first` are not taken, and no
+/// node marked in `not_through` is entered; that may be empty.
+priv fn Network.seek(net: Network, mut f: Frontier, start: u64, to: u64, by: RouteBy, not_first: Vec<u64>, not_through: Vec<bool>) -> Option<u64> {
+    let goal = net.space[to]
+    while f.queue.pop() is .Some(top) {
+        let q = top.into_inner()
+        let at = net.node_at(q.state)
+        let label = f.labels[q.state]
+        if q.state != start && q.key > (label.cost + net.ahead(at, goal, by)).to_bits() {
+            continue
+        }
+        if at == to {
+            return .Some(q.state)
+        }
+        if net.blocked[at] && q.state != start {
+            continue
+        }
+        for k in net.first[at]..net.first[at + 1] {
+            let arc = net.out[k]
+            if (!not_through.is_empty() && not_through[arc.to]) || (q.state == start && not_first.contains(arc.edge)) {
+                continue
+            }
+            if net.turn(q.state, arc.edge) is .Some(next) {
+                Frontier.offer(mut f, next, net_further(label, q.state, arc, by)) { => net.ahead(arc.to, goal, by) }
+            }
+        }
+    }
+    .None
+}
+
+/// The route along `edges` from node `from`.
+priv fn net_along(net: Network, from: u64, edges: Vec<u64>) -> Route {
+    let length = 0.0
+    let time = 0.0
+    let points: Vec<LatLon> = [net.nodes[from].place]
+    for e in edges {
+        length += net.edges[e].length
+        time += net.edges[e].time
+        for i in 1..net.edges[e].points.len() {
+            points.push(net.edges[e].points[i])
+        }
+    }
+    net_route_of(net, edges.clone(), move points, length, time)
+}
+
+priv fn net_route_of(net: Network, move edges: Vec<u64>, move points: Vec<LatLon>, length: f64, time: f64) -> Route {
     let names: Vec<str> = []
     for e in edges {
         let name = net.edges[e].name.clone()
@@ -431,7 +490,7 @@ priv fn net_route_of(net: Network, mut edges: Vec<u64>, move points: Vec<LatLon>
             names.push(name)
         }
     }
-    Route { length, time, edges: edges.clone(), points, names }
+    Route { length, time, edges, points, names }
 }
 
 /// The edges from the start to `state`.
@@ -439,86 +498,195 @@ priv fn Frontier.trail(f: Frontier, state: u64) -> Vec<u64> {
     let edges: Vec<u64> = []
     let at = state
     while at != std.u64.MAX {
-        let (before, edge) = f.before[at]
-        if edge != std.u64.MAX {
-            edges.push(edge)
+        let label = f.labels[at]
+        if label.edge != std.u64.MAX {
+            edges.push(label.edge)
         }
-        at = before
+        at = label.state
     }
     edges.reverse()
     edges
 }
 
 /// The best route between two nodes of the network, nothing where there is no way. Both must
-/// be positions in `nodes`, else there is no route either.
+/// be positions in `nodes`, else there is no route either. It may turn back at any junction
+/// where no restriction forbids it there, so a forbidden turn can be got round by driving on
+/// and coming back.
 pub fn Network.route(net: Network, from: u64, to: u64, by: RouteBy) -> Option<Route> {
     if from >= net.nodes.len() || to >= net.nodes.len() {
         return .None
     }
-    let goal = net.nodes[to].place
     let f = net.frontier()
-    Frontier.offer(mut f, from, (std.u64.MAX, std.u64.MAX), 0.0, 0.0, by, 0.0)
-    while f.queue.pop() is .Some(top) {
-        let q = top.into_inner()
-        let at = net.node_at(q.state)
-        if q.key > (f.cost[q.state] + net.ahead(at, goal, by)).to_bits() && q.state != from {
-            continue
-        }
-        if at == to {
-            let edges = f.trail(q.state)
-            let points: Vec<LatLon> = [net.nodes[from].place]
-            for e in edges {
-                for i in 1..net.edges[e].points.len() {
-                    points.push(net.edges[e].points[i])
-                }
-            }
-            return .Some(net_route_of(net, mut edges, move points, f.length[q.state], f.time[q.state]))
-        }
-        if net.blocked[at] && q.state != from {
-            continue
-        }
-        for k in net.first[at]..net.first[at + 1] {
-            let e = net.out[k]
-            if net.turn(q.state, e) is .Some(next) {
-                let ahead = net.ahead(net.edges[e].to, goal, by)
-                Frontier.offer(mut f, next, (q.state, e), f.length[q.state] + net.edges[e].length, f.time[q.state] + net.edges[e].time, by, ahead)
-            }
-        }
+    f.labels[from].cost = 0.0
+    f.queue.push(std.Reverse.new(Queued { key: 0, state: from }))
+    let .Some(state) = net.seek(mut f, from, to, by, [], []) else {
+        return .None
     }
-    .None
+    .Some(net_along(net, from, f.trail(state)))
 }
 
-/// Every node that can be reached from `from` within `limit` metres or seconds, the nearest
-/// first, `from` included.
-pub fn Network.reachable(net: Network, from: u64, by: RouteBy, limit: f64) -> Vec<Reach> {
-    let out: Vec<Reach> = []
-    if from >= net.nodes.len() || !(limit >= 0.0) {
+priv fn net_order(a: Route, b: Route, by: RouteBy) -> Ordering {
+    let x = if by == .Length { a.length } else { a.time }
+    let y = if by == .Length { b.length } else { b.time }
+    if x < y { .Less } else if x > y { .Greater } else { net_path_order(a.edges, b.edges) }
+}
+
+/// A route found but not yet given out: `turns_off` is the edge where it left its model.
+priv struct Candidate { route: Route, turns_off: u64 }
+
+/// Up to `k` different routes between two nodes, the best first (Yen). None passes a node
+/// twice unless turn restrictions force it round a block; with such restrictions a route that
+/// does can hide others. Each costs about one search per edge of the route before it.
+pub fn Network.routes(net: Network, from: u64, to: u64, by: RouteBy, k: u64) -> Vec<Route> {
+    let out: Vec<Route> = []
+    if k == 0 {
         return out
     }
+    let .Some(best) = net.route(from, to, by) else {
+        return out
+    }
+    out.push(move best)
+    let turns_off: u64 = 0
+    let waiting: Vec<Candidate> = []
+    while out.len() < k {
+        let last = out[out.len() - 1].edges.clone()
+        // Follow the last route, and at each of its nodes look for another way on.
+        let used: Vec<bool> = Vec.filled(net.nodes.len(), false)
+        let state = from
+        let node = from
+        for i in 0..last.len() {
+            used[node] = true
+            if i >= turns_off {
+                let not_first: Vec<u64> = []
+                for r in out {
+                    if r.edges.len() > i && r.edges.view_of()[0..i] == last.view_of()[0..i] {
+                        not_first.push(r.edges[i])
+                    }
+                }
+                let f = net.frontier()
+                f.labels[state].cost = 0.0
+                f.queue.push(std.Reverse.new(Queued { key: 0, state }))
+                if net.seek(mut f, state, to, by, not_first, used) is .Some(end) {
+                    let edges = last.view_of()[0..i].to_vec()
+                    for e in f.trail(end) {
+                        edges.push(e)
+                    }
+                    let known = for c in waiting {
+                        if c.route.edges == edges {
+                            break true
+                        }
+                    } else {
+                        false
+                    }
+                    if !known {
+                        waiting.push(Candidate { route: net_along(net, from, edges), turns_off: i })
+                    }
+                }
+            }
+            let .Some(next) = net.turn(state, last[i]) else {
+                break
+            }
+            state = next
+            node = net.edges[last[i]].to
+        }
+        if waiting.is_empty() {
+            break
+        }
+        let pick: u64 = 0
+        for i in 1..waiting.len() {
+            if net_order(waiting[i].route, waiting[pick].route, by) == .Less {
+                pick = i
+            }
+        }
+        turns_off = waiting[pick].turns_off
+        out.push(waiting[pick].route.clone())
+        let rest: Vec<Candidate> = []
+        for c in move waiting {
+            if c.route.edges != out[out.len() - 1].edges {
+                rest.push(c)
+            }
+        }
+        waiting = rest
+    }
+    out
+}
+
+/// Dijkstra from `from` until past `limit`, or until `left` of the nodes marked in `wanted`
+/// (which may be empty) have been reached. The nodes reached, nearest first.
+priv fn Network.flood(net: Network, from: u64, by: RouteBy, limit: f64, wanted: Vec<bool>, left: u64) -> Vec<Reach> {
+    let out: Vec<Reach> = []
+    if from >= net.nodes.len() || !(limit >= 0.0) || left == 0 {
+        return out
+    }
+    let missing = left
     let done: Vec<bool> = Vec.filled(net.nodes.len(), false)
     let f = net.frontier()
-    Frontier.offer(mut f, from, (std.u64.MAX, std.u64.MAX), 0.0, 0.0, by, 0.0)
+    f.labels[from].cost = 0.0
+    f.queue.push(std.Reverse.new(Queued { key: 0, state: from }))
     while f.queue.pop() is .Some(top) {
         let q = top.into_inner()
-        if q.key > f.cost[q.state].to_bits() {
+        let label = f.labels[q.state]
+        if q.key > label.cost.to_bits() {
             continue
         }
-        if f.cost[q.state] > limit {
+        if label.cost > limit {
             break
         }
         let at = net.node_at(q.state)
         if !done[at] {
             done[at] = true
-            out.push(Reach { node: at, length: f.length[q.state], time: f.time[q.state] })
+            out.push(Reach { node: at, length: label.length, time: label.time })
+            if !wanted.is_empty() && wanted[at] {
+                missing -= 1
+                if missing == 0 {
+                    break
+                }
+            }
         }
         if net.blocked[at] && q.state != from {
             continue
         }
         for k in net.first[at]..net.first[at + 1] {
-            let e = net.out[k]
-            if net.turn(q.state, e) is .Some(next) {
-                Frontier.offer(mut f, next, (q.state, e), f.length[q.state] + net.edges[e].length, f.time[q.state] + net.edges[e].time, by, 0.0)
+            let arc = net.out[k]
+            if net.turn(q.state, arc.edge) is .Some(next) {
+                Frontier.offer(mut f, next, net_further(label, q.state, arc, by)) { => 0.0 }
             }
+        }
+    }
+    out
+}
+
+/// Every node that can be reached from `from` within `limit` metres or seconds, the nearest
+/// first, `from` included.
+pub fn Network.reachable(net: Network, from: u64, by: RouteBy, limit: f64) -> Vec<Reach> {
+    net.flood(from, by, limit, [], std.u64.MAX)
+}
+
+/// The length in metres or the time in seconds of the best route from each node in `from`
+/// (rows) to each in `to` (columns), nothing where there is none. One search per start.
+pub fn Network.table(net: Network, from: Vec<u64>, to: Vec<u64>, by: RouteBy) -> Vec<Vec<Option<f64>>> {
+    let wanted: Vec<bool> = Vec.filled(net.nodes.len(), false)
+    let left: u64 = 0
+    for t in to {
+        if t < net.nodes.len() && !wanted[t] {
+            wanted[t] = true
+            left += 1
+        }
+    }
+    let value: Vec<Option<f64>> = Vec.filled(net.nodes.len(), Option.None)
+    let out: Vec<Vec<Option<f64>>> = []
+    for s in from {
+        let found = net.flood(s, by, std.f64.INFINITY, wanted, left)
+        for r in found {
+            value[r.node] = .Some(if by == .Length { r.length } else { r.time })
+        }
+        let row: Vec<Option<f64>> = []
+        for t in to {
+            row.push(if t < net.nodes.len() { value[t] } else { .None })
+        }
+        out.push(row)
+        for r in found {
+            value[r.node] = .None
         }
     }
     out
@@ -597,13 +765,16 @@ pub fn Network.route_between(net: Network, from: LatLon, to: LatLon, by: RouteBy
             }
         }
     }
+    let goal = net_point3(b.place)
     let f = net.frontier()
     for s in starts {
         let e = net.edges[s.0]
         let p = net.rules.start[s.0]
         let state = if p == std.u64.MAX { e.to } else { net.nodes.len() + p }
-        let ahead = net.ahead(e.to, b.place, by)
-        Frontier.offer(mut f, state, (std.u64.MAX, s.0), s.1 * e.length, s.1 * e.time, by, ahead)
+        let l = s.1 * e.length
+        let t = s.1 * e.time
+        let label = Label { cost: if by == .Length { l } else { t }, length: l, time: t, state: std.u64.MAX, edge: s.0 }
+        Frontier.offer(mut f, state, label) { => net.ahead(e.to, goal, by) }
     }
     while f.queue.pop() is .Some(top) {
         let q = top.into_inner()
@@ -611,29 +782,28 @@ pub fn Network.route_between(net: Network, from: LatLon, to: LatLon, by: RouteBy
             break
         }
         let at = net.node_at(q.state)
-        if q.key > (f.cost[q.state] + net.ahead(at, b.place, by)).to_bits() || net.blocked[at] {
+        let label = f.labels[q.state]
+        if q.key > (label.cost + net.ahead(at, goal, by)).to_bits() || net.blocked[at] {
             continue
         }
         for k in net.first[at]..net.first[at + 1] {
-            let e = net.out[k]
-            if net.turn(q.state, e) is .Some(next) {
-                let edge = net.edges[e]
+            let arc = net.out[k]
+            if net.turn(q.state, arc.edge) is .Some(next) {
                 for g in goals {
-                    if g.0 == e {
-                        let l = f.length[q.state] + g.1 * edge.length
-                        let t = f.time[q.state] + g.1 * edge.time
+                    if g.0 == arc.edge {
+                        let l = label.length + g.1 * arc.length
+                        let t = label.time + g.1 * arc.time
                         let cost = if by == .Length { l } else { t }
                         if cost < best {
                             best = cost
-                            end = (q.state, e)
+                            end = (q.state, arc.edge)
                             direct = .None
                             length = l
                             time = t
                         }
                     }
                 }
-                let ahead = net.ahead(edge.to, b.place, by)
-                Frontier.offer(mut f, next, (q.state, e), f.length[q.state] + edge.length, f.time[q.state] + edge.time, by, ahead)
+                Frontier.offer(mut f, next, net_further(label, q.state, arc, by)) { => net.ahead(arc.to, goal, by) }
             }
         }
     }
@@ -673,7 +843,7 @@ pub fn Network.route_between(net: Network, from: LatLon, to: LatLon, by: RouteBy
     } else {
         return .None
     }
-    .Some(net_route_of(net, mut edges, move points, length, time))
+    .Some(net_route_of(net, move edges, move points, length, time))
 }
 
 // The nearest edge: a tree of boxes over the straight pieces of the edges, ordered so that

@@ -1,0 +1,93 @@
+namespace osm_xml
+
+test "bearings" {
+    let net = cross_map().network(.{})
+    // The first edge of each arm runs towards the middle.
+    let expected: [(i64, f64); 4] = [(12, 90.0), (13, 180.0), (14, 270.0), (15, 0.0)]
+    for x in expected {
+        for i in 0..net.edges.len() {
+            if net.edges[i].way == x.0 && net.nodes[net.edges[i].to].id == 1 {
+                assert net.bearing(i) is .Some(b) && std.f64.abs(b - x.1) < 0.01
+            }
+        }
+    }
+    assert net.bearing(net.edges.len()).is_none()
+}
+
+test "graphml escapes what a name may hold" {
+    let doc = map_one("highway=residential")
+    doc.ways[0].tags.push(Tag { key: "name", value: "A<&>\u{1}B é" })
+    let text = doc.network(.{}).graphml()?
+    assert text.contains("<data key=\"name\">A&lt;&amp;&gt; B é</data>")
+    assert text.contains("source=\"1\" target=\"2\"") && text.contains("LINESTRING (0.0 0.0, 0.01 0.0)")
+}
+
+test "figures of a crossroads" {
+    let s = cross_map().network(.{}).stats()
+    assert s.streets == 4 && s.dead_ends == 4 && s.streets_per_node == 1.6
+    assert std.f64.abs(s.street_length - s.length / 4.0) < 1.0e-9 && std.f64.abs(s.circuity - 1.0) < 1.0e-9
+    let none = Document {}.network(.{}).stats()
+    assert none.circuity == 0.0 && none.streets_per_node == 0.0 && none.street_length == 0.0
+}
+
+/// Every route from the end of `path` to `to` that passes no node twice, by trying all.
+fn graph_all(net: Network, node: u64, to: u64, mut seen: Vec<bool>, length: f64, mut out: Vec<f64>) {
+    if node == to {
+        out.push(length)
+        return
+    }
+    seen[node] = true
+    for e in net.edges {
+        if e.from == node && !seen[e.to] {
+            graph_all(net, e.to, to, mut seen, length + e.length, mut out)
+        }
+    }
+    seen[node] = false
+}
+
+test "the k best routes and tables equal trying everything" (seed: u64) {
+    let doc = map_random(seed, 4)
+    doc.relations.clear()
+    let net = doc.network(.{})
+    let all: Vec<u64> = []
+    for n in 0..net.nodes.len() {
+        all.push(n)
+    }
+    let ends = all.clone()
+    ends.push(999)
+    let table = net.table(all, ends, .Length)
+    for from in all {
+        assert table[from][all.len()].is_none()
+        for to in all {
+            let every: Vec<f64> = []
+            let seen: Vec<bool> = Vec.filled(net.nodes.len(), false)
+            graph_all(net, from, to, mut seen, 0.0, mut every)
+            every.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+            let got = net.routes(from, to, .Length, 5)
+            assert got.len() == std.num.min(every.len(), 5)
+            for i in 0..got.len() {
+                assert std.f64.abs(got[i].length - every[i]) < 1.0e-6
+                for j in 0..i {
+                    assert got[j].edges != got[i].edges
+                }
+            }
+            if every.is_empty() {
+                assert table[from][to].is_none()
+            } else {
+                assert table[from][to] is .Some(v) && std.f64.abs(v - every[0]) < 1.0e-6
+            }
+        }
+    }
+    assert net.routes(0, 1, .Length, 0).is_empty() && net.routes(0, 999, .Length, 3).is_empty()
+}
+
+test "several routes keep to the turn restrictions" {
+    let doc = cross_map()
+    map_restriction(mut doc, 100, "restriction=no_left_turn", 12, 1, 13)
+    let net = doc.network(.{})
+    let got = net.routes(net.node_of(2) ?? 0, net.node_of(3) ?? 0, .Length, 4)
+    assert !got.is_empty()
+    for r in got {
+        assert r.edges.len() == 4
+    }
+}

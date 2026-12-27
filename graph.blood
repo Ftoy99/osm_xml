@@ -1,0 +1,79 @@
+/// A `Network` for other tools: the direction of its edges, and GraphML text.
+namespace osm_xml
+
+/// Where edge `edge` heads from its first point to its last, in degrees clockwise from north,
+/// 0 up to 360. Nothing for an edge that is not there or ends where it starts.
+pub fn Network.bearing(net: Network, edge: u64) -> Option<f64> {
+    if edge >= net.edges.len() {
+        return .None
+    }
+    let e = net.edges[edge]
+    let a = e.points[0]
+    let b = e.points[e.points.len() - 1]
+    if a == b {
+        return .None
+    }
+    let degree = std.f64.PI / 180.0
+    let across = (b.lon - a.lon) * degree
+    let east = std.f64.sin(across) * std.f64.cos(b.lat * degree)
+    let north = std.f64.cos(a.lat * degree) * std.f64.sin(b.lat * degree) - std.f64.sin(a.lat * degree) * std.f64.cos(b.lat * degree) * std.f64.cos(across)
+    .Some(std.f64.rem_euclid(std.f64.atan2(east, north) / degree, 360.0))
+}
+
+/// Text as XML content; what XML 1.0 cannot carry becomes a space.
+priv fn graph_escaped(mut out: std.bytes.Bytes, text: str) {
+    // Two characters that are not one byte and that XML refuses as well.
+    let clean = text.replace("\u{FFFE}", " ").replace("\u{FFFF}", " ")
+    for i in 0..clean.len() {
+        let c = clean.byte(i)
+        if c == '&' {
+            out.push_str("&amp;")
+        } else if c == '<' {
+            out.push_str("&lt;")
+        } else if c == '>' {
+            out.push_str("&gt;")
+        } else if c < 32 {
+            out.push_str(" ")
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+priv fn graph_key(mut out: std.bytes.Bytes, id: str, of: str, kind: str) {
+    out.push_str("<key id=\"$id\" for=\"$of\" attr.name=\"$id\" attr.type=\"$kind\"/>\n")
+}
+
+/// The network as a directed GraphML graph, named as OSMnx names things: nodes have their
+/// OpenStreetMap id and `x` (longitude) and `y`; edges have `length` (m), `travel_time` (s),
+/// `osmid` (the way), `name` and `geometry` (WKT). Turn restrictions are not in it.
+pub fn Network.graphml(net: Network) -> str fails { std.Malformed } {
+    let out = std.bytes.Bytes.new()
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<graphml xmlns=\"http://graphml.graphdrawing.org/xmlns\">\n")
+    graph_key(mut out, "x", "node", "double")
+    graph_key(mut out, "y", "node", "double")
+    graph_key(mut out, "length", "edge", "double")
+    graph_key(mut out, "travel_time", "edge", "double")
+    graph_key(mut out, "osmid", "edge", "long")
+    graph_key(mut out, "name", "edge", "string")
+    graph_key(mut out, "geometry", "edge", "string")
+    out.push_str("<graph edgedefault=\"directed\">\n")
+    for n in net.nodes {
+        out.push_str("<node id=\"${n.id}\"><data key=\"x\">${n.place.lon}</data><data key=\"y\">${n.place.lat}</data></node>\n")
+    }
+    for i in 0..net.edges.len() {
+        let e = net.edges[i]
+        out.push_str("<edge id=\"$i\" source=\"${net.nodes[e.from].id}\" target=\"${net.nodes[e.to].id}\"><data key=\"length\">${e.length}</data><data key=\"travel_time\">${e.time}</data><data key=\"osmid\">${e.way}</data><data key=\"name\">")
+        graph_escaped(mut out, e.name)
+        out.push_str("</data><data key=\"geometry\">LINESTRING (")
+        for k in 0..e.points.len() {
+            if k > 0 {
+                out.push_str(", ")
+            }
+            out.push_str("${e.points[k].lon} ${e.points[k].lat}")
+        }
+        out.push_str(")</data></edge>\n")
+    }
+    out.push_str("</graph>\n</graphml>\n")
+    out.to_str()?
+}

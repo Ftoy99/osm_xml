@@ -16,7 +16,9 @@ pub struct ClassSpeed {
     pub kmh: f64
 }
 
+/// What `Document.network` builds.
 pub struct NetworkOptions {
+    /// Who travels.
     pub mode: NetworkMode = .Car
     /// Also use ways and gates tagged `private`, `customers` or `permit`.
     pub private: bool = false
@@ -66,31 +68,71 @@ pub struct Network {
     priv blocked: Vec<bool>
     /// Edges leaving node `n` are `out[first[n]..first[n + 1]]`.
     priv first: Vec<u64>
-    priv out: Vec<u64>
+    /// The same edges as the search needs them, in the same order, close together in memory.
+    priv out: Vec<Arc>
+    /// Each node as a point in space, metres from the middle of the Earth.
+    priv space: Vec<Point3>
     priv rules: Rules
     priv tree: NetTree
     /// The highest speed of an edge, m/s.
     priv top_speed: f64
 }
 
-/// What `Network.stats` counts.
+/// What a search reads of an edge.
+@derive(Copy)
+priv struct Arc { edge: u64, to: u64, length: f64, time: f64 }
+
+@derive(Copy)
+priv struct Point3 { x: f64, y: f64, z: f64 }
+
+/// What `Network.stats` counts. A street is a piece between two nodes, two-way ones once.
+/// Averages of nothing are 0.
 @derive(Copy, Eq, Show)
 pub struct NetworkStats {
     pub nodes: u64
     /// Directed.
     pub edges: u64
-    /// Metres of street, a two-way piece counted once.
+    /// Metres of street.
     pub length: f64
+    pub streets: u64
+    /// Metres.
+    pub street_length: f64
+    /// Ends of streets per node; a loop has both at its node.
+    pub streets_per_node: f64
+    /// Nodes with one street.
+    pub dead_ends: u64
+    /// Metres of street per metre of straight line between their ends; 1 is straight.
+    pub circuity: f64
 }
 
+/// The figures of the network.
 pub fn Network.stats(net: Network) -> NetworkStats {
     let length = 0.0
+    let straight = 0.0
+    let streets: u64 = 0
+    let at: Vec<u64> = Vec.filled(net.nodes.len(), 0)
     for i in 0..net.edges.len() {
         if i < (net.twin[i] ?? std.u64.MAX) {
-            length += net.edges[i].length
+            let e = net.edges[i]
+            length += e.length
+            straight += net_straight(net.nodes[e.from].place, net.nodes[e.to].place)
+            streets += 1
+            at[e.from] += 1
+            at[e.to] += 1
         }
     }
-    NetworkStats { nodes: net.nodes.len(), edges: net.edges.len(), length }
+    let dead_ends: u64 = 0
+    for d in at {
+        if d == 1 {
+            dead_ends += 1
+        }
+    }
+    NetworkStats {
+        nodes: net.nodes.len(), edges: net.edges.len(), length, streets, dead_ends,
+        street_length: if streets == 0 { 0.0 } else { length / streets.to_f64() },
+        streets_per_node: if net.nodes.is_empty() { 0.0 } else { (2 * streets).to_f64() / net.nodes.len().to_f64() },
+        circuity: if straight > 0.0 { length / straight } else { 0.0 },
+    }
 }
 
 /// The position in `nodes` of the node with this OpenStreetMap id.
@@ -124,7 +166,7 @@ priv fn net_default_access(mode: NetworkMode, highway: str) -> Option<bool> {
     .Some(match mode {
         .Car => fast || street,
         .Bicycle => street || highway == "path" || highway == "cycleway",
-        .Foot => !fast && highway != "cycleway",
+        .Foot => !fast && highway != "cycleway" && highway != "bridleway",
     })
 }
 
@@ -392,18 +434,22 @@ priv fn net_finish(move nodes: Vec<NetworkNode>, move edges: Vec<NetworkEdge>, m
         first[n + 1] += first[n]
     }
     let next = first.clone()
-    let out: Vec<u64> = Vec.filled(edges.len(), 0)
+    let out: Vec<Arc> = Vec.filled(edges.len(), Arc { edge: 0, to: 0, length: 0.0, time: 0.0 })
     let top_speed = 1.0
     for i in 0..edges.len() {
         let from = edges[i].from
-        out[next[from]] = i
+        out[next[from]] = Arc { edge: i, to: edges[i].to, length: edges[i].length, time: edges[i].time }
         next[from] += 1
         if edges[i].time > 0.0 {
             top_speed = std.f64.max(top_speed, edges[i].length / edges[i].time)
         }
     }
     let tree = net_tree(edges, twin)
-    Network { nodes, edges, missing_nodes, ignored_restrictions, twin, blocked, first, out, rules, tree, top_speed }
+    let space: Vec<Point3> = []
+    for node in nodes {
+        space.push(net_point3(node.place))
+    }
+    Network { nodes, edges, missing_nodes, ignored_restrictions, twin, blocked, first, out, space, rules, tree, top_speed }
 }
 
 /// The largest set of nodes that can all reach each other, ignoring turn restrictions, as a
@@ -431,7 +477,7 @@ pub fn Network.largest_part(net: Network) -> Network {
             let (v, k) = stack[top]
             if k < net.first[v + 1] {
                 stack[top] = (v, k + 1)
-                let w = net.edges[net.out[k]].to
+                let w = net.out[k].to
                 if !seen[w] && !net.blocked[v] && !net.blocked[w] {
                     seen[w] = true
                     stack.push((w, net.first[w]))
