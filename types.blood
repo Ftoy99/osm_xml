@@ -1,0 +1,164 @@
+/// The OpenStreetMap data model, the same whatever format a file is stored in.
+namespace osm_xml
+
+@derive(Eq, Show)
+pub struct Tag {
+    pub key: str
+    pub value: str
+}
+
+/// The edit history a file may carry. 0 or empty where the file does not say or cannot be read.
+/// Who made an edit is left out on purpose.
+@derive(Eq, Show)
+pub struct Info {
+    pub version: i64 = 0
+    pub changeset: i64 = 0
+    /// ISO 8601 in UTC, such as `2020-01-31T12:00:00Z`.
+    pub timestamp: str = ""
+}
+
+/// `deleted` marks an element that an editor, a change file or a history file has removed. The
+/// coordinates of a deleted node are not read; they are 0.
+@derive(Eq, Show)
+pub struct Node {
+    pub id: i64
+    /// Degrees.
+    pub lat: f64
+    pub lon: f64
+    pub deleted: bool = false
+    /// In file order.
+    pub tags: Vec<Tag> = []
+    pub info: Info = Info {}
+}
+
+@derive(Eq, Show)
+pub struct Way {
+    pub id: i64
+    /// Node ids in file order, repeats kept.
+    pub refs: Vec<i64>
+    pub deleted: bool = false
+    pub tags: Vec<Tag> = []
+    pub info: Info = Info {}
+}
+
+/// `Other` is a member whose type is missing or not one of the three.
+@derive(Copy, Eq, Show)
+pub enum MemberKind { Node, Way, Relation, Other }
+
+@derive(Eq, Show)
+pub struct Member {
+    pub role: str
+    pub kind: MemberKind
+    /// The id of the member.
+    pub id: i64
+}
+
+@derive(Eq, Show)
+pub struct Relation {
+    pub id: i64
+    pub members: Vec<Member>
+    pub deleted: bool = false
+    pub tags: Vec<Tag> = []
+    pub info: Info = Info {}
+}
+
+@derive(Copy, Eq, Show)
+pub struct Bounds {
+    pub min_lat: f64
+    pub min_lon: f64
+    pub max_lat: f64
+    pub max_lon: f64
+}
+
+/// A whole file in memory. Elements are in file order; repeated ids are kept, as a history
+/// file has one element per version.
+@derive(Eq, Show)
+pub struct Document {
+    /// The area the file says it covers, if it does.
+    pub bounds: Option<Bounds> = .None
+    pub nodes: Vec<Node> = []
+    pub ways: Vec<Way> = []
+    pub relations: Vec<Relation> = []
+}
+
+@derive(Eq, Show)
+pub enum Element {
+    Node(Node),
+    Way(Way),
+    Relation(Relation),
+}
+
+/// What a change file does with an element.
+@derive(Copy, Eq, Show)
+pub enum Action { Create, Modify, Delete }
+
+@derive(Eq, Show)
+pub struct Change {
+    pub action: Action
+    pub element: Element
+}
+
+/// What a pull reader's `next` returns.
+@derive(Eq, Show)
+pub enum Step {
+    Node(Node),
+    Way(Way),
+    Relation(Relation),
+    Bounds(Bounds),
+    /// `push` more bytes, or `finish`.
+    NeedMore,
+    /// The end of a complete file.
+    Eof,
+}
+
+/// Limits on untrusted input. Raise them for larger files. A reader of another format applies
+/// those that have a meaning there.
+@derive(Copy, Eq, Show)
+pub struct Options {
+    /// All bytes pushed into one reader.
+    pub max_bytes: u64 = 268_435_456
+    /// Markup elements of every kind, each tag and node reference included.
+    pub max_elements: u64 = 10_000_000
+    /// Levels of nesting. OpenStreetMap files use 3.
+    pub max_depth: u64 = 8
+    /// Attributes of one markup element.
+    pub max_attributes: u64 = 64
+    /// Tags of one node, way or relation.
+    pub max_tags: u64 = 1000
+    /// Bytes of one tag, text run or comment in the markup.
+    pub max_token_bytes: u64 = 1_048_576
+}
+
+@derive(Copy, Eq, Show)
+pub enum ErrorKind {
+    /// The bytes are not well-formed in their format, or text is not UTF-8.
+    Syntax,
+    /// Well-formed, but not an OpenStreetMap file of the expected sort.
+    Document,
+    /// A required value is not there.
+    Missing,
+    /// A value does not parse, is out of range or cannot be written.
+    BadValue,
+    /// One of the limits of `Options`.
+    Limit,
+}
+
+@derive(Eq, Show)
+pub struct Error {
+    pub kind: ErrorKind
+    /// The node, way or relation the error is about, 0 where it is not about one.
+    pub id: i64
+    /// Bytes of input read when the error was found.
+    pub at: u64
+    pub what: str
+}
+
+/// The value of the first tag with `key`.
+pub fn value_of(tags: Vec<Tag>, key: str) -> Option<str> {
+    for t in tags {
+        if t.key == key {
+            return .Some(t.value.clone())
+        }
+    }
+    .None
+}
