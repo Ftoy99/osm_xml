@@ -1,0 +1,139 @@
+namespace osm_xml
+
+priv fn within_test_ring(corners: Vec<(f64, f64)>) -> Ring {
+    let points: Vec<LatLon> = []
+    for c in corners {
+        points.push(LatLon { lat: c.0, lon: c.1 })
+    }
+    if points.len() > 0 {
+        points.push(points[0])
+    }
+    Ring { nodes: [], points }
+}
+
+priv fn within_test_area(rings: Vec<Vec<(f64, f64)>>) -> Area {
+    let holes: Vec<Ring> = []
+    for i in 1..rings.len() {
+        holes.push(within_test_ring(rings[i]))
+    }
+    Area { kind: .Way, id: 1, tags: [], polygons: [Polygon { outer: within_test_ring(rings[0]), holes }] }
+}
+
+priv fn within_test_box(south: f64, west: f64, side: f64) -> Vec<(f64, f64)> {
+    [(south, west), (south, west + side), (south + side, west + side), (south + side, west)]
+}
+
+/// What the index must say: the areas that `Area.contains` accepts, smallest first.
+priv fn within_test_slow(areas: Vec<Area>, p: LatLon) -> Vec<u64> {
+    let hits: Vec<(f64, u64)> = []
+    for i in 0..areas.len() {
+        if areas[i].contains(p) {
+            let size = areas[i].square_metres()
+            hits.push((if size == size { size } else { std.f64.INFINITY }, i))
+        }
+    }
+    hits.sort_by { (a: (f64, u64), b: (f64, u64)) -> Ordering =>
+        if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) }
+    }
+    let out: Vec<u64> = []
+    for h in hits {
+        out.push(h.1)
+    }
+    out
+}
+
+test "suburb before city before country, with a hole and an island in it" {
+    let areas: Vec<Area> = [
+        within_test_area([within_test_box(0.0, 0.0, 10.0)]),
+        within_test_area([within_test_box(1.0, 1.0, 1.0)]),
+        within_test_area([within_test_box(0.5, 0.5, 5.0), within_test_box(3.0, 3.0, 2.0)]),
+        within_test_area([within_test_box(3.5, 3.5, 0.5)]),
+    ]
+    let index = AreaIndex.new(areas)
+    assert index.at(LatLon { lat: 1.5, lon: 1.5 }) == [1, 2, 0]
+    assert index.at(LatLon { lat: 4.5, lon: 4.5 }) == [0]
+    assert index.at(LatLon { lat: 3.75, lon: 3.75 }) == [3, 0]
+    assert index.at(LatLon { lat: 8.0, lon: 8.0 }) == [0]
+    assert index.at(LatLon { lat: 20.0, lon: 8.0 }).len() == 0
+}
+
+test "an area across the 180th meridian, and longitudes a turn away" {
+    let areas: Vec<Area> = [within_test_area([[(0.0, 179.0), (0.0, -179.0), (1.0, -179.0), (1.0, 179.0)]])]
+    let index = AreaIndex.new(areas)
+    for lon in [180.0f64, -180.0, 179.5, -179.5, 540.0] {
+        assert index.at(LatLon { lat: 0.5, lon }) == [0]
+    }
+    assert index.at(LatLon { lat: 0.5, lon: 0.0 }).len() == 0
+    assert index.at(LatLon { lat: 0.5, lon: 178.0 }).len() == 0
+}
+
+test "no areas, empty rings, NaN and coordinates out of range" {
+    let none = AreaIndex.new([])
+    assert none.at(LatLon { lat: 0.0, lon: 0.0 }).len() == 0
+    let nan = std.f64.NAN
+    let inf = std.f64.INFINITY
+    let areas: Vec<Area> = [
+        Area { kind: .Way, id: 1, tags: [], polygons: [] },
+        within_test_area([[]]),
+        within_test_area([[(nan, 0.0), (1.0, nan), (inf, inf), (0.0, 1.0e300)]]),
+        within_test_area([within_test_box(0.0, 0.0, 1.0)]),
+        within_test_area([[(-inf, 0.0), (inf, 1.0), (0.0, -inf)]]),
+    ]
+    let index = AreaIndex.new(areas)
+    for lat in [nan, inf, -inf, 1.0e300, 0.0, 0.5, 1.0, -500.0] {
+        for lon in [nan, inf, -inf, 1.0e300, 0.0, 0.5, 1.0, -500.0] {
+            let p = LatLon { lat, lon }
+            assert index.at(p) == within_test_slow(areas, p)
+        }
+    }
+}
+
+/// Rings of random corners on a coarse grid, so that points often fall on edges and corners.
+/// They may cross themselves: the answer is by odd and even either way.
+priv fn within_test_random(mut rng: std.rand.Rng, west: f64, step: f64) -> Area {
+    let polygons: Vec<Polygon> = []
+    for _ in 0..rng.range_u64(1, 4) {
+        let rings: Vec<Ring> = []
+        for _ in 0..rng.range_u64(1, 4) {
+            let corners: Vec<(f64, f64)> = []
+            for _ in 0..rng.range_u64(3, 30) {
+                let lon = west + step * rng.range_u64(0, 17).to_f64()
+                corners.push((step * rng.range_u64(0, 17).to_f64(), if lon > 180.0 { lon - 360.0 } else { lon }))
+            }
+            rings.push(within_test_ring(corners))
+        }
+        let holes: Vec<Ring> = []
+        for i in 1..rings.len() {
+            holes.push(rings[i].clone())
+        }
+        polygons.push(Polygon { outer: rings[0].clone(), holes })
+    }
+    Area { kind: .Way, id: 1, tags: [], polygons }
+}
+
+test "the same answers as Area.contains on random maps" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    for _ in 0..30 {
+        // Also across the 180th meridian, and with steps that round.
+        let west = [0.0f64, 179.0, -180.0, -0.7][rng.range_u64(0, 4)]
+        let step = [1.0f64, 0.1, 0.013][rng.range_u64(0, 3)]
+        let areas: Vec<Area> = []
+        for _ in 0..rng.range_u64(1, 8) {
+            areas.push(within_test_random(mut rng, west, step))
+        }
+        let index = AreaIndex.new(areas)
+        for _ in 0..300 {
+            // Half steps: corners, middles of edges and places between.
+            let lat = step * rng.range_u64(0, 35).to_f64() / 2.0 - step / 2.0
+            let lon = west + step * rng.range_u64(0, 35).to_f64() / 2.0 - step / 2.0
+            let p = LatLon { lat, lon: if lon > 180.0 { lon - 360.0 } else { lon } }
+            assert index.at(p) == within_test_slow(areas, p)
+        }
+        // The corners themselves, to the last bit.
+        for a in areas {
+            for q in a.polygons[0].outer.points {
+                assert index.at(q) == within_test_slow(areas, q)
+            }
+        }
+    }
+}
