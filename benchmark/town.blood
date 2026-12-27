@@ -111,7 +111,7 @@ priv fn block(mut doc: osm_xml.Document, x: i64, y: i64) {
     ]))
 }
 
-/// About 180,000 nodes and 32,000 ways: streets, buildings, addresses, shops and bus lines.
+/// About 190,000 nodes and 32,000 ways: streets, buildings, addresses, shops and bus lines.
 priv fn town() -> osm_xml.Document {
     let doc = osm_xml.Document {}
     for x in 0..SIDE {
