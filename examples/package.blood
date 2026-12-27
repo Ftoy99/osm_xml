@@ -1,0 +1,5 @@
+Package {
+    name: "town"
+    entry: "town.main"
+    deps: [Dep { name: "osm_xml" }]
+}
