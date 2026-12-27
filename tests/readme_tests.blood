@@ -39,6 +39,9 @@ test "the recipes of the README" {
     let buildings = doc.filter({ _, _, tags => value_of(tags, "building") is .Some(_) }, true)
     let back = parse_pbf(write_pbf(buildings)?, Options {})?
     assert back.ways.len() == 1 && back.nodes.len() == 3
+    let bytes = write_pbf(doc)?
+    let whole = provide { std.tasks.PoolTasks } { parse_pbf_parallel(bytes, Options {})? }
+    assert whole == doc
 }
 
 test "the recipes of the README for search and directions" {

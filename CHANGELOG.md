@@ -2,7 +2,9 @@
 
 What changed for people who use the package, newest first. How versions work: [README](README.md#versions).
 
-## 0.2.0, not released yet
+## 0.2.0, 2026-12-27
+
+For Blood 0.0.24 and 0.0.25. Apart from the names below, everything from 0.1.0 is still there.
 
 - **Changes your code:** speeds are in km/h everywhere, and the names say so. `RoadClass.speed` is now `RoadClass.kmh`. `Road.speed_forward` and `Road.speed_backward`, which were in m/s, are now `Road.kmh_forward` and `Road.kmh_backward`: drop your `* 3.6`.
 - **Changes your code:** distances, times and widths have their unit in the name. The numbers are the same.
@@ -16,6 +18,8 @@ What changed for people who use the package, newest first. How versions work: [R
 - **Files:** read and write OSM JSON (`parse_json`, `write_json`), OPL (`parse_opl`, `write_opl`) and `.poly` outlines (`parse_poly`, `write_poly`, and `Document.cut_poly` to cut with one).
 - **Large maps:** `TagSieve` and `CutSieve` filter and cut while reading, for files larger than memory.
 - **Opening hours:** open ends (`17:00+`, answered with `Unknown`), weekdays of the month (`Su[1]`), rules after `||`, lists of days, years, week numbers, Easter, and sunrise, sunset, dawn and dusk (with `OpeningHours.with_place`). Values with these gave an error before.
+- **Faster:** reading and writing `.osm.pbf`, areas and routes take about half the time. `parse_pbf_parallel`, `write_pbf_parallel` and `Document.areas_parallel` use all cores, if your program provides them.
+- **Fixed:** a building with two corners at the same spot stopped the program in `Document.areas`. If you use 0.1.0 for areas, update.
 
 ## 0.1.0, 2026-12-27
 

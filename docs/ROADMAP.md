@@ -11,7 +11,6 @@ No dates. What is there today is in the [README](../README.md). The names in bra
 
 **Files**
 - `.osm.pbf` blocks packed with lz4 or zstd, and way positions stored in the file (osmium).
-- Read a file in parallel, one block per core (osmium).
 - Keep a map up to date from the minutely, hourly or daily change files, given their bytes (pyosmium, Osmosis).
 - Changeset files (osmium, paulmach/osm).
 
@@ -25,7 +24,6 @@ No dates. What is there today is in the [README](../README.md). The names in bra
 - Lanes and junctions as shapes, not only as numbers (osm2streets).
 
 **Places**
-- Search that forgives typing mistakes and knows abbreviations such as `str.` (Nominatim, Photon).
 - Buildings in 3D from their parts, heights and roof shapes (OSM2World).
 
 **Shapes**
