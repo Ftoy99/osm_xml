@@ -1,4 +1,4 @@
-<p align="center"><img src="docs/banner.png" alt="osm_xml: OpenStreetMap for Blood. A street map of Monaco, and two benchmarks: reading a map takes 23 ms against 392 ms with osmium in Python, building its street network 29 ms against 1,111 ms with OSMnx." width="100%"></p>
+<p align="center"><img src="docs/banner.png" alt="osm_xml: OpenStreetMap for Blood. A street map of Monaco, and two benchmarks: reading a map takes 23 ms against 378 ms with osmium in Python, building its street network 29 ms against 1,124 ms with OSMnx." width="100%"></p>
 
 # osm_xml
 
@@ -73,15 +73,15 @@ All of Monaco, 48,636 map elements, on a Ryzen 9 7900. Best of ten runs.
 
 | Job | osm_xml | Python | |
 |---|---|---|---|
-| Read everything into memory | **23 ms**, 13 MB | osmium 392 ms, 52 MB | **16×** |
-| Build the walking network | **29 ms**, 17 MB | OSMnx 1,111 ms, 1,217 MB | **38×** |
-| | | pyrosm 1,356 ms, 259 MB | **46×** |
-| Network and 200 routes | **62 ms**, 19 MB | OSMnx 1,637 ms, 1,217 MB | **26×** |
-| Build all areas | **40 ms**, 15 MB | osmium 65 ms, 33 MB | **1.6×** |
+| Read everything into memory | **23 ms**, 13 MB | osmium 378 ms, 51 MB | **16×** |
+| Build the walking network | **29 ms**, 17 MB | OSMnx 1,124 ms, 1,216 MB | **38×** |
+| | | pyrosm 1,344 ms, 257 MB | **45×** |
+| Network and 200 routes | **47 ms**, 20 MB | OSMnx 1,688 ms, 1,216 MB | **35×** |
+| Build all areas | **39 ms**, 15 MB | osmium 64 ms, 33 MB | **1.6×** |
 
 Two things to know when reading it. `osmium` is C++ inside: it is slow when Python handles every element, and quick when C++ does the work, as for the areas. And the tools do not agree on what a walking network is, so their numbers of junctions differ (4,703 here, 3,345 in OSMnx, 3,956 in pyrosm).
 
-The results were compared as well: all areas have the same size as in `osmium`, and 200 routes the same length as `networkx` finds on the same network.
+The results were compared as well: all 2,318 areas have the same size as in `osmium` (which makes 56 more, as it also counts closed lines whose tags do not mean an area), and 200 routes the same length as `networkx` finds on the same network.
 
 Run it on your own map, for example one from [Geofabrik](https://download.geofabrik.de):
 
@@ -100,7 +100,20 @@ uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
 - **The 180th meridian:** `cut` and GeoJSON do not split a shape there. An area around a pole is reported, not computed.
 - **User names** in a file are not read.
 - **How far it is tested:** with invented, random and damaged files, and with Monaco as `.osm` and `.osm.pbf`: nothing was lost by reading and writing, and the areas agree with those Python's Shapely computes. No country or large city has been tried yet.
-- **Not here:** downloading maps and drawing them. See [ROADMAP.md](ROADMAP.md).
+- **Not here:** downloading maps and drawing them. See [the roadmap](docs/ROADMAP.md).
+
+## Working on it
+
+| Folder | |
+|---|---|
+| `src/` | the data model and `Document` |
+| `src/format/` | `.osm`, `.osm.pbf`, `.osc`, GeoJSON |
+| `src/map/` | areas, places, map tools, opening hours, public transport |
+| `src/streets/` | roads, networks, routes |
+| `tests/` | one file for each file in `src/`, and one for this page |
+| `examples/`, `benchmark/` | programs of their own, not installed with the package |
+
+`blood check`, `blood lint` and `blood test` must pass; GitHub runs them on every push.
 
 Found a mistake? Open an issue, best with a few lines of `.osm` that show it.
 

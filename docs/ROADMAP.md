@@ -1,6 +1,6 @@
 # Roadmap
 
-No dates. What is there today is in the [README](README.md). The names in brackets are tools that can do it already.
+No dates. What is there today is in the [README](../README.md). The names in brackets are tools that can do it already.
 
 ## Next
 

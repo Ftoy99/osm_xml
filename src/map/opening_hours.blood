@@ -3,6 +3,7 @@
 /// All times are the local time of the place. Time zones and summer time are not known here.
 namespace osm_xml
 
+/// `Unknown` where the tag leaves it open, such as a rule with a comment.
 @derive(Copy, Eq, Show)
 pub enum OpenState { Closed, Open, Unknown }
 
@@ -16,6 +17,7 @@ pub struct LocalTime {
     pub minute: i64 = 0
 }
 
+/// A day of the calendar, such as a public holiday.
 @derive(Copy, Eq, Show)
 pub struct Date {
     pub year: i64
@@ -447,6 +449,16 @@ priv fn OpeningHours.day(h: OpeningHours, day: i64, holidays: Holidays) -> Vec<u
     }
     let own = Vec.filled(2880u64, UNSET)
     for i in 0..h.rules.len() {
+        // An `off` that began yesterday also ends what earlier rules say of today.
+        if h.rules[i].state == .Closed && h.rules[i].covers(day - 1, holidays) {
+            for s in h.rules[i].spans {
+                for m in 1440..s.to {
+                    if own[m - 1440] != UNSET {
+                        own[m - 1440] = 0
+                    }
+                }
+            }
+        }
         if !h.rules[i].covers(day, holidays) {
             continue
         }

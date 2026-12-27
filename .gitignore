@@ -1,4 +1,42 @@
+# What Blood builds
 build/
-*.osm
+.blood/
 *.o
-!examples/*.osm
+*.a
+*.so
+*.dylib
+*.dll
+*.exe
+
+# Maps: large, and under their own licence
+*.osm
+*.osm.*
+*.osc
+*.osc.*
+*.pbf
+*.geojson
+*.graphml
+!examples/town.osm
+
+# Python, for the benchmark
+__pycache__/
+*.pyc
+.venv/
+
+# Profiles and logs
+*.prof
+*.profraw
+*.profdata
+*.log
+perf.data*
+
+# Editors, systems, local settings
+.idea/
+.vscode/
+.claude/
+*.swp
+*~
+.DS_Store
+Thumbs.db
+.env
+.env.*

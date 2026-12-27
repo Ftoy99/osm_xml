@@ -28,6 +28,21 @@ test "weekdays, several times a day, holidays and off" {
     assert hours_at("Fr-Mo 10:00-11:00", jan(2, 10, 30)) == .Closed
 }
 
+test "off past midnight also closes the next morning" {
+    for text in ["24/7; 22:00-06:00 off", "24/7; Mo 22:00-06:00 off", "00:00-24:00; 23:00-03:00 off"] {
+        // The 2nd is a Tuesday.
+        assert hours_at(text, jan(2, 0, 30)) == .Closed
+        assert hours_at(text, jan(2, 2, 0)) == .Closed
+        assert hours_at(text, jan(2, 6, 0)) == .Open
+        assert hours_at(text, jan(1, 21, 59)) == .Open
+    }
+    assert hours_at("24/7; Mo 22:00-06:00 off", jan(3, 0, 30)) == .Open
+    // A later rule opens again.
+    assert hours_at("24/7; Mo 22:00-06:00 off; Tu 00:00-24:00", jan(2, 2, 0)) == .Open
+    assert hours_at("24/7; Mo 22:00-06:00 off, Tu 01:00-03:00", jan(2, 2, 0)) == .Open
+    assert hours_at("24/7; Mo 22:00-06:00 off, Tu 01:00-03:00", jan(2, 4, 0)) == .Closed
+}
+
 test "past midnight, additional rules and hours taken away" {
     let bar = "Fr,Sa 20:00-02:00"
     assert hours_at(bar, jan(6, 1, 0)) == .Open

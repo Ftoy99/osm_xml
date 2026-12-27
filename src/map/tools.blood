@@ -454,6 +454,7 @@ pub struct Summary {
     pub sorted: bool = true
 }
 
+/// Looks through the document once.
 pub fn Document.summary(doc: Document) -> Summary {
     let s = Summary { nodes: doc.nodes.len(), ways: doc.ways.len(), relations: doc.relations.len(), bounds: doc.bounding_box() }
     let node_last = (std.i64.MIN, std.i64.MIN)
