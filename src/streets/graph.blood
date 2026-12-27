@@ -13,11 +13,16 @@ pub fn Network.bearing(net: Network, edge: u64) -> Option<f64> {
     if a == b {
         return .None
     }
+    .Some(graph_heading(a, b))
+}
+
+/// The initial heading from `a` to `b`, in degrees clockwise from north, 0 up to 360.
+priv fn graph_heading(a: LatLon, b: LatLon) -> f64 {
     let degree = std.f64.PI / 180.0
     let across = (b.lon - a.lon) * degree
     let east = std.f64.sin(across) * std.f64.cos(b.lat * degree)
     let north = std.f64.cos(a.lat * degree) * std.f64.sin(b.lat * degree) - std.f64.sin(a.lat * degree) * std.f64.cos(b.lat * degree) * std.f64.cos(across)
-    .Some(std.f64.rem_euclid(std.f64.atan2(east, north) / degree, 360.0))
+    std.f64.rem_euclid(std.f64.atan2(east, north) / degree, 360.0)
 }
 
 /// Text as XML content; what XML 1.0 cannot carry becomes a space.
