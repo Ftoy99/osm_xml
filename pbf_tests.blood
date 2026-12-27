@@ -1,0 +1,269 @@
+namespace osm_xml
+
+// A small encoder for the tests. All data is invented.
+
+priv fn pbf_test_blob(kind: str, body: [u8], zipped: bool) -> Vec<u8> {
+    let blob = proto.Writer.new()
+    if zipped {
+        blob.int64(2, body.len.to_i64())
+        blob.bytes(3, std.compress.deflate.deflate_zlib(body))
+    } else {
+        blob.bytes(1, body)
+    }
+    let head = proto.Writer.new()
+    head.string(1, kind)
+    head.int64(3, blob.len().to_i64())
+    let out = std.bytes.Bytes.new()
+    out.push_u32_be(head.len().to_u32())
+    out.push_bytes(head.view_of())
+    out.push_bytes(blob.view_of())
+    out.into_vec()
+}
+
+priv fn pbf_test_header(feature: str) -> Vec<u8> {
+    let bbox = proto.Writer.new()
+    bbox.sint64(1, 20_000_000_000)
+    bbox.sint64(2, 20_500_000_000)
+    bbox.sint64(3, 10_500_000_000)
+    bbox.sint64(4, 10_000_000_000)
+    let w = proto.Writer.new()
+    w.message(1, bbox.view_of())
+    w.string(4, "OsmSchema-V0.6")
+    w.string(4, feature)
+    w.string(16, "a test")
+    w.finish()
+}
+
+/// One block with every kind of element.
+priv fn pbf_test_data(granularity: i64, lat_offset: i64) -> Vec<u8> {
+    let table = proto.Writer.new()
+    for s in ["", "name", "Fish & Chips", "amenity", "fast_food", "stop", "type", "route"] {
+        table.present_string(1, s)
+    }
+    let unit = granularity
+    let info = proto.Writer.new()
+    info.packed_int32(1, [3i32, -1, -1])
+    info.packed_sint64(2, [1_580_472_000i64, -1_580_472_000, 0])
+    info.packed_sint64(3, [77i64, -77, 0])
+    info.packed_bool(6, [true, true, false])
+    // Nodes 1, -2 and 3 (deleted), each column as differences.
+    let lat1 = (10_100_000_000 - lat_offset) / unit
+    let lat2 = (-90_000_000_000 - lat_offset) / unit
+    let dense = proto.Writer.new()
+    dense.packed_sint64(1, [1i64, -3, 5])
+    dense.message(5, info.view_of())
+    dense.packed_sint64(8, [lat1, lat2 - lat1, -lat2])
+    dense.packed_sint64(9, [20_100_000_000 / unit, 180_000_000_000 / unit - 20_100_000_000 / unit, -180_000_000_000 / unit])
+    dense.packed_int32(10, [1i32, 2, 3, 4, 0, 0, 0])
+    let plain = proto.Writer.new()
+    plain.sint64(1, 4)
+    plain.packed_uint32(2, [1u32])
+    plain.packed_uint32(3, [2u32])
+    plain.sint64(8, (10_200_000_000 - lat_offset) / unit)
+    plain.sint64(9, 20_200_000_000 / unit)
+    let gone = proto.Writer.new()
+    gone.present_bool(6, false)
+    let way = proto.Writer.new()
+    way.int64(1, 10)
+    way.packed_uint32(2, [1u32])
+    way.packed_uint32(3, [2u32])
+    way.message(4, gone.view_of())
+    way.packed_sint64(8, [1i64, 0, -3])
+    let relation = proto.Writer.new()
+    relation.int64(1, 20)
+    relation.packed_uint32(2, [6u32])
+    relation.packed_uint32(3, [7u32])
+    relation.packed_int32(8, [5i32, 0, 0, 0])
+    relation.packed_sint64(9, [1i64, 9, 10, -16])
+    relation.packed_enum_i32(10, [0i32, 1, 2, 9])
+    let block = proto.Writer.new()
+    block.message(1, table.view_of())
+    for (field, body) in [(2u32, dense.view_of()), (1u32, plain.view_of())] {
+        let group = proto.Writer.new()
+        if field == 2 { group.message(2, body) } else { group.message(1, body) }
+        block.message(2, group.view_of())
+    }
+    let group = proto.Writer.new()
+    group.message(3, way.view_of())
+    block.message(2, group.view_of())
+    group.clear()
+    group.message(4, relation.view_of())
+    block.message(2, group.view_of())
+    block.int64(17, granularity)
+    block.int64(19, lat_offset)
+    block.finish()
+}
+
+priv fn pbf_test_file(zipped: bool, granularity: i64, lat_offset: i64) -> Vec<u8> {
+    let out = pbf_test_blob("OSMHeader", pbf_test_header("DenseNodes"), zipped)
+    for b in pbf_test_blob("Unknown", [1u8, 2], false) {
+        out.push(b)
+    }
+    for b in pbf_test_blob("OSMData", pbf_test_data(granularity, lat_offset), zipped) {
+        out.push(b)
+    }
+    out
+}
+
+priv const PBF_SAME_AS_XML: str = """
+<osm version="0.6">
+  <bounds minlat="10.0" minlon="20.0" maxlat="10.5" maxlon="20.5"/>
+  <node id="1" lat="10.1" lon="20.1" version="3" changeset="77" timestamp="2020-01-31T12:00:00Z"><tag k="name" v="Fish &amp; Chips"/><tag k="amenity" v="fast_food"/></node>
+  <node id="-2" lat="-90" lon="180"/>
+  <node id="3" visible="false"/>
+  <node id="4" lat="10.2" lon="20.2"><tag k="name" v="Fish &amp; Chips"/></node>
+  <way id="10" visible="false"><nd ref="1"/><nd ref="1"/><nd ref="-2"/><tag k="name" v="Fish &amp; Chips"/></way>
+  <relation id="20">
+    <member type="node" ref="1" role="stop"/>
+    <member type="way" ref="10"/>
+    <member type="relation" ref="20"/>
+    <member type="area" ref="4"/>
+    <tag k="type" v="route"/>
+  </relation>
+</osm>
+"""
+
+test "the same map read from PBF and XML is equal" {
+    let want = parse(PBF_SAME_AS_XML, Options {})?
+    assert parse_pbf(pbf_test_file(true, 100, 0), Options {})? == want
+    assert parse_pbf(pbf_test_file(false, 100, 0), Options {})? == want
+    assert parse_pbf(pbf_test_file(true, 1000, 7_000_000_000), Options {})? == want
+}
+
+test "the pull reader takes chunks of any size" {
+    let bytes = pbf_test_file(true, 100, 0)
+    for size in [1u64, 7, 100_000] {
+        let reader = PbfReader.new(Options {})
+        let sent: u64 = 0
+        let seen: u64 = 0
+        while true {
+            let step = reader.next()?
+            if step is .NeedMore {
+                if sent == bytes.len() {
+                    reader.finish()
+                } else {
+                    let end = if bytes.len() - sent > size { sent + size } else { bytes.len() }
+                    reader.push(bytes.view_of()[sent..end])?
+                    sent = end
+                }
+            } else if step is .Eof {
+                break
+            } else {
+                seen += 1
+            }
+        }
+        // Bounds, four nodes, one way, one relation.
+        assert seen == 7 && reader.next()? is .Eof
+    }
+}
+
+priv fn pbf_test_fails(bytes: [u8], options: Options, kind: ErrorKind, part: str) needs { std.test.Asserts } {
+    match try parse_pbf(bytes, options) {
+        .Ok(_) => std.test.fail_msg("accepted: $part"),
+        .Err(e) => {
+            if e.kind != kind || !e.what.contains(part) {
+                std.test.fail_msg("wrong error for $part: ${e.what}")
+            }
+        },
+    }
+}
+
+priv fn pbf_test_two(data: [u8]) -> Vec<u8> {
+    let out = pbf_test_blob("OSMHeader", pbf_test_header("HistoricalInformation"), false)
+    for b in pbf_test_blob("OSMData", data, false) {
+        out.push(b)
+    }
+    out
+}
+
+test "refuses what it cannot read, and keeps failing" {
+    let good = pbf_test_file(true, 100, 0)
+    pbf_test_fails(pbf_test_blob("OSMHeader", pbf_test_header("Sparkles"), false), Options {}, .Document, "Sparkles")
+    pbf_test_fails(pbf_test_blob("OSMData", pbf_test_data(100, 0), false), Options {}, .Document, "before the OSMHeader")
+    pbf_test_fails([], Options {}, .Syntax, "empty")
+    pbf_test_fails(good.view_of()[0..good.len() - 1], Options {}, .Syntax, "ends inside")
+    pbf_test_fails([255u8, 255, 255, 255], Options {}, .Limit, "64 KiB")
+    // BlobHeader "OSMData" claiming 2^31 bytes.
+    pbf_test_fails([0u8, 0, 0, 6, 24, 128, 128, 128, 128, 8], Options {}, .Limit, "32 MiB")
+    // lzma data.
+    pbf_test_fails([0u8, 0, 0, 11, 10, 7, 'O', 'S', 'M', 'D', 'a', 't', 'a', 24, 2, 34, 0], Options {}, .Document, "other than zlib")
+    // A zlib blob that unpacks to more than its raw_size of 1.
+    let lie = proto.Writer.new()
+    lie.int64(2, 1)
+    lie.bytes(3, std.compress.deflate.deflate_zlib([0u8; 100]))
+    let head = proto.Writer.new()
+    head.string(1, "OSMData")
+    head.int64(3, lie.len().to_i64())
+    let bytes = std.bytes.Bytes.new()
+    bytes.push_u32_be(head.len().to_u32())
+    bytes.push_bytes(head.view_of())
+    bytes.push_bytes(lie.view_of())
+    pbf_test_fails(bytes.view_of(), Options {}, .Syntax, "zlib")
+    // The same with a raw_size that is too large: the size is the last byte but the zlib data.
+    let short = pbf_test_blob("OSMData", [0u8; 4], true)
+    let at = short.len() - std.compress.deflate.deflate_zlib([0u8; 4]).len() - 3
+    assert short[at] == 4
+    short[at] = 9
+    pbf_test_fails(short, Options {}, .Syntax, "raw_size")
+
+    pbf_test_fails(good, Options { max_elements: 5 }, .Limit, "max_elements")
+    pbf_test_fails(good, Options { max_tags: 1 }, .Limit, "max_tags")
+    pbf_test_fails(good, Options { max_bytes: 100 }, .Limit, "max_bytes")
+    pbf_test_fails(good, Options { max_token_bytes: 3 }, .Limit, "max_token_bytes")
+
+    // Blocks that break their own rules.
+    let way = proto.Writer.new()
+    way.int64(1, 5)
+    way.packed_uint32(2, [9u32])
+    way.packed_uint32(3, [0u32])
+    let group = proto.Writer.new()
+    group.message(3, way.view_of())
+    let block = proto.Writer.new()
+    block.message(2, group.view_of())
+    pbf_test_fails(pbf_test_two(block.view_of()), Options {}, .BadValue, "string index")
+    let dense = proto.Writer.new()
+    dense.packed_sint64(1, [1i64, 1])
+    dense.packed_sint64(8, [1i64])
+    group.clear()
+    group.message(2, dense.view_of())
+    block.clear()
+    block.message(2, group.view_of())
+    pbf_test_fails(pbf_test_two(block.view_of()), Options {}, .Document, "differ in length")
+    let node = proto.Writer.new()
+    node.sint64(1, 8)
+    node.sint64(8, std.i64.MAX)
+    node.present_sint64(9, 0)
+    group.clear()
+    group.message(1, node.view_of())
+    block.clear()
+    block.message(2, group.view_of())
+    pbf_test_fails(pbf_test_two(block.view_of()), Options {}, .BadValue, "out of range")
+
+    let reader = PbfReader.new(Options {})
+    reader.push([255u8, 255, 255, 255])?
+    let first = try reader.next()
+    let second = try reader.next()
+    assert first is .Err(a) && second is .Err(b) && a == b && a.kind is .Limit
+}
+
+test "writes times as in XML" {
+    assert pbf_time(1_580_472_000, 1000) == "2020-01-31T12:00:00Z"
+    assert pbf_time(-1, 1000) == "1969-12-31T23:59:59Z"
+    assert pbf_time(951_827_696, 1000) == "2000-02-29T12:34:56Z"
+    assert pbf_time(0, 1000) == "" && pbf_time(std.i64.MAX, 1000) == ""
+}
+
+test "damaged files give an error, never a trap" {
+    let whole = pbf_test_file(false, 100, 0)
+    let zipped = pbf_test_file(true, 100, 0)
+    verify.property(seed: 7, trials: 3000) { mut t =>
+        let bytes = if t.pick(4) == 0 { zipped.clone() } else { whole.clone() }
+        for _ in 0..1 + t.pick(4) {
+            let at = t.pick(bytes.len())
+            bytes[at] = t.pick(256).to_u8()
+        }
+        let keep = if t.pick(4) == 0 { t.pick(bytes.len() + 1) } else { bytes.len() }
+        let _ = try parse_pbf(bytes.view_of()[0..keep], Options {})
+        true
+    }
+}
