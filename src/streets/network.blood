@@ -133,9 +133,18 @@ priv fn net_mark(way: Way, mode: NetworkMode) -> EdgeMark {
     }
 }
 
-/// What a search reads of an edge.
+/// All that a search reads of an edge, in one place: `state` is the state after taking it as the
+/// first one, `back` the edge that turns back from it, `std.u64.MAX` without.
 @derive(Copy)
-priv struct Arc { edge: u64, to: u64, length: f64, time: f64 }
+priv struct Arc { edge: u64, to: u64, length: f64, time: f64, state: u64, back: u64 }
+
+priv fn net_arc(edges: Vec<NetworkEdge>, twin: Vec<Option<u64>>, rules: Rules, edge: u64) -> Arc {
+    let path = rules.start[edge]
+    Arc {
+        edge, to: edges[edge].to, length: edges[edge].metres, time: edges[edge].seconds,
+        state: if path == std.u64.MAX { edge } else { edges.len() + path }, back: twin[edge] ?? std.u64.MAX,
+    }
+}
 
 @derive(Copy)
 priv struct Point3 { x: f64, y: f64, z: f64 }
@@ -506,11 +515,11 @@ priv fn net_finish(move nodes: Vec<NetworkNode>, move edges: Vec<NetworkEdge>, m
         marks[i].joined = arriving[edges[i].from] > own
     }
     let next = first.clone()
-    let out: Vec<Arc> = Vec.filled(edges.len(), Arc { edge: 0, to: 0, length: 0.0, time: 0.0 })
+    let out: Vec<Arc> = Vec.filled(edges.len(), Arc { edge: 0, to: 0, length: 0.0, time: 0.0, state: 0, back: 0 })
     let top_speed = 1.0
     for i in 0..edges.len() {
         let from = edges[i].from
-        out[next[from]] = Arc { edge: i, to: edges[i].to, length: edges[i].metres, time: edges[i].seconds }
+        out[next[from]] = net_arc(edges, twin, rules, i)
         next[from] += 1
         if edges[i].seconds > 0.0 {
             top_speed = std.f64.max(top_speed, edges[i].metres / edges[i].seconds)

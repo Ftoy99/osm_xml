@@ -202,7 +202,7 @@ priv fn Network.match_search(net: Network, from: MatchCell, goals: Vec<Snap>, wa
     let queue: std.BinaryHeap<std.Reverse<Queued>> = std.BinaryHeap.new()
     let ahead = (1.0 - from.snap.fraction) * net.edges[from.snap.edge].metres
     labels.insert(from.state, MatchLabel { metres: ahead, state: std.u64.MAX, edge: std.u64.MAX })
-    queue.push(std.Reverse.new(Queued { key: ahead.to_bits(), state: from.state }))
+    queue.push(std.Reverse.new(Queued { key: ahead.to_bits(), state: from.state, node: net.edges[from.snap.edge].to }))
     while queue.pop() is .Some(top) {
         let q = top.into_inner()
         let .Some(label) = labels.lookup(q.state) else {
@@ -225,13 +225,13 @@ priv fn Network.match_search(net: Network, from: MatchCell, goals: Vec<Snap>, wa
         if done {
             break
         }
-        let at = net_node_of_state(net, q.state)
+        let at = q.node
         if net.blocked[at] {
             continue
         }
         for k in net.first[at]..net.first[at + 1] {
             let arc = net.out[k]
-            let .Some(next) = net_turn_of(net, q.state, arc.edge) else {
+            let .Some(next) = net_turn_of(net, q.state, at, arc) else {
                 continue
             }
             for j in 0..goals.len() {
@@ -245,7 +245,7 @@ priv fn Network.match_search(net: Network, from: MatchCell, goals: Vec<Snap>, wa
             let metres = label.metres + arc.length
             if metres <= limit && !(labels.lookup(next) is .Some(old) && old.metres <= metres) {
                 labels.insert(next, MatchLabel { metres, state: q.state, edge: arc.edge })
-                queue.push(std.Reverse.new(Queued { key: metres.to_bits(), state: next }))
+                queue.push(std.Reverse.new(Queued { key: metres.to_bits(), state: next, node: arc.to }))
             }
         }
     }
@@ -269,7 +269,7 @@ priv fn Network.match_search(net: Network, from: MatchCell, goals: Vec<Snap>, wa
 
 /// A cell that starts a part.
 priv fn Network.match_start(net: Network, snap: Snap) -> MatchCell {
-    let state = net_entered(net, snap.edge)
+    let state = net_arc(net.edges, net.twin, net.rules, snap.edge).state
     let cost: f64 = 0.0
     MatchCell { snap, cost, head: snap.fraction, state, prev: 0, via: [] }
 }
