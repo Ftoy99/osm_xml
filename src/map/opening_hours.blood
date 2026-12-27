@@ -34,18 +34,18 @@ pub struct Holidays {
     pub school: Vec<Date> = []
 }
 
+/// Why a value was not understood.
+@derive(Eq, Show)
+pub struct HoursError {
+    pub why: str
+}
+
 /// Where a place is, for `sunrise`, `sunset`, `dawn` and `dusk`: its position, and how many
 /// minutes its clocks are ahead of UTC (60 for Paris in winter, 120 in summer).
 @derive(Copy, Eq, Show)
 pub struct SunPlace {
     pub at: LatLon
     pub utc_offset_minutes: i64
-}
-
-/// Why a value or a place was not understood.
-@derive(Eq, Show)
-pub struct HoursError {
-    pub why: str
 }
 
 @derive(Copy)
