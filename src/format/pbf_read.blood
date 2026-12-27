@@ -90,6 +90,82 @@ pub fn PbfReader.next(mut r: PbfReader) -> Step fails { Error } {
 /// Reads the bytes of a `.osm.pbf` file.
 pub fn parse_pbf(bytes: [u8], options: Options) -> Document fails { Error } {
     let r = PbfReader.new(options)
+    pbf_read_all(mut r, bytes)?
+}
+
+/// `parse_pbf` on as many cores as the caller provides, with the same result and errors:
+/// `provide { std.tasks.PoolTasks } { parse_pbf_parallel(bytes, .{})? }`.
+pub fn parse_pbf_parallel(bytes: [u8], options: Options) -> Document needs { std.tasks.Tasks } fails { Error } {
+    let doc = Document {}
+    let used = PbfPiece {}
+    let blobs = pbf_blobs(bytes)
+    let at: u64 = 0
+    while at < blobs.len() {
+        // Not all at once: a file made to unpack to very much is given up on early.
+        let to = std.num.min(at + 4 * std.tasks.Tasks.width(), blobs.len())
+        let pieces = std.tasks.par_map_dynamic(blobs.view_of()[at..to], 1, { blob =>
+            try pbf_piece(bytes[blob.0..blob.1], options, blob.0 > 0)
+        })
+        for piece in move pieces {
+            match piece {
+                .Ok(p) => {
+                    used.elements += p.elements
+                    used.text += p.text
+                    used.unpacked += p.unpacked
+                    if p.doc.bounds is .Some(b) {
+                        doc.bounds = .Some(b)
+                    }
+                    doc.nodes.append_move(p.doc.nodes)
+                    doc.ways.append_move(p.doc.ways)
+                    doc.relations.append_move(p.doc.relations)
+                },
+                // The reader for one core knows which fault comes first, and where.
+                .Err(_) => return parse_pbf(bytes, options)?,
+            }
+        }
+        if used.elements > options.max_elements || used.text / 4 > options.max_bytes || used.unpacked / 4 > options.max_bytes {
+            return parse_pbf(bytes, options)?
+        }
+        at = to
+    }
+    if blobs.len() == 0 || bytes.len > options.max_bytes {
+        return parse_pbf(bytes, options)?
+    }
+    doc
+}
+
+/// What one blob holds, and what it counts towards the limits.
+priv struct PbfPiece {
+    doc: Document = Document {}
+    elements: u64 = 0
+    text: u64 = 0
+    unpacked: u64 = 0
+}
+
+/// `header`: the file's header has been read before.
+priv fn pbf_piece(bytes: [u8], options: Options, header: bool) -> PbfPiece fails { Error } {
+    let r = PbfReader.new(options)
+    r.header = header
+    let doc = pbf_read_all(mut r, bytes)?
+    PbfPiece { doc, elements: r.elements, text: r.text, unpacked: r.unpacked }
+}
+
+/// Where each blob begins and ends, its header included. What is left over at the end, or
+/// cannot be read, is one more.
+priv fn pbf_blobs(bytes: [u8]) -> Vec<(u64, u64)> {
+    let blobs: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < bytes.len {
+        let head: Option<Option<PbfHead>> = try pbf_blob_head(bytes[at..bytes.len])
+        let end = if head is .Some(.Some(h)) { std.num.min(at + h.end, bytes.len) } else { bytes.len }
+        blobs.push((at, end))
+        at = end
+    }
+    blobs
+}
+
+/// Reads all of the bytes.
+priv fn pbf_read_all(mut r: PbfReader, bytes: [u8]) -> Document fails { Error } {
     let doc = Document {}
     let sent: u64 = 0
     while true {
@@ -153,24 +229,25 @@ priv fn pbf_options() -> proto.Options {
     proto.Options { max_message_bytes: PBF_BLOB_MAX }
 }
 
-/// Reads the next blob. False if it is not all here yet.
-priv fn PbfReader.blob(mut r: PbfReader) -> bool fails { Error, proto.Error } {
-    let data = r.input.view_of()
-    let have = data.len - r.at
-    if have < 4 {
-        return false
+/// The header of a blob: its kind, and where in `data` its content begins and ends.
+priv struct PbfHead { kind: str, start: u64, end: u64 }
+
+/// Nothing if the header is not all here.
+priv fn pbf_blob_head(data: [u8]) -> Option<PbfHead> fails { Error, proto.Error } {
+    if data.len < 4 {
+        return .None
     }
     let header_len: u64 = 0
     for i in 0..4 {
-        header_len = header_len * 256 + data[r.at + i].to_u64()
+        header_len = header_len * 256 + data[i].to_u64()
     }
     if header_len > PBF_HEADER_MAX {
         fail pbf_bad(.Limit, 0, "blob header larger than 64 KiB")
     }
-    if have < 4 + header_len {
-        return false
+    if data.len < 4 + header_len {
+        return .None
     }
-    let head = data[r.at + 4..r.at + 4 + header_len]
+    let head = data[4..4 + header_len]
     let fields = proto.Reader.new(head, pbf_options())?
     let kind = ""
     let size: Option<u64> = .None
@@ -188,16 +265,27 @@ priv fn PbfReader.blob(mut r: PbfReader) -> bool fails { Error, proto.Error } {
     if n > PBF_BLOB_MAX {
         fail pbf_bad(.Limit, 0, "blob larger than 32 MiB")
     }
-    if have - 4 - header_len < n {
+    .Some(PbfHead { kind, start: 4 + header_len, end: 4 + header_len + n })
+}
+
+/// Reads the next blob. False if it is not all here yet.
+priv fn PbfReader.blob(mut r: PbfReader) -> bool fails { Error, proto.Error } {
+    let data = r.input.view_of()
+    let .Some(head) = pbf_blob_head(data[r.at..data.len])? else {
         return false
     }
-    let start = r.at + 4 + header_len
-    r.at = start + n
+    if data.len - r.at < head.end {
+        return false
+    }
+    let kind = head.kind
+    let start = r.at + head.start
+    let end = r.at + head.end
+    r.at = end
     if kind != "OSMHeader" && kind != "OSMData" {
         return true
     }
     let unpacked: Vec<u8> = []
-    pbf_unpack(r.input.view_range(start, start + n), mut unpacked)?
+    pbf_unpack(r.input.view_range(start, end), mut unpacked)?
     r.unpacked += unpacked.len()
     if r.unpacked / 4 > r.opts.max_bytes {
         fail pbf_bad(.Limit, 0, "blocks unpack to more than four times max_bytes")
