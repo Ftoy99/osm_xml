@@ -118,7 +118,7 @@ pub struct Road {
     /// Of one lane.
     pub width_metres: f64
     pub default_width: bool
-    /// The speed limit in each direction.
+    /// The speed limit in each direction, or the speed of the road class where none can be read.
     pub kmh_forward: f64
     pub kmh_backward: f64
     /// A direction with lanes has the speed of the road class.

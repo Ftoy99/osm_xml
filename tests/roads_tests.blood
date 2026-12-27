@@ -39,6 +39,8 @@ test "speed limits, widths and arrows are read, nonsense is not" {
     for v in nonsense {
         assert speed_value(v).is_none()
     }
+    assert speed_value("3.6") == .Some(3.6) && speed_value("3.5").is_none()
+    assert speed_value("360") == .Some(360.0) && speed_value("361").is_none()
     assert metres("7") == .Some(7.0) && metres("7.5 m") == .Some(7.5) && metres("wide").is_none() && metres("7 yd").is_none()
     assert close_to(metres("10'6\"") ?? 0.0, 3.2004)
     let right = arrows("left|through;right|")
@@ -80,6 +82,8 @@ test "lane counts from every combination of tags" {
     assert road_of("highway=residential tunnel=building_passage", false)?.0.level == 0
     let (back, _) = road_of("highway=primary oneway=-1 maxspeed:backward=30", false)?
     assert back.reversed && back.oneway && back.forward == 1 && close_to(back.kmh_forward, 30.0) && !back.default_speed
+    let (plain, _) = road_of("highway=residential", false)?
+    assert plain.default_speed && plain.kmh_forward > 0.0 && plain.kmh_forward == plain.kmh_backward
 }
 
 test "sidewalks and cycleways, both sides of the road" {

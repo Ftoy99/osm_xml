@@ -93,6 +93,22 @@ test "speeds come from maxspeed, then the class, which the caller may change" {
     assert std.f64.abs(changed.edges[0].seconds - changed.edges[0].metres / 20.0) < 1.0e-9
 }
 
+/// The km/h of each edge of `map_one`: along the way first, then against it.
+fn map_kmh(tags: str, mode: NetworkMode) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for e in map_one(tags).network(.{ mode }).edges {
+        out.push(std.f64.round(e.metres / e.seconds * 3.6))
+    }
+    out
+}
+
+test "each direction has its own speed, also where the way is drawn against the traffic" {
+    assert map_kmh("highway=residential maxspeed:forward=36 maxspeed:backward=72", .Car) == [36.0, 72.0]
+    assert map_kmh("highway=residential oneway=-1 maxspeed:forward=36 maxspeed:backward=72", .Car) == [72.0]
+    assert map_kmh("highway=residential oneway=-1 oneway:bicycle=no maxspeed:forward=9 maxspeed:backward=12", .Bicycle) == [9.0, 12.0]
+    assert map_kmh("highway=residential", .Foot) == [5.0, 5.0]
+}
+
 test "nodes between junctions are merged, gaps are counted, bollards stop cars" {
     let doc = Document {}
     for i in 0..5 {
