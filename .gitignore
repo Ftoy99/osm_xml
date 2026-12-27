@@ -1,3 +1,4 @@
 build/
 *.osm
 *.o
+!examples/*.osm
