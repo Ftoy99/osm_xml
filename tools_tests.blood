@@ -74,8 +74,8 @@ test "by id, and parents" {
 
 test "missing references" {
     assert tool_doc().missing_refs() == MissingRefs { nodes: [99], ways: [88], relations: [77] }
-    let doc = Document { nodes: [Node { id: 1, lat: 0.0, lon: 0.0, deleted: true }], ways: [Way { id: 2, refs: [1, 1, -4] }] }
-    assert doc.missing_refs() == MissingRefs { nodes: [-4, 1] }
+    let doc = Document { nodes: [Node { id: 1, lat: 0.0, lon: 0.0, deleted: true }], ways: [Way { id: 2, refs: [1, 1, -4] }], relations: [Relation { id: 3, members: [part(.Node, 55)] }] }
+    assert doc.missing_refs() == MissingRefs { nodes: [-4, 1, 55] }
 }
 
 test "cut to a polygon with a hole" {
