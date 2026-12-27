@@ -104,6 +104,11 @@ pub fn Document.areas(doc: Document) -> Areas {
             continue
         }
         let id = doc.ways[i].id
+        if simple_ring(doc, index, doc.ways[i].refs) is .Some(outer) {
+            let polygons: Vec<Polygon> = [Polygon { outer, holes: [] }]
+            out.areas.push(Area { kind: .Way, id, tags: doc.ways[i].tags.clone(), polygons })
+            continue
+        }
         match try assemble(doc, index, [i], [false], mut spare) {
             .Ok(polygons) => out.areas.push(Area { kind: .Way, id, tags: doc.ways[i].tags.clone(), polygons }),
             .Err(f) => out.problems.push(Problem { kind: .Way, id, what: f.what, node: f.node }),
@@ -179,6 +184,65 @@ priv fn unwrapped(points: Vec<LatLon>) -> Vec<f64> {
     x
 }
 
+/// The most corners `simple_ring` takes, as it compares every edge with every other.
+priv const SIMPLE: u64 = 100
+
+/// The short way for nearly every area, such as a house: a ring of few edges that keep clear of
+/// each other. None where there is any doubt; `assemble` then finds out, and names the fault.
+priv fn simple_ring(doc: Document, index: Index, refs: Vec<i64>) -> Option<Ring> {
+    let count = refs.len()
+    if count < 4 || count > SIMPLE + 1 {
+        return .None
+    }
+    let points: Vec<LatLon> = []
+    points.reserve(count)
+    let west = 180.0
+    let east = -180.0
+    for id in refs {
+        let .Some(n) = index.node(id) else {
+            return .None
+        }
+        let p = LatLon { lat: doc.nodes[n].lat, lon: doc.nodes[n].lon }
+        if doc.nodes[n].deleted || !(std.f64.abs(p.lat) <= 90.0 && std.f64.abs(p.lon) <= 180.0) {
+            return .None
+        }
+        west = std.f64.min(west, p.lon)
+        east = std.f64.max(east, p.lon)
+        points.push(p)
+    }
+    if east - west > 180.0 {
+        return .None
+    }
+    for i in 1..count {
+        // The edge before this one: the two may not fold back or go straight on.
+        let back = if i == 1 { points[count - 2] } else { points[i - 2] }
+        if side_of(back, points[i - 1], points[i]) == 0 {
+            return .None
+        }
+        for k in i + 2..count {
+            if (i > 1 || k + 1 < count) && !clear_of(points[i - 1], points[i], points[k - 1], points[k]) {
+                return .None
+            }
+        }
+    }
+    .Some(turned(Ring { nodes: refs.clone(), points }, true))
+}
+
+/// The side of the line from a to b that c is on, 0 for on it.
+priv fn side_of(a: LatLon, b: LatLon, c: LatLon) -> i64 {
+    // Always from the west, as in `Side`, so that rounding cannot make the two disagree.
+    if a.lon < b.lon || (a.lon == b.lon && a.lat < b.lat) {
+        orient(a.lon, a.lat, b.lon, b.lat, c.lon, c.lat)
+    } else {
+        orient(b.lon, b.lat, a.lon, a.lat, c.lon, c.lat)
+    }
+}
+
+/// Whether two edges surely do not touch: one lies wholly on one side of the other.
+priv fn clear_of(a: LatLon, b: LatLon, c: LatLon, d: LatLon) -> bool {
+    side_of(a, b, c) * side_of(a, b, d) > 0 || side_of(c, d, a) * side_of(c, d, b) > 0
+}
+
 /// `inner[i]`: way `ways[i]` has the role of a hole.
 priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut spare: u64) -> Vec<Polygon> fails { Fault } {
     assemble_as(doc, index, ways, inner, Map.new(), mut spare)?
@@ -188,48 +252,58 @@ priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut sp
 priv fn assemble_as(
     doc: Document, index: Index, ways: [u64], inner: [bool], same: Map<i64, i64>, mut spare: u64,
 ) -> Vec<Polygon> fails { Fault } {
-    // Edges between node ids, smaller first: member order and way direction are gone here.
-    let found: Vec<(i64, i64, bool)> = []
-    let ids: Vec<i64> = []
-    let passes: Vec<(i64, i64, i64)> = []
-    for i in 0..ways.len {
-        let w = ways[i]
+    // Every node named, with its place: sorting them gives each node a number, in order of the
+    // ids, so member order and way direction are gone from here on.
+    let named: Vec<(i64, u64)> = []
+    for w in ways {
         let count = doc.ways[w].refs.len()
         if count > spare {
             fail Fault { what: .TooComplex, node: 0 }
         }
         spare -= count
-        let line = doc.ways[w].refs.clone()
-        if same.len() > 0 {
-            for k in 0..count {
-                line[k] = same.lookup(line[k]) ?? line[k]
+        for id in doc.ways[w].refs {
+            named.push((if same.len() > 0 { same.lookup(id) ?? id } else { id }, named.len()))
+        }
+    }
+    named.sort_by { (a: (i64, u64), b: (i64, u64)) -> Ordering => a.0.cmp(b.0) }
+    let ids: Vec<i64> = []
+    let number = Vec.filled(named.len(), NONE)
+    for n in named {
+        if ids.len() == 0 || ids[ids.len() - 1] != n.0 {
+            ids.push(n.0)
+        }
+        number[n.1] = ids.len() - 1
+    }
+    // Edges between nodes, smaller first.
+    let found: Vec<(u64, u64, bool)> = []
+    let passes: Vec<(u64, u64, u64)> = []
+    let start: u64 = 0
+    let line: Vec<u64> = []
+    for i in 0..ways.len {
+        line.clear()
+        for k in start..start + doc.ways[ways[i]].refs.len() {
+            if line.len() == 0 || line[line.len() - 1] != number[k] {
+                line.push(number[k])
             }
         }
-        line.dedup()
+        start += doc.ways[ways[i]].refs.len()
         for k in 1..line.len() {
+            let a = line[k - 1]
+            let b = line[k]
+            found.push(if a < b { (a, b, inner[i]) } else { (b, a, inner[i]) })
             if k + 1 < line.len() {
-                passes.push((line[k - 1], line[k], line[k + 1]))
-            } else if line.len() > 2 && line[k] == line[0] {
-                passes.push((line[k - 1], line[k], line[1]))
-            }
-        }
-        for k in 0..line.len() {
-            let a = line[k]
-            ids.push(a)
-            if k + 1 < line.len() {
-                let b = line[k + 1]
-                found.push(if a < b { (a, b, inner[i]) } else { (b, a, inner[i]) })
+                passes.push((a, b, line[k + 1]))
+            } else if line.len() > 2 && b == line[0] {
+                passes.push((a, b, line[1]))
             }
         }
     }
-    ids.sort()
-    ids.dedup()
-    found.sort_by { (a: (i64, i64, bool), b: (i64, i64, bool)) -> Ordering =>
+    found.sort_by { (a: (u64, u64, bool), b: (u64, u64, bool)) -> Ordering =>
         if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
     }
     // An edge that two holes share goes, which makes them one hole. Mappers draw this, and the
     // OpenStreetMap wiki allows it. Any other repeated edge is a fault.
-    let pairs: Vec<(i64, i64)> = []
+    let pairs: Vec<(u64, u64)> = []
     let k: u64 = 0
     while k < found.len() {
         let f = found[k]
@@ -240,7 +314,7 @@ priv fn assemble_as(
         if end == k + 1 {
             pairs.push((f.0, f.1))
         } else if end > k + 2 || !f.2 || !found[k + 1].2 {
-            fail Fault { what: .Crossing, node: f.0 }
+            fail Fault { what: .Crossing, node: ids[f.0] }
         }
         k = end
     }
@@ -265,8 +339,7 @@ priv fn assemble_as(
     let twins: Map<i64, i64> = Map.new()
     let spots: Map<(u64, u64), i64> = Map.new()
     for e in 0..pairs.len() {
-        let a = ids.binary_search(pairs[e].0) catch { std.NotFound => 0 }
-        let b = ids.binary_search(pairs[e].1) catch { std.NotFound => 0 }
+        let (a, b) = pairs[e]
         ends.push((a, b, e))
         ends.push((b, a, e))
         if same.len() == 0 && spot_of(at[a]) == spot_of(at[b]) {
@@ -306,10 +379,7 @@ priv fn assemble_as(
     }
     let mate = Vec.filled(ends.len(), NONE)
     for pass in passes {
-        let a = ids.binary_search(pass.0) catch { std.NotFound => 0 }
-        let node = ids.binary_search(pass.1) catch { std.NotFound => 0 }
-        let b = ids.binary_search(pass.2) catch { std.NotFound => 0 }
-        if find_end(first, ends, node, a) is .Some(j) && find_end(first, ends, node, b) is .Some(k) {
+        if find_end(first, ends, pass.1, pass.0) is .Some(j) && find_end(first, ends, pass.1, pass.2) is .Some(k) {
             if j != k && mate[j] == NONE && mate[k] == NONE {
                 mate[j] = k
                 mate[k] = j
@@ -317,6 +387,12 @@ priv fn assemble_as(
         }
     }
     for i in 0..ids.len() {
+        // Two ends can only belong together.
+        if first[i + 1] - first[i] == 2 {
+            mate[first[i]] = first[i] + 1
+            mate[first[i] + 1] = first[i]
+            continue
+        }
         let around: Vec<(f64, u64)> = []
         for k in first[i]..first[i + 1] {
             let to = ends[k].1
@@ -332,7 +408,7 @@ priv fn assemble_as(
 
 /// The longitude of each node in a plane: as tagged, or, if an edge goes across the 180th
 /// meridian, counted on from a longitude that no edge passes.
-priv fn flat(at: Vec<LatLon>, pairs: Vec<(i64, i64)>, ids: Vec<i64>) -> Vec<f64> fails { Fault } {
+priv fn flat(at: Vec<LatLon>, pairs: Vec<(u64, u64)>, ids: Vec<i64>) -> Vec<f64> fails { Fault } {
     let lons: Vec<f64> = []
     for p in at {
         lons.push(p.lon)
@@ -341,8 +417,8 @@ priv fn flat(at: Vec<LatLon>, pairs: Vec<(i64, i64)>, ids: Vec<i64>) -> Vec<f64>
     let across = false
     let end = -1000.0
     for pair in pairs {
-        let a = ids.binary_search(pair.0) catch { std.NotFound => 0 }
-        let b = ids.binary_search(pair.1) catch { std.NotFound => 0 }
+        let a = pair.0
+        let b = pair.1
         let way = turn(at[b].lon - at[a].lon)
         across = across || std.f64.abs(at[b].lon - at[a].lon) > 180.0
         let west = turn(if way >= 0.0 { at[a].lon } else { at[b].lon })
@@ -763,7 +839,11 @@ priv fn nest(
             }
             c = status.after(c)
         }
-        // Nothing may cross here: not two lines through nodes, nor one through an edge.
+        // Nothing may cross here: not two lines through nodes, nor one through an edge. One line
+        // alone cannot.
+        if nodes.len() == 1 && through.len() == 0 && first[nodes[0] + 1] - first[nodes[0]] == 2 {
+            nodes.clear()
+        }
         let around: Vec<(f64, u64)> = []
         let joined: Vec<u64> = []
         for n in nodes {

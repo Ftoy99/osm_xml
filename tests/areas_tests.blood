@@ -260,6 +260,42 @@ test "thousands of squares, triangles and long slanted teeth are areas" {
     assert found.problems.len() == 0 && found.areas[0].polygons.len() == 1
 }
 
+test "the short way for simple rings gives what the long way gives" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let taken: u64 = 0
+    for round in 0..300u64 {
+        // Few places on a small grid, so that rings touch, cross, fold back and go straight on.
+        let size = rng.range_u64(3, 9)
+        let grid = if round % 2 == 0 { 4u64 } else { 1000u64 }
+        let doc = Document {}
+        let refs: Vec<i64> = []
+        for i in 0..size {
+            let id = if rng.range_u64(0, 12) == 0 && i > 0 { refs[0] } else { 100 - i.to_i64() }
+            doc.nodes.push(Node {
+                id: 100 - i.to_i64(), lat: rng.range_u64(0, grid).to_f64() * 0.1,
+                // Every seventh lies across the 180th meridian.
+                lon: turn(rng.range_u64(0, grid).to_f64() * 0.1 + if round % 7 == 0 { 179.8 } else { 0.0 }),
+            })
+            refs.push(id)
+        }
+        refs.push(refs[0])
+        doc.ways.push(Way { id: 1, refs: refs.clone() })
+        let index = doc.index()
+        if simple_ring(doc, index, refs) is .Some(ring) {
+            taken += 1
+            let spare: u64 = 1000
+            match try assemble(doc, index, [0], [false], mut spare) {
+                .Ok(long) => {
+                    assert long.len() == 1 && long[0].holes.len() == 0
+                    assert long[0].outer == ring
+                },
+                .Err(_) => assert false,
+            }
+        }
+    }
+    assert taken > 20
+}
+
 test "two nodes at one spot count as one" {
     // A house with a doubled corner, written with the node numbers after it.
     let corners: Vec<(f64, f64)> = [(50.0, 0.0), (50.0, 0.001), (50.0, 0.001), (50.001, 0.001), (50.001, 0.0)]

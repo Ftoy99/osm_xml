@@ -247,10 +247,18 @@ test "refuses what it cannot read, and keeps failing" {
 }
 
 test "writes times as in XML" {
-    assert pbf_time(1_580_472_000, 1000) == "2020-01-31T12:00:00Z"
-    assert pbf_time(-1, 1000) == "1969-12-31T23:59:59Z"
-    assert pbf_time(951_827_696, 1000) == "2000-02-29T12:34:56Z"
-    assert pbf_time(0, 1000) == "" && pbf_time(std.i64.MAX, 1000) == ""
+    let clock = PbfClock {}
+    assert pbf_time(mut clock, 1_580_472_000, 1000) == "2020-01-31T12:00:00Z"
+    assert pbf_time(mut clock, -1, 1000) == "1969-12-31T23:59:59Z"
+    assert pbf_time(mut clock, 951_827_696, 1000) == "2000-02-29T12:34:56Z"
+    assert pbf_time(mut clock, 0, 1000) == "" && pbf_time(mut clock, std.i64.MAX, 1000) == ""
+    // The same second, the same day, and the first and last that fit.
+    assert pbf_time(mut clock, 951_827_696, 1000) == "2000-02-29T12:34:56Z"
+    assert pbf_time(mut clock, 951_827_696, 1000) == "2000-02-29T12:34:56Z"
+    assert pbf_time(mut clock, 951_782_400, 1000) == "2000-02-29T00:00:00Z"
+    assert pbf_time(mut clock, 951_782_399, 1000) == "2000-02-28T23:59:59Z"
+    assert pbf_time(mut clock, -62_167_219_200, 1000) == "0000-01-01T00:00:00Z"
+    assert pbf_time(mut clock, 253_402_300_799, 1000) == "9999-12-31T23:59:59Z"
 }
 
 test "damaged files give an error, never a trap" {
