@@ -188,3 +188,52 @@ test "merge takes each id once" {
     assert merge([a.clone(), Document {}]).bounds == .None
     assert merge([]) == Document {}
 }
+
+priv fn stamped(id: i64, lat: f64, version: i64, timestamp: str, deleted: bool) -> Node {
+    Node { id, lat, lon: 0.0, deleted, info: Info { version, timestamp: timestamp.clone() } }
+}
+
+test "a history at a time" {
+    let t1 = "2020-01-01T00:00:00Z"
+    let t2 = "2020-06-01T00:00:00Z"
+    let t3 = "2021-01-01T00:00:00Z"
+    let doc = Document { nodes: [stamped(1, 1.0, 1, t1, false), stamped(1, 2.0, 2, t2, false), stamped(1, 0.0, 3, t3, true), stamped(2, 5.0, 1, t3, false)] }
+    assert doc.at_time("2019-01-01T00:00:00Z")?.nodes.is_empty()
+    assert doc.at_time(t1)?.nodes == [stamped(1, 1.0, 1, t1, false)]
+    assert doc.at_time("2020-12-31T23:59:59Z")?.nodes == [stamped(1, 2.0, 2, t2, false)]
+    assert doc.at_time(t3)?.nodes == [stamped(2, 5.0, 1, t3, false)]
+    for wrong in ["", "2020-01-01", "2020-01-01 00:00:00Z", "2020-01-01T00:00:00+00", "yyyy-01-01T00:00:00Z"] {
+        let got = try doc.at_time(wrong)
+        assert got is .Err(e) && e.kind is .BadValue
+    }
+}
+
+priv fn placed(id: i64, lat: f64, lon: f64) -> Node {
+    Node { id, lat, lon }
+}
+
+priv fn related(id: i64, kind: MemberKind, member: i64) -> Relation {
+    Relation { id, members: [Member { role: "", kind, id: member }] }
+}
+
+test "cut to a box, with and without complete ways" {
+    let doc = Document {
+        nodes: [placed(1, 0.0, 0.0), placed(2, 1.0, 1.0), placed(3, 2.0, 2.0), placed(4, 0.5, 3.0), Node { id: 5, lat: 0.0, lon: 0.0, deleted: true }],
+        ways: [Way { id: 10, refs: [2, 3] }, Way { id: 11, refs: [3, 4] }],
+        relations: [
+            related(20, .Relation, 21), related(21, .Way, 10), related(22, .Way, 11), related(23, .Node, 1),
+            related(24, .Relation, 20), related(25, .Node, 3), related(26, .Relation, 26),
+        ],
+    }
+    let box = Bounds { min_lat: 0.0, min_lon: 0.0, max_lat: 1.0, max_lon: 1.0 }
+    let simple = doc.cut(box, false)
+    assert simple.nodes == [placed(1, 0.0, 0.0), placed(2, 1.0, 1.0)]
+    assert simple.ways == [Way { id: 10, refs: [2, 3] }]
+    assert simple.relations == [related(20, .Relation, 21), related(21, .Way, 10), related(23, .Node, 1), related(24, .Relation, 20)]
+    assert simple.bounds == .Some(box)
+    let complete = doc.cut(box, true)
+    assert complete.nodes == [placed(1, 0.0, 0.0), placed(2, 1.0, 1.0), placed(3, 2.0, 2.0)]
+    assert complete.ways == simple.ways && complete.relations == simple.relations
+    let nothing = doc.cut(Bounds { min_lat: std.f64.NAN, min_lon: 0.0, max_lat: 1.0, max_lon: 1.0 }, true)
+    assert nothing.nodes.is_empty() && nothing.ways.is_empty() && nothing.relations.is_empty()
+}

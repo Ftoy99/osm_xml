@@ -104,8 +104,8 @@ pub fn parse_changes(text: str, options: Options) -> Vec<Change> fails { Error }
                     from = token.end
                     copied = token.end
                     patched.clear()
-                } else if depth == 2 && action is .Delete && name == "node" && attribute(token, buf, "visible") is .None
-                    && (attribute(token, buf, "lat") is .None || attribute(token, buf, "lon") is .None) {
+                } else if depth == 2 && action is .Delete && name == "node" && attribute(token, buf, "visible")? is .None
+                    && (attribute(token, buf, "lat")? is .None || attribute(token, buf, "lon")? is .None) {
                     let close: u64 = if token.kind is .EmptyTag { 2 } else { 1 }
                     let split = token.end - close
                     patched.push(text[copied..split])
@@ -478,4 +478,147 @@ pub fn merge(docs: Vec<Document>) -> Document {
         bounds = .None
     }
     Document { bounds, nodes: latest(nodes), ways: latest(ways), relations: latest(relations) }
+}
+
+/// The document as it was at `time`, from a history file, which has every version of every
+/// element: of each id the highest version not newer than `time`, left out if that one is
+/// `deleted`. `time` is written as in the files, `2020-01-31T12:00:00Z`. An element without a
+/// timestamp counts as always there. `bounds` stays.
+pub fn Document.at_time(doc: Document, time: str) -> Document fails { Error } {
+    if !is_timestamp(time) {
+        fail bad(.BadValue, 0, "time is not of the form 2020-01-31T12:00:00Z")
+    }
+    let nodes: Vec<Node> = []
+    for n in doc.nodes {
+        if not_after(n.info.timestamp, time) {
+            nodes.push(n.clone())
+        }
+    }
+    let ways: Vec<Way> = []
+    for w in doc.ways {
+        if not_after(w.info.timestamp, time) {
+            ways.push(w.clone())
+        }
+    }
+    let relations: Vec<Relation> = []
+    for x in doc.relations {
+        if not_after(x.info.timestamp, time) {
+            relations.push(x.clone())
+        }
+    }
+    Document { bounds: doc.bounds, nodes: present(nodes), ways: present(ways), relations: present(relations) }
+}
+
+priv fn is_timestamp(time: str) -> bool {
+    let shape = "0000-00-00T00:00:00Z"
+    if time.len() != shape.len() {
+        return false
+    }
+    for i in 0..shape.len() {
+        let want = shape.byte(i)
+        let got = time.byte(i)
+        if !(if want == '0' { got >= '0' && got <= '9' } else { got == want }) {
+            return false
+        }
+    }
+    true
+}
+
+/// Times of one fixed form sort as text. One of another form is compared as text too.
+priv fn not_after(stamp: str, time: str) -> bool {
+    stamp.cmp(time) != .Greater
+}
+
+/// The part of `doc` in `box`, edges included: the nodes inside; the ways with such a node; the
+/// relations with such a node or way as a member, and the relations those are members of.
+/// Without `complete_ways` a way keeps all its `refs` although the nodes outside are not there;
+/// with it they are added. Members of relations are not added. Deleted elements are left out.
+/// `bounds` becomes `box`. A box across the 180th meridian (`min_lon > max_lon`) holds nothing.
+pub fn Document.cut(doc: Document, box: Bounds, complete_ways: bool) -> Document {
+    let inside: Vec<i64> = []
+    for n in doc.nodes {
+        if !n.deleted && n.lat >= box.min_lat && n.lat <= box.max_lat && n.lon >= box.min_lon && n.lon <= box.max_lon {
+            inside.push(n.id)
+        }
+    }
+    inside.sort()
+    let out = Document { bounds: .Some(box) }
+    let way_ids: Vec<i64> = []
+    // Nodes of the kept ways.
+    let used: Vec<i64> = []
+    for w in doc.ways {
+        if w.deleted || !(std.slice.any(w.refs) { r => position_of(inside, r) is .Some(_) }) {
+            continue
+        }
+        out.ways.push(w.clone())
+        way_ids.push(w.id)
+        if complete_ways {
+            for r in w.refs {
+                used.push(r)
+            }
+        }
+    }
+    used.sort()
+    way_ids.sort()
+    for n in doc.nodes {
+        if !n.deleted && (position_of(inside, n.id) is .Some(_) || position_of(used, n.id) is .Some(_)) {
+            out.nodes.push(n.clone())
+        }
+    }
+
+    // (id of a relation that is a member, position of the relation it is in)
+    let parents: Vec<(i64, u64)> = []
+    let taken = Vec.filled(doc.relations.len(), false)
+    let queue: Vec<u64> = []
+    for i in 0..doc.relations.len() {
+        if doc.relations[i].deleted {
+            continue
+        }
+        for m in doc.relations[i].members {
+            let hit = match m.kind {
+                .Node => position_of(inside, m.id) is .Some(_),
+                .Way => position_of(way_ids, m.id) is .Some(_),
+                .Relation => {
+                    parents.push((m.id, i))
+                    false
+                },
+                .Other => false,
+            }
+            if hit && !taken[i] {
+                taken[i] = true
+                queue.push(i)
+            }
+        }
+    }
+    let by_child = ids_of(move parents)
+    let done: u64 = 0
+    // Each id is followed once, so a history file cannot make this slow.
+    let followed: Vec<i64> = []
+    for x in doc.relations {
+        followed.push(x.id)
+    }
+    followed.sort()
+    let seen = Vec.filled(followed.len(), false)
+    while done < queue.len() {
+        let id = doc.relations[queue[done]].id
+        done += 1
+        if position_of(followed, id) is .Some(k) && !seen[k] {
+            seen[k] = true
+            let at = std.slice.partition_point(by_child.list) { pair => pair.0 < id }
+            while at < by_child.list.len() && by_child.list[at].0 == id {
+                let parent = by_child.list[at].1
+                if !taken[parent] {
+                    taken[parent] = true
+                    queue.push(parent)
+                }
+                at += 1
+            }
+        }
+    }
+    for i in 0..doc.relations.len() {
+        if taken[i] {
+            out.relations.push(doc.relations[i].clone())
+        }
+    }
+    out
 }
