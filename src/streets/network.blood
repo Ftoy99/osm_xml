@@ -71,6 +71,8 @@ pub struct Network {
     pub ignored_restrictions: u64
     /// The other direction of the same piece.
     priv twin: Vec<Option<u64>>
+    /// Per edge: part of a `junction=roundabout` way.
+    priv round: Vec<bool>
     /// Nodes that can be reached and left but not passed: bollards, closed gates.
     priv blocked: Vec<bool>
     /// Edges leaving node `n` are `out[first[n]..first[n + 1]]`.
@@ -317,6 +319,7 @@ priv struct Draft {
     twin: Vec<Option<u64>>
     /// The edge runs along the refs of its way.
     along: Vec<bool>
+    round: Vec<bool>
 }
 
 priv fn Draft.add(mut d: Draft, way: Way, from: u64, to: u64, move points: Vec<LatLon>, travel: Travel) {
@@ -324,15 +327,18 @@ priv fn Draft.add(mut d: Draft, way: Way, from: u64, to: u64, move points: Vec<L
     let name = value_of(way.tags, "name") ?? (value_of(way.tags, "ref") ?? "")
     let first = d.edges.len()
     let both = travel.forward > 0.0 && travel.backward > 0.0
+    let round = value_of(way.tags, "junction") == .Some("roundabout")
     if travel.forward > 0.0 {
         d.edges.push(NetworkEdge { from, to, metres: length, seconds: length / travel.forward, way: way.id, name: name.clone(), points: points.clone() })
         d.along.push(true)
+        d.round.push(round)
         d.twin.push(if both { Option.Some(first + 1) } else { .None })
     }
     if travel.backward > 0.0 {
         points.reverse()
         d.edges.push(NetworkEdge { from: to, to: from, metres: length, seconds: length / travel.backward, way: way.id, name, points })
         d.along.push(false)
+        d.round.push(round)
         d.twin.push(if both { Option.Some(first) } else { .None })
     }
 }
@@ -408,7 +414,7 @@ pub fn Document.network(doc: Document, options: NetworkOptions) -> Network {
         nodes.push(NetworkNode { id: n.id, place: LatLon { lat: n.lat, lon: n.lon } })
         blocked.push(net_barrier(n.tags, options))
     }
-    let draft = Draft { edges: [], twin: [], along: [] }
+    let draft = Draft { edges: [], twin: [], along: [], round: [] }
     for u in used {
         for run in u.runs {
             let from: u64 = 0
@@ -427,13 +433,13 @@ pub fn Document.network(doc: Document, options: NetworkOptions) -> Network {
         }
     }
     let rules = net_rules(doc, index, relations.found, draft, nodes)
-    let Draft { edges, twin, .. } = move draft
+    let Draft { edges, twin, round, .. } = move draft
     let ignored = relations.unread + rules.unapplied
-    net_finish(move nodes, move edges, move twin, move blocked, move rules, missing, ignored)
+    net_finish(move nodes, move edges, move twin, move round, move blocked, move rules, missing, ignored)
 }
 
 /// Indexes the edges for searching.
-priv fn net_finish(move nodes: Vec<NetworkNode>, move edges: Vec<NetworkEdge>, move twin: Vec<Option<u64>>, move blocked: Vec<bool>, move rules: Rules, missing_nodes: u64, ignored_restrictions: u64) -> Network {
+priv fn net_finish(move nodes: Vec<NetworkNode>, move edges: Vec<NetworkEdge>, move twin: Vec<Option<u64>>, move round: Vec<bool>, move blocked: Vec<bool>, move rules: Rules, missing_nodes: u64, ignored_restrictions: u64) -> Network {
     let first: Vec<u64> = Vec.filled(nodes.len() + 1, 0)
     for e in edges {
         first[e.from + 1] += 1
@@ -457,7 +463,7 @@ priv fn net_finish(move nodes: Vec<NetworkNode>, move edges: Vec<NetworkEdge>, m
     for node in nodes {
         space.push(net_point3(node.place))
     }
-    Network { nodes, edges, missing_nodes, ignored_restrictions, twin, blocked, first, out, space, rules, tree, top_speed }
+    Network { nodes, edges, missing_nodes, ignored_restrictions, twin, round, blocked, first, out, space, rules, tree, top_speed }
 }
 
 /// The largest set of nodes that can all reach each other, ignoring turn restrictions, as a
@@ -547,12 +553,14 @@ pub fn Network.largest_part(net: Network) -> Network {
         }
     }
     let twin: Vec<Option<u64>> = []
+    let round: Vec<bool> = []
     for i in 0..net.edges.len() {
         if kept[i] != std.u64.MAX {
             let other: Option<u64> = if net.twin[i] is .Some(t) && kept[t] != std.u64.MAX { .Some(kept[t]) } else { .None }
             twin.push(other)
+            round.push(net.round[i])
         }
     }
     let rules = net_keep(net.rules, kept, edges.len())
-    net_finish(move nodes, move edges, move twin, move blocked, move rules, net.missing_nodes, net.ignored_restrictions)
+    net_finish(move nodes, move edges, move twin, move round, move blocked, move rules, net.missing_nodes, net.ignored_restrictions)
 }
