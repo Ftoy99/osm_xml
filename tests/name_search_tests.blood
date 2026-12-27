@@ -1,0 +1,223 @@
+namespace osm_xml
+
+priv fn search_t(pairs: Vec<(str, str)>) -> Vec<Tag> {
+    let out: Vec<Tag> = []
+    for p in pairs {
+        out.push(Tag { key: p.0.clone(), value: p.1.clone() })
+    }
+    out
+}
+
+priv fn search_node(id: i64, lat: f64, lon: f64, pairs: Vec<(str, str)>) -> Node {
+    Node { id, lat, lon, tags: search_t(pairs) }
+}
+
+priv fn search_ids(found: Vec<NameMatch>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for f in found {
+        out.push(f.id)
+    }
+    out
+}
+
+/// Rue du Nord in two towns (two ways each), houses, places and a few others.
+priv fn search_doc() -> Document {
+    let nodes: Vec<Node> = [
+        search_node(1, 49.8470, 6.1000, []), search_node(2, 49.8470, 6.1010, []), search_node(3, 49.8470, 6.1020, []),
+        search_node(4, 49.6000, 6.1000, []), search_node(5, 49.6000, 6.1010, []), search_node(6, 49.6000, 6.1020, []),
+        search_node(10, 49.8472, 6.1011, [("addr:street", "Rue du Nord"), ("addr:housenumber", "12"), ("addr:city", "Ettelbruck"), ("addr:postcode", "9053")]),
+        search_node(11, 49.8473, 6.1012, [("addr:street", "Rue du Nord"), ("addr:housenumber", "120"), ("addr:city", "Ettelbruck")]),
+        search_node(12, 49.6002, 6.1011, [("addr:street", "Rue du Nord"), ("addr:housenumber", "12"), ("addr:city", "Leudelange")]),
+        search_node(13, 49.8473, 6.1012, [("addr:place", "Ettelbruck"), ("addr:housenumber", "7;9")]),
+        search_node(20, 49.8500, 6.1000, [("place", "town"), ("name", "Ettelbruck"), ("name:lb", "Ettelbréck"), ("name:etymology", "Attila")]),
+        search_node(21, 49.6100, 6.1300, [("place", "city"), ("name", "Lëtzebuerg"), ("name:fr", "Luxembourg"), ("alt_name", "Lux; Luxemburg City")]),
+        search_node(22, 49.8501, 6.1001, [("amenity", "cafe"), ("name", "Ettelbruck")]),
+        search_node(23, 49.7000, 6.2000, [("highway", "bus_stop"), ("name", "Gare")]),
+        search_node(24, 49.7001, 6.2000, [("highway", "bus_stop"), ("name", "Gare")]),
+        search_node(25, 49.9000, 6.2000, [("highway", "bus_stop"), ("name", "Gare"), ("ref", "4711")]),
+        search_node(26, 49.9000, 6.3000, [("amenity", "cafe"), ("name", "Am Straßeneck d'Œuvre Łódź")]),
+    ]
+    let street = search_t([("highway", "residential"), ("name", "Rue du Nord")])
+    Document {
+        nodes: move nodes,
+        ways: [
+            Way { id: 100, refs: [1, 2], tags: street.clone() }, Way { id: 101, refs: [2, 3], tags: street.clone() },
+            Way { id: 102, refs: [4, 5], tags: street.clone() }, Way { id: 103, refs: [5, 6, 999], tags: street.clone() },
+        ],
+    }
+}
+
+test "streets are one result per town, and the town narrows them" {
+    let index = NameIndex.new(search_doc())
+    let streets = index.find("rue du nord", 10)
+    assert search_ids(streets) == [100, 102]
+    assert streets[0].kind == .Way && streets[0].name == "Rue du Nord"
+    assert search_ids(index.find("Rue du Nord Ettelbruck", 10)) == [100]
+    assert search_ids(index.find("nord leudel", 10)) == [102]
+    // A town alone lists no streets or houses: the town node comes before the cafe.
+    assert search_ids(index.find("Ettelbruck", 10)) == [20, 22]
+}
+
+test "addresses in any order" {
+    let index = NameIndex.new(search_doc())
+    for q in ["Rue du Nord 12 Ettelbruck", "12 rue du nord ettelbr", "9053 Rue du Nord 12", "RUE DU NORD, 12, Ettelbrück"] {
+        assert search_ids(index.find(q, 10))[0] == 10
+    }
+    // Whole number before a begun one.
+    assert search_ids(index.find("Ettelbruck Rue du Nord 12", 10)) == [10, 11]
+    assert index.find("Ettelbruck Rue du Nord 12", 1)[0].name == "Rue du Nord 12, 9053 Ettelbruck"
+    // Both towns have a number 12.
+    assert search_ids(index.find("12 Rue du Nord", 10)) == [10, 12]
+    assert search_ids(index.find("Ettelbruck 9", 10)) == [13]
+    // A postcode may not stand for a house number: only the street of that postcode is left.
+    assert search_ids(index.find("Rue du Nord 90", 10)) == [100]
+}
+
+test "case, accents, name keys and word starts" {
+    let index = NameIndex.new(search_doc())
+    for q in ["letzebuerg", "LËTZEBUERG", "Luxemb", "luxemburg city", "lux", "le\u{308}tze"] {
+        assert search_ids(index.find(q, 10)) == [21]
+    }
+    assert index.find("luxemburg", 10)[0].name == "Luxemburg City"
+    assert search_ids(index.find("ettelbreck", 10)) == [20]
+    assert index.find("Attila", 10).len() == 0
+    for q in ["strasseneck", "STRAẞENECK", "d oeuvre lodz", "am strassen"] {
+        assert search_ids(index.find(q, 10)) == [26]
+    }
+    // Only the last word may be a start.
+    assert index.find("strassen am", 10).len() == 0
+    assert index.find("nord rue x", 10).len() == 0
+}
+
+test "close twins once, far ones twice, limits and junk" {
+    let index = NameIndex.new(search_doc())
+    assert search_ids(index.find("gare", 10)) == [23, 25]
+    assert search_ids(index.find("gare", 1)) == [23]
+    assert search_ids(index.find("4711", 10)) == [25]
+    assert index.find("gare", 0).len() == 0
+    for q in ["", " ;,- ", "zzz", "\u{300}"] {
+        assert index.find(q, 10).len() == 0
+    }
+    let long = "gare "
+    while long.len() <= 1020 {
+        long.push("gare ")
+    }
+    assert index.find(long, 10).len() == 0
+    assert NameIndex.new(Document {}).find("a", 10).len() == 0
+}
+
+test "a whole city word does not make a begun name whole" {
+    let doc = Document {
+        nodes: [
+            search_node(1, 0.0, 0.0, [("name", "Garerweg"), ("addr:city", "Gare")]),
+            search_node(2, 1.0, 0.0, [("name", "Gare Nord")]),
+            search_node(3, 2.0, 0.0, [("name", "Aa"), ("name:fr", "Abc"), ("name:de", "Abc")]),
+        ],
+    }
+    let index = NameIndex.new(doc)
+    assert search_ids(index.find("gare", 10)) == [2, 1]
+    assert index.find("a", 1)[0].name == "Abc"
+}
+
+test "places of ways and relations, and what has none" {
+    let doc = Document {
+        nodes: [
+            search_node(1, 0.0, 0.0, []), search_node(2, 0.0, 0.01, []), search_node(3, 0.01, 0.01, []), search_node(4, 0.01, 0.0, []),
+            search_node(5, 0.5, 0.5, []), search_node(6, 200.0, 0.0, [("name", "Nowhere")]),
+            Node { id: 7, lat: 0.0, lon: 0.0, deleted: true, tags: search_t([("name", "Gone")]) },
+        ],
+        ways: [
+            Way { id: 10, refs: [1, 2, 3, 4, 1], tags: search_t([("building", "yes"), ("name", "Hall")]) },
+            Way { id: 11, refs: [98, 99], tags: search_t([("name", "Lost")]) },
+        ],
+        relations: [
+            Relation { id: 20, members: [Member { role: "outer", kind: .Way, id: 10 }], tags: search_t([("type", "multipolygon"), ("name", "Park")]) },
+            Relation { id: 21, members: [Member { role: "", kind: .Way, id: 10 }, Member { role: "label", kind: .Node, id: 5 }], tags: search_t([("name", "Labelled")]) },
+            Relation { id: 22, members: [Member { role: "", kind: .Relation, id: 22 }], tags: search_t([("name", "Empty")]) },
+        ],
+    }
+    let index = NameIndex.new(doc)
+    for name in ["Hall", "Park"] {
+        let p = index.find(name, 1)[0].at
+        assert p.lat > 0.0 && p.lat < 0.01 && p.lon > 0.0 && p.lon < 0.01
+    }
+    assert index.find("labelled", 1)[0].at == LatLon { lat: 0.5, lon: 0.5 }
+    for name in ["Nowhere", "Gone", "Lost", "Empty"] {
+        assert index.find(name, 1).len() == 0
+    }
+}
+
+test "a street in pieces is one result, across gaps only of grid cells" {
+    let nodes: Vec<Node> = []
+    let ways: Vec<Way> = []
+    // Twenty touching pieces, then one 2 km further on.
+    for i in 0..22 {
+        let lon = 6.0 + 0.001 * i.to_f64() + if i >= 21 { 0.03 } else { 0.0 }
+        nodes.push(search_node(i.cast_signed(), 49.0, lon, []))
+    }
+    for i in 0..20 {
+        ways.push(Way { id: 100 + i.cast_signed(), refs: [i.cast_signed(), i.cast_signed() + 1], tags: search_t([("highway", "primary"), ("name", "Long"), ("ref", "N7")]) })
+    }
+    ways.push(Way { id: 200, refs: [21], tags: search_t([("highway", "primary"), ("name", "Long")]) })
+    // Not touching, but in the next cell.
+    nodes.push(search_node(50, 49.0, 6.022, []))
+    ways.push(Way { id: 202, refs: [50], tags: search_t([("highway", "primary"), ("name", "Long")]) })
+    ways.push(Way { id: 201, refs: [3, 4], tags: search_t([("waterway", "river"), ("name", "Long")]) })
+    let index = NameIndex.new(Document { nodes: move nodes, ways: move ways })
+    let found = search_ids(index.find("long", 10))
+    assert found.len() == 3 && found[0] >= 108 && found[0] <= 111 && found[1] == 200 && found[2] == 201
+    assert index.find("n7", 10).len() == 1
+}
+
+/// The slow way: every entry, every word.
+test "find agrees with looking at every name" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let letters = ["a", "ab", "b", "ba", "c"]
+    let nodes: Vec<Node> = []
+    let names: Vec<Vec<str>> = []
+    for i in 0..200 {
+        let words: Vec<str> = []
+        for k in 0..1 + rng.range_u64(0, 3) {
+            words.push(letters[rng.range_u64(0, 5)].clone())
+        }
+        // Far apart, so that no two count as one.
+        nodes.push(search_node(i.cast_signed(), 0.1 * i.to_f64() - 10.0, 0.0, [("name", std.text.join(words, " "))]))
+        names.push(move words)
+    }
+    let index = NameIndex.new(Document { nodes: move nodes })
+    for round in 0..30 {
+        let query: Vec<str> = []
+        for k in 0..1 + rng.range_u64(0, 3) {
+            query.push(letters[rng.range_u64(0, 5)].clone())
+        }
+        let want: Vec<i64> = []
+        for quality in 0..3 {
+            for i in 0..names.len() {
+                let exact = true
+                let all = true
+                for q in 0..query.len() {
+                    if !names[i].contains(query[q]) {
+                        exact = false
+                        let begun = false
+                        for w in names[i] {
+                            begun = begun || (q + 1 == query.len() && w.starts_with(query[q]))
+                        }
+                        all = all && begun
+                    }
+                }
+                let covered = true
+                for w in names[i] {
+                    covered = covered && query.contains(w)
+                }
+                let q = if !exact { 2 } else if !covered { 1 } else { 0 }
+                if all && q == quality {
+                    want.push(i.cast_signed())
+                }
+            }
+        }
+        let got = search_ids(index.find(std.text.join(query, " "), 1000))
+        std.slice.sort_i64(mut want)
+        std.slice.sort_i64(mut got)
+        assert got == want
+    }
+}
