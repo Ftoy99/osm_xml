@@ -3,7 +3,7 @@
     blood build --release bench.main -o build/bench
     curl -LO https://download.geofabrik.de/europe/monaco-250101.osm.pbf
     uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
-        --with opening-hours-py --with leuvenmapmatching --with rtree \
+        --with opening-hours-py --with leuvenmapmatching --with rtree --with rapidfuzz \
         python benchmark/compare.py build/bench monaco-250101.osm.pbf
 
 That map has a date, so it is the same for everybody. Its SHA-256 is
@@ -11,7 +11,8 @@ That map has a date, so it is the same for everybody. Its SHA-256 is
 change to osm_xml itself, `blood bench benchmark` is quicker and needs neither Python nor a map.
 
 Every run is a process of its own. The tools take turns, and the fastest of RUNS counts. For osm_xml the time is that of the
-whole process. For Python it starts after the imports, which favours Python. A job without a Python tool has only our own time.
+whole process. For Python it starts after the imports, which favours Python. Where no Python package does
+the job, it is written with osmium.
 """
 import json
 import os
@@ -68,6 +69,115 @@ def osmium_filter(path):
             for o in osmium.FileProcessor(path).with_filter(osmium.filter.KeyFilter("building")):
                 out.add(o)
         return "written"
+    return work
+
+
+def osmium_cut(path):
+    import osmium
+
+    def work():
+        nodes = [(o.lat, o.lon) for o in osmium.FileProcessor(path, osmium.osm.NODE)]
+        lats, lons = sorted(p[0] for p in nodes), sorted(p[1] for p in nodes)
+        low, high = len(nodes) // 4, len(nodes) * 3 // 4
+        south, north, west, east = lats[low], lats[high], lons[low], lons[high]
+        inside = set()
+        with osmium.BackReferenceWriter(OUT, ref_src=path, overwrite=True) as out:
+            for o in osmium.FileProcessor(path, osmium.osm.NODE | osmium.osm.WAY):
+                if o.is_node():
+                    if south <= o.lat <= north and west <= o.lon <= east:
+                        inside.add(o.id)
+                        out.add(o)
+                elif any(n.ref in inside for n in o.nodes):
+                    out.add(o)
+        return f"{len(inside)} nodes inside"
+    return work
+
+
+def osmium_geojson(path):
+    import osmium
+
+    def work():
+        shape = osmium.geom.GeoJSONFactory()
+        out = []
+        for o in osmium.FileProcessor(path).with_areas():
+            if o.is_area():
+                out.append({"type": "Feature", "geometry": json.loads(shape.create_multipolygon(o)), "properties": dict(o.tags)})
+        text = json.dumps({"type": "FeatureCollection", "features": out})
+        with open(OUT, "w") as file:
+            file.write(text)
+        return f"{len(text)} bytes"
+    return work
+
+
+def osmium_json(path):
+    import osmium
+
+    def work():
+        elements = []
+        for o in osmium.FileProcessor(path):
+            e = {"type": o.type_str(), "id": o.id, "tags": dict(o.tags)}
+            if o.is_node():
+                e.update(type="node", lat=o.lat, lon=o.lon)
+            elif o.is_way():
+                e.update(type="way", nodes=[n.ref for n in o.nodes])
+            else:
+                e.update(type="relation", members=[{"type": m.type, "ref": m.ref, "role": m.role} for m in o.members])
+            elements.append(e)
+        back = json.loads(json.dumps({"version": 0.6, "elements": elements}))
+        return f"{sum(e['type'] == 'node' for e in back['elements'])} nodes"
+    return work
+
+
+def osmium_transit(path):
+    """The lines with the names of their stops and the shapes of their ways."""
+    import osmium
+    kinds = {"bus", "trolleybus", "tram", "train", "subway", "light_rail", "monorail", "ferry"}
+
+    def work():
+        names, shapes, lines = {}, {}, []
+        for o in osmium.FileProcessor(path).with_locations():
+            if o.is_node():
+                if "name" in o.tags:
+                    names[o.id] = o.tags["name"]
+            elif o.is_way():
+                shapes[o.id] = [(n.lat, n.lon) for n in o.nodes if n.location.valid()]
+            elif o.tags.get("type") == "route" and o.tags.get("route") in kinds:
+                stops = [names.get(m.ref, "") for m in o.members if m.type == "n"]
+                shape = [p for m in o.members if m.type == "w" and not m.role.startswith("platform") for p in shapes.get(m.ref, [])]
+                lines.append((o.tags.get("ref"), stops, shape))
+        return f"{len(lines)} routes"
+    return work
+
+
+def rapidfuzz_search(path):
+    """Names and addresses, compared as text only."""
+    import osmium
+    from rapidfuzz import fuzz, process, utils
+
+    def work():
+        names = set()
+        for o in osmium.FileProcessor(path):
+            if "name" in o.tags:
+                names.add(o.tags["name"])
+            if "addr:street" in o.tags:
+                names.add(o.tags["addr:street"] + " " + o.tags.get("addr:housenumber", ""))
+        names = [utils.default_process(n) for n in names]
+        found = 0
+        for _ in range(250):
+            for text in ["casino", "avenue de la costa 5", "bulevard albert", "plage"]:
+                found += len(process.extract(text, names, scorer=fuzz.WRatio, limit=10, score_cutoff=80))
+        return f"{found} places"
+    return work
+
+
+def osmnx_roads(path):
+    """Streets for cars with their speeds; lanes stay as tagged, signs are not read."""
+    import osmnx
+    osmnx.settings.log_console = False
+
+    def work():
+        graph = osmnx.graph.graph_from_pbf(path, network_type="drive", retain_all=True)
+        return f"{osmnx.routing.add_edge_speeds(graph).number_of_edges()} edges"
     return work
 
 
@@ -164,18 +274,21 @@ def pyrosm_network(path):
 
 JOBS = {
     "read": {"osmium": osmium_read},
+    "read_osm": {"osmium": osmium_read},
     "write": {"osmium": osmium_write},
     "filter": {"osmium": osmium_filter},
+    "cut": {"osmium": osmium_cut},
     "areas": {"osmium": osmium_areas},
     "network": {"osmnx": osmnx_network, "pyrosm": pyrosm_network},
     "routes": {"osmnx": osmnx_routes},
     "table": {"osmnx": osmnx_table},
     "match": {"leuven": leuven_match},
     "hours": {"opening-hours-py": opening_hours},
-    "roads": {},
-    "search": {},
-    "transit": {},
-    "json": {},
+    "roads": {"osmnx": osmnx_roads},
+    "search": {"rapidfuzz": rapidfuzz_search},
+    "transit": {"osmium": osmium_transit},
+    "json": {"osmium": osmium_json},
+    "geojson": {"osmium": osmium_geojson},
 }
 # Where the jobs write, and the walk that both sides match.
 OUT, TRACK = os.environ.get("BENCH_OUT", ""), os.environ.get("BENCH_TRACK", "")
@@ -224,10 +337,14 @@ def main():
     with tempfile.TemporaryDirectory() as folder:
         OUT, TRACK = os.path.join(folder, "out.osm.pbf"), os.path.join(folder, "track")
         os.environ.update(BENCH_OUT=OUT, BENCH_TRACK=TRACK)
-        for path in files:
+        for given in files:
             with open(TRACK, "w") as out:
-                subprocess.run([binary, "track", path], stdout=out, check=True)
+                subprocess.run([binary, "track", given], stdout=out, check=True)
             for job, tools in JOBS.items():
+                path = given
+                if job == "read_osm":  # The same map as text.
+                    path = os.path.join(folder, "map.osm")
+                    subprocess.run([binary, "to_osm", given, path], stdout=subprocess.DEVNULL, check=True)
                 print(f"{job} {path.split('/')[-1]}", flush=True)
                 names = [t for t in tools if t != "pyrosm" or path.endswith(".pbf")]
                 runs = {name: [] for name in ["osm_xml", *names]}

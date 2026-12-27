@@ -100,6 +100,31 @@ fn json(doc: osm_xml.Document) -> str fails { osm_xml.Error } {
     "${osm_xml.parse_json(osm_xml.write_json(doc)?, .{})?.nodes.len()} nodes"
 }
 
+/// The box from a quarter to three quarters of all latitudes and longitudes.
+fn middle(doc: osm_xml.Document) -> osm_xml.Document {
+    let lats: Vec<f64> = []
+    let lons: Vec<f64> = []
+    for n in doc.nodes {
+        lats.push(n.lat)
+        lons.push(n.lon)
+    }
+    lats.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    lons.sort_by { (a: f64, b: f64) -> Ordering => if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+    let low = lats.len() / 4
+    let high = lats.len() * 3 / 4
+    doc.cut(osm_xml.Bounds { min_lat: lats[low], max_lat: lats[high], min_lon: lons[low], max_lon: lons[high] }, true)
+}
+
+fn shapes(doc: osm_xml.Document) -> str {
+    let shapes: Vec<str> = []
+    for area in doc.areas().areas {
+        if area.geojson() is .Some(shape) {
+            shapes.push(shape)
+        }
+    }
+    osm_xml.feature_collection(shapes)
+}
+
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, osm_xml.Error } {
     let args = std.os.args()
     if args.len() < 2 {
@@ -108,14 +133,23 @@ pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.I
     }
     let doc = load(args[1])?
     let what = match args[0] {
-        "write" | "filter" => {
-            let kept = if args[0] == "write" {
-                doc
-            } else {
-                doc.filter({ _, _, tags => osm_xml.value_of(tags, "building") is .Some(_) }, true)
+        "write" | "filter" | "cut" => {
+            let kept = match args[0] {
+                "write" => doc,
+                "cut" => middle(doc),
+                _ => doc.filter({ _, _, tags => osm_xml.value_of(tags, "building") is .Some(_) }, true),
             }
             std.sys.Fs.write(args[2], osm_xml.write_pbf(kept)?)?
             "${kept.nodes.len()} nodes, ${kept.ways.len()} ways, ${kept.relations.len()} relations"
+        },
+        "geojson" => {
+            let text = shapes(doc)
+            std.sys.Fs.write(args[2], std.bytes.of_str(text))?
+            "${text.len()} bytes"
+        },
+        "to_osm" => {
+            std.sys.Fs.write(args[2], std.bytes.of_str(osm_xml.write(doc)?))?
+            "written"
         },
         "areas" => "${doc.areas().areas.len()} areas",
         "network" => "${doc.network(osm_xml.NetworkOptions { mode: .Foot }).stats().nodes} junctions",
