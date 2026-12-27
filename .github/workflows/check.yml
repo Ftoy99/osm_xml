@@ -38,10 +38,12 @@ jobs:
           blood run town.route.main
           blood run town.shapes.main
       - name: Install into an empty project, as a user does
-        if: github.event_name != 'pull_request'
+        env: # In a pull request its own last commit, which may be in a fork.
+          REPOSITORY: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
+          COMMIT: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           cd "$RUNNER_TEMP"
           blood new app
           cd app
-          blood pkg add "https://github.com/$GITHUB_REPOSITORY" --rev "$GITHUB_SHA"
+          blood pkg add "https://github.com/$REPOSITORY" --rev "$COMMIT"
           blood check

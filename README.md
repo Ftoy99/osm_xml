@@ -117,20 +117,14 @@ let buildings = doc.filter({ _, _, tags => osm_xml.value_of(tags, "building") is
 let bytes = osm_xml.write_pbf(buildings)?
 ```
 
-A large map on all cores. Your program provides them, so the package still needs no permission:
-
-```blood
-let doc = provide { std.tasks.PoolTasks } { osm_xml.parse_pbf_parallel(bytes, osm_xml.Options {})? }
-```
-
 ## What is in it
 
 | To | Use |
 |---|---|
-| **Read** | `parse` for `.osm`, `parse_pbf` for `.osm.pbf` (`parse_pbf_parallel` on all cores), `parse_json` for answers of Overpass and the OpenStreetMap API, `parse_opl`; `Reader` and `PbfReader` for one element at a time, from files you do not want in memory |
-| **Write** | `write` for `.osm`, `write_pbf` for `.osm.pbf` (`write_pbf_parallel` on all cores), `write_json`, `write_opl`, `to_geojson` and `Area.geojson` |
+| **Read** | `parse` for `.osm`, `parse_pbf` for `.osm.pbf`, `parse_json` for answers of Overpass and the OpenStreetMap API, `parse_opl`; `Reader` and `PbfReader` for one element at a time, from files you do not want in memory |
+| **Write** | `write` for `.osm`, `write_pbf` for `.osm.pbf`, `write_json`, `write_opl`, `to_geojson` and `Area.geojson` |
 | **Find** | `NameIndex` by name and address; `AreaIndex` for the areas a point is in; `places` with `PlaceIndex`; `select`, `value_of`, `index`; `address`, `building` |
-| **Measure** | `areas` (`areas_parallel` on all cores) with holes and islands: `square_metres`, `contains`, `center`; `coordinates`, `length_metres`, `bounding_box` |
+| **Measure** | `areas` with holes and islands: `square_metres`, `contains`, `center`; `coordinates`, `length_metres`, `bounding_box` |
 | **Drive** | `roads`: lanes, widths, speeds, turn arrows, bridges, sidewalks, cycleways, signals, signs, crossings, turn restrictions |
 | **Route** | `network` for cars, bikes or people on foot; `route_between`, `routes`, `table`, `reachable`, `nearest`; `directions`; `match_track` for a recorded GPS track; `stats`, `largest_part`, `bearing`, `graphml` |
 | **Visit** | `OpeningHours`: `state`, `next_change`, `with_place` for sunrise and sunset; `transit`: bus, tram and train lines with stops and shape |
@@ -145,30 +139,25 @@ All of Monaco, 45,011 map elements, on a Ryzen 9 7900 with one core. Best of ten
 
 | Job | osm_xml | Python | |
 |---|---|---|---|
-| Read everything into memory | **15 ms**, 18 MB | osmium 442 ms, 53 MB | **29×** |
-| Read and write it again | **33 ms**, 18 MB | osmium 95 ms, 42 MB | **2.8×** |
+| Read `.osm.pbf` into memory | **15 ms**, 18 MB | osmium 442 ms, 53 MB | **29×** |
+| Read `.osm` into memory | **54 ms**, 25 MB | osmium 464 ms, 54 MB | **8.6×** |
+| Read and write `.osm.pbf` | **33 ms**, 18 MB | osmium 95 ms, 42 MB | **2.8×** |
+| Write and read as JSON | **86 ms**, 34 MB | osmium and `json` 585 ms, 102 MB | **6.8×** |
 | Keep only the buildings | **23 ms**, 18 MB | osmium 347 ms, 811 MB | **15×** |
+| Cut out the middle | **36 ms**, 21 MB | osmium 662 ms, 918 MB | **18×** |
 | Build all areas | **22 ms**, 18 MB | osmium 64 ms, 39 MB | **2.9×** |
+| All areas as GeoJSON | **27 ms**, 20 MB | osmium 128 ms, 44 MB | **4.7×** |
 | Build the walking network | **22 ms**, 21 MB | OSMnx 1,156 ms, 1,104 MB | **53×** |
 | | | pyrosm 1,575 ms, 340 MB | **72×** |
 | Network and 200 routes | **62 ms**, 24 MB | OSMnx 1,805 ms, 1,105 MB | **29×** |
-| Network and a table of distances | **62 ms**, 24 MB | OSMnx 1,534 ms, 1,105 MB | **24×** |
+| Network and a table of 50 × 50 distances | **62 ms**, 24 MB | OSMnx 1,534 ms, 1,105 MB | **24×** |
 | Match a GPS track to the streets | **44 ms**, 24 MB | leuvenmapmatching 2,533 ms, 1,109 MB | **58×** |
+| Roads for cars with their speeds | **19 ms**, 18 MB | OSMnx 606 ms, 927 MB | **31×** |
+| 1,000 searches by name and address | **77 ms**, 20 MB | osmium and rapidfuzz 1,624 ms, 38 MB | **21×** |
+| Bus, tram and train lines with stops | **17 ms**, 18 MB | osmium 120 ms, 41 MB | **6.9×** |
 | Which places are open, and until when | 19 ms, 18 MB | opening-hours-py **6 ms**, 35 MB | 0.3× |
-| Roads with lanes, speeds and signs | **20 ms**, 18 MB | | |
-| Bus, tram and train lines | **17 ms**, 18 MB | | |
-| Search by name | **80 ms**, 19 MB | | |
-| Write and read as JSON | **86 ms**, 34 MB | | |
 
-On all 16 cores, with a larger map (Luxembourg, 4.3 million elements):
-
-| Job | One core | All cores |
-|---|---|---|
-| `parse_pbf_parallel` | 1.02 s | **0.30 s** |
-| `areas_parallel` | 1.51 s | **0.26 s** |
-| `write_pbf_parallel` | 1.33 s | **0.31 s** |
-
-**Is that fair?** `osmium` is C++ inside. It is slow when Python handles every element, and quicker when C++ does the work, as for areas and writing. The time for Python starts after its imports, ours with the program. For opening hours we read the whole map, while the Python program is handed only the places. The tools also differ in what they call a walking network: 4,329 junctions here, 3,094 in OSMnx, 3,656 in pyrosm.
+**Is that fair?** `osmium` is C++ inside. It is slow when Python handles every element, and quicker when C++ does the work, as for areas and writing. The time for Python starts after its imports, ours with the program. For opening hours we read the whole map, while the Python program is handed only the places. For cutting, JSON, GeoJSON, lines and search we found no Python package that does the whole job, so [compare.py](benchmark/compare.py) has a short program of our own for it. In search and roads the Python side does less: it compares names as text only, and reads neither lanes nor signs. The tools also differ in what they call a walking network: 4,329 junctions here, 3,094 in OSMnx, 3,656 in pyrosm.
 
 **Are the results right?** On a newer map of Monaco all 2,318 areas have the same size as in `osmium`, which makes 56 more because it also counts closed lines whose tags do not mean an area. 200 routes have the same length as `networkx` finds on the same network.
 
@@ -178,7 +167,7 @@ Run it yourself. This map has a date, so it is the same for everybody; any other
 blood build --release bench.main -o build/bench
 curl -LO https://download.geofabrik.de/europe/monaco-250101.osm.pbf
 uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
-    --with opening-hours-py --with leuvenmapmatching --with rtree \
+    --with opening-hours-py --with leuvenmapmatching --with rtree --with rapidfuzz \
     python benchmark/compare.py build/bench monaco-250101.osm.pbf
 ```
 

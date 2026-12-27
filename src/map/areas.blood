@@ -91,112 +91,62 @@ pub fn tags_mean_area(tags: Vec<Tag>) -> bool {
 /// share an edge become one hole.
 pub fn Document.areas(doc: Document) -> Areas {
     let index = doc.index()
-    let made: Vec<std.Result<Area, Problem>> = []
-    for job in area_jobs(doc, index) {
-        made.push(area_from(doc, index, job))
-    }
-    areas_sorted(move made)
-}
-
-/// `areas` on as many cores as the caller provides, with the same result:
-/// `provide { std.tasks.PoolTasks } { doc.areas_parallel() }`.
-pub fn Document.areas_parallel(doc: Document) -> Areas needs { std.tasks.Tasks } {
-    let index = doc.index()
-    let jobs = area_jobs(doc, index)
-    areas_sorted(std.tasks.par_map_dynamic(jobs, 256, { job => area_from(doc, index, job) }))
-}
-
-/// Everything that should be an area.
-priv fn area_jobs(doc: Document, index: Index) -> Vec<AreaJob> {
-    // Bounds the work when many relations name the same long way.
-    let spare: u64 = 100_000
+    let out = Areas {}
+    let refs: u64 = 0
     for w in doc.ways {
-        spare += 32 * w.refs.len()
+        refs += w.refs.len()
     }
-    let jobs: Vec<AreaJob> = []
+    // Bounds the work when many relations name the same long way.
+    let spare: u64 = 32 * refs + 100_000
     for i in 0..doc.ways.len() {
-        if !doc.ways[i].deleted && doc.ways[i].is_closed() && tags_mean_area(doc.ways[i].tags) &&
-            index.way(doc.ways[i].id) == Option.Some(i) {
-            spare -= doc.ways[i].refs.len()
-            jobs.push(AreaJob { kind: .Way, at: i, ways: [], inner: [] })
+        if doc.ways[i].deleted || !doc.ways[i].is_closed() || !tags_mean_area(doc.ways[i].tags) ||
+            index.way(doc.ways[i].id) != Option.Some(i) {
+            continue
+        }
+        let id = doc.ways[i].id
+        if simple_ring(doc, index, doc.ways[i].refs) is .Some(outer) {
+            let polygons: Vec<Polygon> = [Polygon { outer, holes: [] }]
+            out.areas.push(Area { kind: .Way, id, tags: doc.ways[i].tags.clone(), polygons })
+            continue
+        }
+        match try assemble(doc, index, [i], [false], mut spare) {
+            .Ok(polygons) => out.areas.push(Area { kind: .Way, id, tags: doc.ways[i].tags.clone(), polygons }),
+            .Err(f) => out.problems.push(Problem { kind: .Way, id, what: f.what, node: f.node }),
         }
     }
     for i in 0..doc.relations.len() {
-        let kind = value_of(doc.relations[i].tags, "type") ?? ""
-        if (kind != "multipolygon" && kind != "boundary") || doc.relations[i].deleted ||
-            index.relation(doc.relations[i].id) != Option.Some(i) {
+        if doc.relations[i].deleted || index.relation(doc.relations[i].id) != Option.Some(i) {
             continue
         }
-        jobs.push(relation_job(doc, index, i, mut spare))
-    }
-    jobs
-}
-
-priv fn areas_sorted(move made: Vec<std.Result<Area, Problem>>) -> Areas {
-    let out = Areas {}
-    for one in move made {
-        match one {
-            .Ok(area) => out.areas.push(area),
-            .Err(problem) => out.problems.push(problem),
+        let kind = value_of(doc.relations[i].tags, "type") ?? ""
+        if kind != "multipolygon" && kind != "boundary" {
+            continue
+        }
+        let id = doc.relations[i].id
+        let ways: Vec<u64> = []
+        let inner: Vec<bool> = []
+        let lost: Option<i64> = .None
+        for m in doc.relations[i].members {
+            if m.kind != .Way || (m.role != "outer" && m.role != "inner" && m.role != "") {
+                continue
+            }
+            if index.way(m.id) is .Some(w) && !doc.ways[w].deleted {
+                ways.push(w)
+                inner.push(m.role == "inner")
+            } else {
+                lost = .Some(m.id)
+            }
+        }
+        if lost is .Some(way) {
+            out.problems.push(Problem { kind: .Relation, id, what: .Missing, node: way })
+            continue
+        }
+        match try assemble(doc, index, ways, inner, mut spare) {
+            .Ok(polygons) => out.areas.push(Area { kind: .Relation, id, tags: doc.relations[i].tags.clone(), polygons }),
+            .Err(f) => out.problems.push(Problem { kind: .Relation, id, what: f.what, node: f.node }),
         }
     }
     out
-}
-
-/// One area to make: from the way, or the relation with these ways, at place `at`.
-priv struct AreaJob {
-    kind: MemberKind
-    at: u64
-    ways: Vec<u64>
-    inner: Vec<bool>
-    fault: Option<Fault> = .None
-}
-
-/// The job for the area relation at place `at`. `spare` is how many node references jobs may
-/// still name.
-priv fn relation_job(doc: Document, index: Index, at: u64, mut spare: u64) -> AreaJob {
-    let job = AreaJob { kind: .Relation, at, ways: [], inner: [] }
-    for m in doc.relations[at].members {
-        if m.kind != .Way || (m.role != "outer" && m.role != "inner" && m.role != "") {
-            continue
-        }
-        if index.way(m.id) is .Some(w) && !doc.ways[w].deleted {
-            job.ways.push(w)
-            job.inner.push(m.role == "inner")
-        } else {
-            job.fault = .Some(Fault { what: .Missing, node: m.id })
-        }
-    }
-    if job.fault is .Some(_) {
-        return job
-    }
-    for w in job.ways {
-        if doc.ways[w].refs.len() > spare {
-            job.fault = .Some(Fault { what: .TooComplex, node: 0 })
-            break
-        }
-        spare -= doc.ways[w].refs.len()
-    }
-    job
-}
-
-priv fn area_from(doc: Document, index: Index, job: AreaJob) -> std.Result<Area, Problem> {
-    let way = job.kind is .Way
-    let id = if way { doc.ways[job.at].id } else { doc.relations[job.at].id }
-    if job.fault is .Some(f) {
-        return .Err(Problem { kind: job.kind, id, what: f.what, node: f.node })
-    }
-    let tags = if way { doc.ways[job.at].tags.clone() } else { doc.relations[job.at].tags.clone() }
-    if way && simple_ring(doc, index, doc.ways[job.at].refs) is .Some(outer) {
-        let polygons: Vec<Polygon> = [Polygon { outer, holes: [] }]
-        return .Ok(Area { kind: .Way, id, tags, polygons })
-    }
-    let one: Vec<u64> = [job.at]
-    let outside: Vec<bool> = [false]
-    match try assemble(doc, index, if way { one } else { job.ways }, if way { outside } else { job.inner }) {
-        .Ok(polygons) => .Ok(Area { kind: job.kind, id, tags, polygons }),
-        .Err(f) => .Err(Problem { kind: job.kind, id, what: f.what, node: f.node }),
-    }
 }
 
 @derive(Copy)
@@ -294,16 +244,23 @@ priv fn clear_of(a: LatLon, b: LatLon, c: LatLon, d: LatLon) -> bool {
 }
 
 /// `inner[i]`: way `ways[i]` has the role of a hole.
-priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool]) -> Vec<Polygon> fails { Fault } {
-    assemble_as(doc, index, ways, inner, Map.new())?
+priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut spare: u64) -> Vec<Polygon> fails { Fault } {
+    assemble_as(doc, index, ways, inner, Map.new(), mut spare)?
 }
 
 /// `same` has a node to use in place of another one.
-priv fn assemble_as(doc: Document, index: Index, ways: [u64], inner: [bool], same: Map<i64, i64>) -> Vec<Polygon> fails { Fault } {
+priv fn assemble_as(
+    doc: Document, index: Index, ways: [u64], inner: [bool], same: Map<i64, i64>, mut spare: u64,
+) -> Vec<Polygon> fails { Fault } {
     // Every node named, with its place: sorting them gives each node a number, in order of the
     // ids, so member order and way direction are gone from here on.
     let named: Vec<(i64, u64)> = []
     for w in ways {
+        let count = doc.ways[w].refs.len()
+        if count > spare {
+            fail Fault { what: .TooComplex, node: 0 }
+        }
+        spare -= count
         for id in doc.ways[w].refs {
             named.push((if same.len() > 0 { same.lookup(id) ?? id } else { id }, named.len()))
         }
@@ -393,7 +350,7 @@ priv fn assemble_as(doc: Document, index: Index, ways: [u64], inner: [bool], sam
         }
     }
     if twins.len() > 0 {
-        return assemble_as(doc, index, ways, inner, twins)?
+        return assemble_as(doc, index, ways, inner, twins, mut spare)?
     }
     ends.sort_by { (a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering =>
         if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
