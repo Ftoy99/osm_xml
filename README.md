@@ -13,6 +13,8 @@ Read and write map files, find places, measure areas, plan routes, check opening
 
 ## Start
 
+> This page describes the coming 0.2.0. For 0.1.0, read [its own README](https://github.com/Ftoy99/osm_xml/blob/v0.1.0/README.md).
+
 ```sh
 blood pkg add github:Ftoy99/osm_xml@v0.1.0
 ```
@@ -59,7 +61,7 @@ Roads for cars, with lanes, speeds, signs and turn restrictions:
 let found = doc.roads(osm_xml.RoadOptions {})?
 for road in found.roads {
     let lanes = road.forward + road.backward + road.both_ways
-    let kmh = road.speed_forward * 3.6
+    let limit = road.kmh_forward
 }
 ```
 

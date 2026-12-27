@@ -255,22 +255,21 @@ priv fn net_travel(way: Way, options: NetworkOptions, classes: Vec<RoadClass>) -
             kmh = s.kmh
         }
     }
-    let speed = kmh / 3.6
-    let along = speed
-    let against = speed
+    let along = kmh
+    let against = kmh
     let ways = (true, true)
     if options.mode == .Foot {
         ways = net_oneway(value_of(way.tags, "oneway:foot") ?? "")
     } else {
         // The roads reader reads `oneway` and `maxspeed`, so both agree.
-        let row = RoadClass { name: highway.clone(), rank: 0, lanes: 1, width: 3.0, speed: kmh }
+        let row = RoadClass { name: highway.clone(), rank: 0, lanes: 1, width: 3.0, kmh }
         let ignored: Vec<Skipped> = []
         let road = read_road(way, 0, row, false, mut ignored)
-        along = if road.reversed { road.speed_backward } else { road.speed_forward }
-        against = if road.reversed { road.speed_forward } else { road.speed_backward }
+        along = if road.reversed { road.kmh_backward } else { road.kmh_forward }
+        against = if road.reversed { road.kmh_forward } else { road.kmh_backward }
         if options.mode == .Bicycle {
-            along = std.f64.min(along, speed)
-            against = std.f64.min(against, speed)
+            along = std.f64.min(along, kmh)
+            against = std.f64.min(against, kmh)
         }
         ways = if value_of(way.tags, "oneway") == .Some("reversible") { (false, false) } else if road.oneway { (!road.reversed, road.reversed) } else { (true, true) }
         let own = if options.mode == .Car {
@@ -289,15 +288,15 @@ priv fn net_travel(way: Way, options: NetworkOptions, classes: Vec<RoadClass>) -
             }
         }
     }
-    let forward = if ways.0 && net_access(way.tags, options, ":forward", open) { along } else { 0.0 }
-    let backward = if ways.1 && net_access(way.tags, options, ":backward", open) { against } else { 0.0 }
+    let forward = if ways.0 && net_access(way.tags, options, ":forward", open) { along / 3.6 } else { 0.0 }
+    let backward = if ways.1 && net_access(way.tags, options, ":backward", open) { against / 3.6 } else { 0.0 }
     if forward > 0.0 || backward > 0.0 { .Some(Travel { forward, backward }) } else { .None }
 }
 
 priv fn net_class_speed(classes: Vec<RoadClass>, highway: str) -> f64 {
     for c in classes {
         if c.name == highway {
-            return c.speed
+            return c.kmh
         }
     }
     if highway == "track" { 15.0 } else { 10.0 }

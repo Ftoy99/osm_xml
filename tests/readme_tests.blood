@@ -13,7 +13,7 @@ test "the example of the README" {
     }
     let found = read_roads(text, RoadOptions {})?
     assert found.roads[0].class_name == "residential" && found.roads[0].forward == 1 && found.roads[0].backward == 1
-    assert std.f64.abs(found.roads[0].speed_forward - 30.0 / 3.6) < 1.0e-9
+    assert std.f64.abs(found.roads[0].kmh_forward - 30.0) < 1.0e-9
     assert parse(write(doc)?, Options {})? == doc
     let areas = doc.areas()
     let cafes = PlaceIndex.new(doc.places(areas, "amenity", ["cafe"]))
