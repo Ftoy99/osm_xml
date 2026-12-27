@@ -1,0 +1,1523 @@
+/// Offline search in a `Document` by name and by address.
+namespace osm_xml
+
+/// A match of `NameIndex.find`.
+@derive(Eq, Show)
+pub struct NameMatch {
+    pub kind: MemberKind
+    pub id: i64
+    /// The name that matched, as tagged. For an address: `street number, postcode city`.
+    pub name: str
+    /// Where to show it on a map.
+    pub at: LatLon
+    /// Which town it is in, to tell results of one name apart: the district (a boundary of
+    /// `admin_level` 9 or more) and `addr:city`; without a city the boundary of level 4 to 8
+    /// around it; without any boundary the nearest town or village within 5 km. Empty if
+    /// none of these is known.
+    pub town: str
+    /// What it is, as its main tag such as `highway=residential` or `amenity=cafe`, or
+    /// `address`. Empty if no usual tag says.
+    pub what: str
+}
+
+/// One name or address of one element. Its words are `count` entries of `NameIndex.words` from
+/// `from`: first the `named` words of the name itself, then words that only narrow a search
+/// (city, postcode). At least one query word must be among the first `must`.
+priv struct search_Entry {
+    name: str
+    at: LatLon
+    id: i64
+    kind: MemberKind
+    from: u64
+    must: u64
+    named: u64
+    count: u64
+    rank: u8
+    /// How many tags of the element give these words.
+    spellings: u64
+    /// `addr:city` and the main tag, as positions in `NameIndex.labels`; 0 is empty.
+    city: u32
+    what: u32
+}
+
+/// The names and addresses of a document, made once by `NameIndex.new`. It does not borrow the
+/// document; make a new one after changing it.
+pub struct NameIndex {
+    /// Sorted by rank, number of words, spellings, words, kind and id: the order among equal matches.
+    priv entries: Vec<search_Entry>
+    priv words: Vec<u32>
+    /// Every word once, sorted by bytes. A word id is its position here.
+    priv vocabulary: Vec<str>
+    /// The entries that hold word `w` are `postings[starts[w]..starts[w + 1]]`.
+    priv starts: Vec<u64>
+    priv postings: Vec<u32>
+    priv labels: Vec<str>
+    priv around: search_Around
+}
+
+/// The boundaries and towns that say where a place is, asked only about what a question finds.
+priv struct search_Around {
+    areas: AreaIndex
+    /// By the position of the area in `areas`.
+    regions: Vec<search_Region>
+    towns: Vec<search_Town>
+}
+
+priv struct search_Region {
+    name: str
+    level: u64
+    words: Vec<u32>
+    /// The words of its first name.
+    own: Vec<u32>
+    box: Bounds
+}
+
+priv struct search_Town {
+    at: LatLon
+    name: str
+    words: Vec<u32>
+}
+
+/// Longer tag values and queries are ignored. OpenStreetMap allows 255 characters.
+priv const search_MAX_BYTES: u64 = 1020
+priv const search_MAX_LIMIT: u64 = 1000
+priv const search_MAX_CONTEXT: u64 = 32
+/// Names taken from one element; more are no real data and would cost time squared.
+priv const search_MAX_NAMES: u64 = 100
+/// Grid cell in degrees, about 330 m north to south.
+priv const search_CELL_LAT: f64 = 0.003
+priv const search_CELL_LON: f64 = 0.0045
+
+priv const search_PLACE: u8 = 5
+priv const search_STREET: u8 = 6
+priv const search_ADDRESS: u8 = 7
+priv const search_OTHER: u8 = 8
+priv const search_REF: u8 = 9
+/// A question of more words is not guessed at: each word costs a look at the whole index.
+priv const search_MAX_GUESSED: u64 = 8
+/// Without boundaries, a town or village says where something is up to this far.
+priv const search_TOWN_METRES: f64 = 5000.0
+
+/// Short forms and what they stand for, as words are after `search_words` (lower case, no
+/// accents, `ß` as `ss`). To support another language add its pairs here; with `true` the pair
+/// also counts at the end of a longer word, as in `Schloßstr.`.
+priv fn search_short_forms() -> Vec<(str, str, bool)> {
+    [
+        ("str", "strasse", true), ("str", "straat", true), ("pl", "platz", true), ("pl", "place", false),
+        ("st", "saint", false), ("st", "sankt", false), ("st", "street", false), ("ste", "sainte", false),
+        ("av", "avenue", false), ("ave", "avenue", false), ("bd", "boulevard", false), ("blvd", "boulevard", false),
+        ("rd", "road", false), ("dr", "drive", false), ("ln", "lane", false), ("sq", "square", false),
+        ("rte", "route", false), ("hbf", "hauptbahnhof", false),
+    ]
+}
+
+/// Adds `to` for `from`, at the end of a longer word too if `anywhere`.
+priv fn search_swap(word: str, from: str, to: str, anywhere: bool, mut out: Vec<str>) {
+    if word == from {
+        out.push(to.clone())
+    } else if anywhere && word.len() > from.len() && word.ends_with(from) {
+        let joined = ""
+        joined.push(word[0..word.len() - from.len()])
+        joined.push(to)
+        out.push(joined)
+    }
+}
+
+/// The other ways to write a word: short for long and long for short.
+priv fn search_variants(word: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for f in search_short_forms() {
+        search_swap(word, f.0, f.1, f.2, mut out)
+        search_swap(word, f.1, f.0, f.2, mut out)
+    }
+    out
+}
+
+/// The letter without its accent for lower case Latin letters up to U+017F and the Romanian
+/// ș and ț; other characters are kept.
+priv fn search_plain(c: u32, mut out: str) {
+    if c < 128 {
+        out.push_byte(c.to_u8())
+        return
+    }
+    let base: str = match c {
+        0xE0 | 0xE1 | 0xE2 | 0xE3 | 0xE4 | 0xE5 => "a",
+        0xE6 => "ae",
+        0xE7 => "c",
+        0xE8 | 0xE9 | 0xEA | 0xEB => "e",
+        0xEC | 0xED | 0xEE | 0xEF => "i",
+        0xF0 => "d",
+        0xF1 => "n",
+        0xF2 | 0xF3 | 0xF4 | 0xF5 | 0xF6 | 0xF8 => "o",
+        0xF9 | 0xFA | 0xFB | 0xFC => "u",
+        0xFD | 0xFF => "y",
+        0xFE => "th",
+        0xDF => "ss",
+        0x219 => "s",
+        0x21B => "t",
+        _ => if c >= 0x100 && c <= 0x17F { search_extended(c) } else { "" },
+    }
+    if base == "" {
+        std.text.push_scalar(mut out, c)
+    } else {
+        out.push(base)
+    }
+}
+
+/// Latin Extended-A, which is ordered by base letter.
+priv fn search_extended(c: u32) -> str {
+    if c <= 0x105 { "a" } else if c <= 0x10D { "c" } else if c <= 0x111 { "d" }
+    else if c <= 0x11B { "e" } else if c <= 0x123 { "g" } else if c <= 0x127 { "h" }
+    else if c <= 0x131 { "i" } else if c <= 0x133 { "ij" } else if c <= 0x135 { "j" }
+    else if c <= 0x138 { "k" } else if c <= 0x142 { "l" } else if c <= 0x14B { "n" }
+    else if c <= 0x151 { "o" } else if c <= 0x153 { "oe" } else if c <= 0x159 { "r" }
+    else if c <= 0x161 { "s" } else if c <= 0x167 { "t" } else if c <= 0x173 { "u" }
+    else if c <= 0x175 { "w" } else if c <= 0x178 { "y" } else if c <= 0x17E { "z" }
+    else { "s" }
+}
+
+/// The words of a text, lower case and without accents. Anything but letters and digits
+/// separates words; combining accents (U+0300 to U+036F) are dropped. With `german`, `ä`, `ö`
+/// and `ü` become `ae`, `oe` and `ue` instead.
+priv fn search_spelled(text: str, german: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    let word = ""
+    for c in text.chars() {
+        if c >= 0x300 && c <= 0x36F {
+            continue
+        }
+        let ch = std.text.Char(c)
+        if std.text.is_alphanumeric(ch) {
+            let low: u32 = std.text.fold_char(ch)
+            search_plain(low, mut word)
+            if german && (low == 0xE4 || low == 0xF6 || low == 0xFC) {
+                word.push_byte('e')
+            }
+        } else if word != "" {
+            out.push(word.clone())
+            word = ""
+        }
+    }
+    if word != "" {
+        out.push(word)
+    }
+    out
+}
+
+priv fn search_words(text: str) -> Vec<str> {
+    search_spelled(text, false)
+}
+
+/// The words with `ae`, `oe` and `ue`, if that differs from the plain words.
+priv fn search_german(text: str, plain: Vec<str>) -> Option<Vec<str>> {
+    // Most texts have no umlaut: they are not split into words twice.
+    let umlaut = for c in text.chars() {
+        let n: u32 = c
+        if n == 0xC4 || n == 0xD6 || n == 0xDC || n == 0xE4 || n == 0xF6 || n == 0xFC {
+            break true
+        }
+    } else {
+        false
+    }
+    if !umlaut {
+        return .None
+    }
+    let other = search_spelled(text, true)
+    if other == plain { .None } else { .Some(other) }
+}
+
+/// `name`, `alt_name` and the like, and `name:` with a language code (not `name:etymology`).
+priv fn search_name_key(key: str) -> bool {
+    match key.clone() {
+        "name" | "alt_name" | "old_name" | "short_name" | "official_name" | "loc_name" | "int_name" => true,
+        _ => {
+            if !key.starts_with("name:") {
+                return false
+            }
+            let b: [u8] = key
+            let end: u64 = 5
+            while end < b.len && b[end] >= 'a' && b[end] <= 'z' {
+                end += 1
+            }
+            (end == 7 || end == 8) && (end == b.len || b[end] == '-' || b[end] == '_')
+        },
+    }
+}
+
+/// One value of a name tag.
+priv struct search_Name {
+    text: str
+    words: Vec<str>
+    is_ref: bool
+    /// Tags that give these words.
+    spellings: u64
+}
+
+/// The values of the name tags, `;` lists split, each once per set of words. `ref` values come
+/// last and are marked.
+priv fn search_names(tags: Vec<Tag>) -> Vec<search_Name> {
+    let out: Vec<search_Name> = []
+    for pass in 0..2 {
+        for t in tags {
+            let wanted = if pass == 0 { search_name_key(t.key) } else { t.key == "ref" }
+            if !wanted || t.value.len() > search_MAX_BYTES {
+                continue
+            }
+            for part in t.value.split(";") {
+                let words = search_words(part)
+                if words.len() == 0 {
+                    continue
+                }
+                let seen = for o in mut out {
+                    if o.words == words {
+                        o.spellings += 1
+                        break true
+                    }
+                } else {
+                    false
+                }
+                if !seen && out.len() < search_MAX_NAMES {
+                    out.push(search_Name { text: part.trim().clone(), words: move words, is_ref: pass == 1, spellings: 1 })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn search_place_rank(tags: Vec<Tag>, kind: MemberKind) -> u8 {
+    if value_of(tags, "place") is .Some(v) {
+        return match v.clone() {
+            "continent" | "country" | "state" | "city" => 0,
+            "town" => 1,
+            "suburb" | "borough" | "quarter" | "municipality" => 2,
+            "village" => 3,
+            _ => 4,
+        }
+    }
+    if value_of(tags, "boundary") == .Some("administrative") {
+        return search_PLACE
+    }
+    // A node on a road, such as a junction or a crossing, is no street.
+    if kind != .Node && value_of(tags, "highway") is .Some(h) && h != "bus_stop" && h != "platform" {
+        return search_STREET
+    }
+    let relation = value_of(tags, "type") ?? ""
+    if relation == "associatedStreet" || relation == "street" {
+        return search_STREET
+    }
+    search_OTHER
+}
+
+priv fn search_context(tags: Vec<Tag>, german: bool) -> Vec<str> {
+    let out: Vec<str> = []
+    for key in ["addr:city", "addr:postcode"] {
+        if value_of(tags, key) is .Some(v) && v.len() <= search_MAX_BYTES {
+            for w in search_spelled(v, german) {
+                out.push(w.clone())
+            }
+        }
+    }
+    out
+}
+
+/// The tag that says what an element is.
+priv fn search_what(tags: Vec<Tag>) -> str {
+    for key in [
+        "place", "boundary", "highway", "amenity", "shop", "tourism", "leisure", "historic", "railway",
+        "public_transport", "aeroway", "natural", "waterway", "landuse", "office", "craft", "man_made",
+        "route", "building",
+    ] {
+        if value_of(tags, key) is .Some(v) && v.len() <= search_MAX_BYTES {
+            return "$key=$v"
+        }
+    }
+    ""
+}
+
+/// What is collected before the words are sorted.
+priv struct search_Build {
+    ids: std.SecureMap<str, u32>
+    list: Vec<str>
+    entries: Vec<search_Entry>
+    words: Vec<u32>
+    label_ids: std.SecureMap<str, u32>
+    labels: Vec<str>
+}
+
+priv fn search_Build.id(mut b: search_Build, word: str) -> u32 {
+    if b.ids.get_view_str(word) is .Some(i) {
+        return i.to_owned()
+    }
+    let i = b.list.len().to_u32()
+    b.ids.insert(word.clone(), i)
+    b.list.push(word.clone())
+    i
+}
+
+priv fn search_Build.label(mut b: search_Build, text: str) -> u32 {
+    if b.label_ids.get_view_str(text) is .Some(i) {
+        return i.to_owned()
+    }
+    let i = b.labels.len().to_u32()
+    b.label_ids.insert(text.clone(), i)
+    b.labels.push(text.clone())
+    i
+}
+
+/// What an entry is added with, besides its words.
+priv struct search_Entered {
+    name: str
+    at: LatLon
+    kind: MemberKind
+    id: i64
+    rank: u8
+    spellings: u64
+    city: u32
+    what: u32
+}
+
+priv fn search_Build.add(mut b: search_Build, move e: search_Entered, must_words: Vec<str>, name_words: Vec<str>, extra: Vec<u32>) {
+    let from = b.words.len()
+    for w in must_words {
+        let i = b.id(w)
+        b.words.push(i)
+    }
+    let must = must_words.len()
+    for w in name_words {
+        let i = b.id(w)
+        b.words.push(i)
+    }
+    let named = b.words.len() - from
+    for i in extra {
+        b.words.push(i)
+    }
+    b.entries.push(search_Entry {
+        name: e.name.clone(), at: e.at, id: e.id, kind: e.kind, from, must: if must == 0 { named } else { must }, named,
+        count: b.words.len() - from, rank: e.rank, spellings: e.spellings, city: e.city, what: e.what,
+    })
+}
+
+priv fn search_Build.ids_for(mut b: search_Build, words: Vec<str>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for w in words {
+        out.push(b.id(w))
+    }
+    out
+}
+
+/// A name of a street, river or other line made of ways, before the ways are joined.
+priv struct search_Line {
+    name: str
+    words: Vec<str>
+    group: u32
+    way: u64
+    rank: u8
+    spellings: u64
+    what: u32
+    other: Option<Vec<str>>
+}
+
+priv fn search_root(mut up: Vec<u32>, i: u32) -> u32 {
+    let at = i
+    while up[at.to_u64()] != at {
+        let next = up[up[at.to_u64()].to_u64()]
+        up[at.to_u64()] = next
+        at = next
+    }
+    at
+}
+
+priv fn search_cell(group: u32, x: i64, y: i64) -> u64 {
+    // 30 bits of group, 17 bits each of the two cell numbers.
+    (group.to_u64() << 34) | ((x & 0x1FFFF).to_u64() << 17) | (y & 0x1FFFF).to_u64()
+}
+
+priv fn search_cell_of(p: LatLon) -> (i64, i64) {
+    (std.f64.floor(p.lon / search_CELL_LON).to_i64(), std.f64.floor(p.lat / search_CELL_LAT).to_i64())
+}
+
+priv fn search_valid(lat: f64, lon: f64) -> bool {
+    std.f64.abs(lat) <= 90.0 && std.f64.abs(lon) <= 180.0
+}
+
+/// The places of the nodes of a way that are there; gaps at the edge of an extract are passed
+/// over.
+priv fn search_points(doc: Document, index: Index, way: u64) -> Vec<LatLon> {
+    let out: Vec<LatLon> = Vec.with_capacity(doc.ways[way].refs.len())
+    for r in doc.ways[way].refs {
+        if index.node(r) is .Some(i) && !doc.nodes[i].deleted && search_valid(doc.nodes[i].lat, doc.nodes[i].lon) {
+            out.push(LatLon { lat: doc.nodes[i].lat, lon: doc.nodes[i].lon })
+        }
+    }
+    out
+}
+
+/// The middle node of a way, or for a closed one that is no line a point inside it.
+priv fn search_way_place(doc: Document, index: Index, way: u64, inside: bool) -> Option<LatLon> {
+    let points = search_points(doc, index, way)
+    if points.len() == 0 {
+        return .None
+    }
+    let middle = points[points.len() / 2]
+    if !inside || !doc.ways[way].is_closed() || points.len() < 4 {
+        return .Some(middle)
+    }
+    let area = Area {
+        kind: .Way, id: 0, tags: [],
+        polygons: [Polygon { outer: Ring { nodes: [], points: move points }, holes: [] }],
+    }
+    .Some(area.center())
+}
+
+/// The `label` node, else a point inside the area, else the first member that has a place.
+priv fn search_relation_place(doc: Document, index: Index, at: u64, mut spare: u64) -> Option<LatLon> {
+    let kind = value_of(doc.relations[at].tags, "type") ?? ""
+    let count = doc.relations[at].members.len()
+    for m in doc.relations[at].members {
+        if m.kind == .Node && m.role == "label" && index.node(m.id) is .Some(i) && !doc.nodes[i].deleted &&
+            search_valid(doc.nodes[i].lat, doc.nodes[i].lon) {
+            return .Some(LatLon { lat: doc.nodes[i].lat, lon: doc.nodes[i].lon })
+        }
+    }
+    if kind == "multipolygon" || kind == "boundary" {
+        if search_assemble(doc, index, at, mut spare) is .Some(polygons) {
+            let area = Area { kind: .Relation, id: 0, tags: [], polygons: polygons.clone() }
+            return .Some(area.center())
+        }
+    }
+    // A river is shown half way along its members, not at its source.
+    let start = if kind == "waterway" { count / 2 } else { 0 }
+    for k in 0..count {
+        let j = (start + k) % count
+        let m = doc.relations[at].members[j].clone()
+        if m.kind == .Node && index.node(m.id) is .Some(i) && !doc.nodes[i].deleted &&
+            search_valid(doc.nodes[i].lat, doc.nodes[i].lon) {
+            return .Some(LatLon { lat: doc.nodes[i].lat, lon: doc.nodes[i].lon })
+        }
+        if m.kind == .Way && index.way(m.id) is .Some(w) && !doc.ways[w].deleted && doc.ways[w].refs.len() <= spare {
+            spare -= doc.ways[w].refs.len()
+            if search_way_place(doc, index, w, false) is .Some(p) {
+                return .Some(p)
+            }
+        }
+    }
+    .None
+}
+
+/// Where an address is and on which street, to tell the streets their town.
+priv struct search_House {
+    street: str
+    at: LatLon
+    context: Vec<u32>
+    city: u32
+}
+
+/// The entries of one element: its names, and its address if it has a house number. A name
+/// with `ä`, `ö` or `ü` is entered a second time as `ae`, `oe` and `ue`.
+priv fn search_element(mut b: search_Build, mut houses: Vec<search_House>, tags: Vec<Tag>, names: Vec<search_Name>, at: LatLon, kind: MemberKind, id: i64) {
+    // Most tagged nodes have neither: nothing is looked up for them.
+    if names.len() == 0 && value_of(tags, "addr:housenumber").is_none() {
+        return
+    }
+    let rank = search_place_rank(tags, kind)
+    let what = b.label(search_what(tags))
+    let city = value_of(tags, "addr:city") ?? ""
+    if city.len() > search_MAX_BYTES {
+        city = ""
+    }
+    let town = b.label(city)
+    for n in names {
+        for german in [false, true] {
+            let words = n.words.clone()
+            if german {
+                let .Some(other) = search_german(n.text, n.words) else {
+                    continue
+                }
+                words = other.clone()
+            }
+            let extra: Vec<u32> = []
+            if rank > search_PLACE {
+                extra = b.ids_for(search_context(tags, german))
+            }
+            let e = search_Entered {
+                name: n.text.clone(), at, kind, id, rank: if n.is_ref { search_REF } else { rank },
+                spellings: n.spellings, city: town, what,
+            }
+            b.add(move e, [], words, extra)
+        }
+    }
+    let number = value_of(tags, "addr:housenumber") ?? ""
+    let street = value_of(tags, "addr:street") ?? value_of(tags, "addr:place") ?? ""
+    if number == "" || street == "" || number.len() > search_MAX_BYTES || street.len() > search_MAX_BYTES {
+        return
+    }
+    let number_words = search_words(number)
+    let street_words = search_words(street)
+    if number_words.len() == 0 || street_words.len() == 0 {
+        return
+    }
+    let context = b.ids_for(search_context(tags, false))
+    let label = "$street $number"
+    let postcode = value_of(tags, "addr:postcode") ?? ""
+    let line = if postcode.len() > search_MAX_BYTES { "" } else { "$postcode $city".trim().clone() }
+    if line != "" {
+        label.push(", ")
+        label.push(line)
+    }
+    let address = b.label("address")
+    let e = search_Entered {
+        name: label.clone(), at, kind, id, rank: search_ADDRESS, spellings: 1, city: town, what: address,
+    }
+    b.add(move e, number_words, street_words, context)
+    if search_german(street, street_words).is_some() || search_german(city, search_words(city)).is_some() {
+        let extra = b.ids_for(search_context(tags, true))
+        let e = search_Entered {
+            name: label.clone(), at, kind, id, rank: search_ADDRESS, spellings: 1, city: town, what: address,
+        }
+        b.add(move e, number_words, search_spelled(street, true), extra)
+    }
+    if context.len() > 0 {
+        houses.push(search_House { street: std.text.join(street_words, " "), at, context: move context, city: town })
+    }
+}
+
+/// Joins the ways of each name that have nodes in the same or a neighbouring grid cell, and
+/// adds one entry for each joined line, on its way nearest to the middle of it.
+priv fn search_lines(mut b: search_Build, doc: Document, index: Index, lines: Vec<search_Line>, houses: Vec<search_House>, groups: std.SecureMap<str, u32>, rivers: std.SecureMap<str, u32>) {
+    let up: Vec<u32> = []
+    let middles: Vec<LatLon> = []
+    let cells: std.SecureMap<u64, u32> = std.SecureMap.with_key(search_key())
+    let boxes: Vec<Bounds> = []
+    for i in 0..lines.len() {
+        let me = i.to_u32()
+        up.push(me)
+        let points = search_points(doc, index, lines[i].way)
+        // Lines without points are never made.
+        let first = points[0]
+        middles.push(points[points.len() / 2])
+        let box = Bounds { min_lat: first.lat, min_lon: first.lon, max_lat: first.lat, max_lon: first.lon }
+        let last: (i64, i64) = (1 << 40, 0)
+        for p in points {
+            box = search_grow(box, Bounds { min_lat: p.lat, min_lon: p.lon, max_lat: p.lat, max_lon: p.lon })
+            let cell = search_cell_of(p)
+            if cell == last {
+                continue
+            }
+            last = cell
+            for dx in 0..3 {
+                for dy in 0..3 {
+                    let key = search_cell(lines[i].group, cell.0 + dx.to_i64() - 1, cell.1 + dy.to_i64() - 1)
+                    if cells.get_view(key) is .Some(other) {
+                        let x = search_root(mut up, me)
+                        let y = search_root(mut up, other)
+                        if x != y {
+                            up[std.num.max(x, y).to_u64()] = std.num.min(x, y)
+                        }
+                    }
+                }
+            }
+            let own = search_cell(lines[i].group, cell.0, cell.1)
+            if cells.get_view(own).is_none() {
+                cells.insert(own, me)
+            }
+        }
+        boxes.push(box)
+    }
+    // A root is the lowest number of its line, so it is seen first.
+    for i in 0..lines.len() {
+        let r = search_root(mut up, i.to_u32()).to_u64()
+        if r != i {
+            boxes[r] = search_grow(boxes[r], boxes[i])
+        }
+    }
+    let best: Vec<(f64, u64)> = Vec.filled(lines.len(), (1.0e300, 0))
+    for i in 0..lines.len() {
+        let r = search_root(mut up, i.to_u32()).to_u64()
+        let dy = middles[i].lat - (boxes[r].min_lat + boxes[r].max_lat) / 2.0
+        let dx = middles[i].lon - (boxes[r].min_lon + boxes[r].max_lon) / 2.0
+        let d = dx * dx + dy * dy
+        if d < best[r].0 || (d == best[r].0 && doc.ways[lines[i].way].id < doc.ways[lines[best[r].1].way].id) {
+            best[r] = (d, i)
+        }
+    }
+    // The towns of the houses along each line.
+    let context: Vec<Vec<u32>> = []
+    let cities = Vec.filled(lines.len(), 0u32)
+    // Lines that a river relation stands for.
+    let shown = Vec.filled(lines.len(), false)
+    for i in 0..lines.len() {
+        context.push([])
+        if rivers.get_view_str(search_member(lines[i].way, lines[i].words)).is_some() {
+            let r = search_root(mut up, i.to_u32()).to_u64()
+            shown[r] = true
+        }
+    }
+    for h in houses {
+        let .Some(group) = groups.get_view_str(h.street) else {
+            continue
+        }
+        let cell = search_cell_of(h.at)
+        for dx in 0..3 {
+            for dy in 0..3 {
+                if cells.get_view(search_cell(group, cell.0 + dx.to_i64() - 1, cell.1 + dy.to_i64() - 1)) is .Some(other) {
+                    let r = search_root(mut up, other).to_u64()
+                    if cities[r] == 0 {
+                        cities[r] = h.city
+                    }
+                    for w in h.context {
+                        if context[r].len() < search_MAX_CONTEXT && !context[r].contains(w) {
+                            context[r].push(w)
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for i in 0..lines.len() {
+        if search_root(mut up, i.to_u32()).to_u64() == i && !shown[i] {
+            let k = best[i].1
+            for german in [false, true] {
+                let words = lines[k].words.clone()
+                if german {
+                    let .Some(other) = lines[k].other else {
+                        continue
+                    }
+                    words = other.clone()
+                }
+                let e = search_Entered {
+                    name: lines[k].name.clone(), at: middles[k], kind: .Way, id: doc.ways[lines[k].way].id,
+                    rank: lines[k].rank, spellings: lines[k].spellings, city: cities[i], what: lines[k].what,
+                }
+                b.add(move e, [], words, context[i])
+            }
+        }
+    }
+}
+
+/// A key for a way under a name.
+priv fn search_member(way: u64, words: Vec<str>) -> str {
+    "$way ${std.text.join(words, " ")}"
+}
+
+/// The words of a boundary or town under all its names, each once.
+priv fn search_Build.names_of(mut b: search_Build, names: Vec<search_Name>) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in names {
+        if n.is_ref {
+            continue
+        }
+        for german in [false, true] {
+            for w in search_spelled(n.text, german) {
+                let i = b.id(w)
+                if out.len() < search_MAX_CONTEXT && !out.contains(i) {
+                    out.push(i)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The administrative boundaries below country level (4 and up) and the towns and villages.
+priv fn search_around(mut b: search_Build, doc: Document, index: Index, mut spare: u64) -> search_Around {
+    let areas: Vec<Area> = []
+    let regions: Vec<search_Region> = []
+    let towns: Vec<search_Town> = []
+    for i in 0..doc.nodes.len() {
+        if !doc.nodes[i].deleted && search_valid(doc.nodes[i].lat, doc.nodes[i].lon) &&
+            value_of(doc.nodes[i].tags, "place") is .Some(place) &&
+            (place == "city" || place == "town" || place == "village" || place == "suburb") {
+            let names = search_names(doc.nodes[i].tags)
+            if names.len() > 0 && !names[0].is_ref {
+                towns.push(search_Town {
+                    at: LatLon { lat: doc.nodes[i].lat, lon: doc.nodes[i].lon }, name: names[0].text.clone(),
+                    words: b.names_of(names),
+                })
+            }
+        }
+    }
+    for i in 0..doc.relations.len() {
+        if doc.relations[i].deleted || value_of(doc.relations[i].tags, "boundary") != .Some("administrative") {
+            continue
+        }
+        let level = search_level(doc.relations[i].tags)
+        if level < 4 {
+            continue
+        }
+        let names = search_names(doc.relations[i].tags)
+        if names.len() == 0 || names[0].is_ref {
+            continue
+        }
+        if search_assemble(doc, index, i, mut spare) is .Some(polygons) {
+            let area = Area { kind: .Relation, id: doc.relations[i].id, tags: [], polygons: polygons.clone() }
+            let own = b.ids_for(names[0].words)
+            regions.push(search_Region { name: names[0].text.clone(), level, words: b.names_of(names), own: move own, box: area.bounds() })
+            areas.push(move area)
+        }
+    }
+    // "Canton Echternach" is wider than the town Echternach, which is what a question means
+    // by the word: a boundary of level 5 or 6 with all the words of a narrower one's name
+    // does not narrow.
+    for i in 0..regions.len() {
+        if regions[i].level != 5 && regions[i].level != 6 {
+            continue
+        }
+        let shadowed = for r in regions {
+            if r.level >= 7 {
+                let held = for w in r.own {
+                    if !regions[i].words.contains(w) {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if held {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        if shadowed {
+            regions[i].words.clear()
+        }
+    }
+    search_Around { areas: AreaIndex.new(areas), regions: move regions, towns: move towns }
+}
+
+/// `admin_level`, 0 if missing or unreadable.
+priv fn search_level(tags: Vec<Tag>) -> u64 {
+    let level: Option<u64> = try std.num.parse_u64(value_of(tags, "admin_level") ?? "")
+    level ?? 0
+}
+
+/// The polygons of an area relation; nothing if a way is missing or the rings do not close.
+priv fn search_assemble(doc: Document, index: Index, at: u64, mut spare: u64) -> Option<Vec<Polygon>> {
+    let ways: Vec<u64> = []
+    let inner: Vec<bool> = []
+    for m in doc.relations[at].members {
+        if m.kind != .Way || (m.role != "outer" && m.role != "inner" && m.role != "") {
+            continue
+        }
+        let .Some(w) = index.way(m.id) else {
+            return .None
+        }
+        if doc.ways[w].deleted {
+            return .None
+        }
+        ways.push(w)
+        inner.push(m.role == "inner")
+    }
+    if ways.len() == 0 {
+        return .None
+    }
+    match try assemble(doc, index, ways, inner, mut spare) {
+        .Ok(polygons) => if polygons.len() > 0 { .Some(polygons.clone()) } else { .None },
+        .Err(_) => .None,
+    }
+}
+
+/// The boundaries that hold `p`, smallest first, and if none does the nearest town.
+priv fn search_Around.at(around: search_Around, p: LatLon) -> (Vec<u64>, Option<u64>) {
+    let inside = around.areas.at(p)
+    let town: Option<u64> = .None
+    if inside.len() == 0 {
+        let best = search_TOWN_METRES
+        for i in 0..around.towns.len() {
+            let d = apart(p, around.towns[i].at)
+            if d <= best {
+                best = d
+                town = .Some(i)
+            }
+        }
+    }
+    (move inside, town)
+}
+
+priv fn search_grow(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        min_lat: std.f64.min(a.min_lat, b.min_lat), min_lon: std.f64.min(a.min_lon, b.min_lon),
+        max_lat: std.f64.max(a.max_lat, b.max_lat), max_lon: std.f64.max(a.max_lon, b.max_lon),
+    }
+}
+
+// A fixed key: the package has no access to randomness. It keeps results the same from run to
+// run; input made to collide under it would slow the build.
+priv fn search_key() -> std.crypto.SipKey {
+    std.crypto.SipKey.from_bytes([7, 1, 9, 3, 8, 2, 6, 4, 5, 0, 11, 13, 17, 19, 23, 29])
+}
+
+/// Sorts the words and the entries and lists the entries of each word.
+priv fn search_finish(move b: search_Build, move around: search_Around) -> NameIndex {
+    let order: Vec<u32> = []
+    for i in 0..b.list.len() {
+        order.push(i.to_u32())
+    }
+    order.sort_by { (x: u32, y: u32) -> Ordering => b.list[x.to_u64()].cmp(b.list[y.to_u64()]) }
+    let vocabulary: Vec<str> = []
+    let new_id = Vec.filled(b.list.len(), 0u32)
+    for i in 0..order.len() {
+        let old = order[i].to_u64()
+        new_id[old] = i.to_u32()
+        vocabulary.push(b.list[old].clone())
+    }
+    for r in mut around.regions {
+        for w in mut r.words {
+            w = new_id[w.to_u64()]
+        }
+    }
+    for t in mut around.towns {
+        for w in mut t.words {
+            w = new_id[w.to_u64()]
+        }
+    }
+    let words: Vec<u32> = Vec.with_capacity(b.words.len())
+    for w in b.words {
+        words.push(new_id[w.to_u64()])
+    }
+    let entries = std.mem.take(mut b.entries)
+    entries.sort_by { (x: search_Entry, y: search_Entry) -> Ordering =>
+        if x.rank != y.rank { return x.rank.cmp(y.rank) }
+        if x.named != y.named { return x.named.cmp(y.named) }
+        if x.spellings != y.spellings { return y.spellings.cmp(x.spellings) }
+        for k in 0..x.named {
+            let p = words[x.from + k]
+            let q = words[y.from + k]
+            if p != q { return p.cmp(q) }
+        }
+        let p: u8 = search_kind_order(x.kind)
+        let q: u8 = search_kind_order(y.kind)
+        if p != q { p.cmp(q) } else if x.id != y.id { x.id.cmp(y.id) } else { x.from.cmp(y.from) }
+    }
+    let starts = Vec.filled(vocabulary.len() + 1, 0u64)
+    for w in words {
+        starts[w.to_u64() + 1] += 1
+    }
+    for i in 1..starts.len() {
+        starts[i] += starts[i - 1]
+    }
+    let next = starts.clone()
+    let postings = Vec.filled(words.len(), 0u32)
+    for i in 0..entries.len() {
+        for k in entries[i].from..entries[i].from + entries[i].count {
+            let w = words[k].to_u64()
+            postings[next[w]] = i.to_u32()
+            next[w] += 1
+        }
+    }
+    NameIndex { entries: move entries, words: move words, vocabulary: move vocabulary, starts: move starts, postings: move postings, labels: std.mem.take(mut b.labels), around: move around }
+}
+
+priv fn search_kind_order(kind: MemberKind) -> u8 {
+    match kind {
+        .Node => 0,
+        .Way => 1,
+        .Relation => 2,
+        .Other => 3,
+    }
+}
+
+/// Collects the names (`name`, `name:` with a language code, `alt_name`, `old_name`,
+/// `short_name`, `official_name`, `loc_name`, `int_name`, `ref`; `;` separates several) and the
+/// addresses (`addr:housenumber` with `addr:street` or `addr:place`) of a document.
+///
+/// A `type=waterway` relation is one result for its ways of the same name, and the ways of a
+/// street stand for its `associatedStreet` relation.
+///
+/// The open ways and the highways of one name are one result if their nodes are in the same or
+/// neighbouring grid cells of about 330 m: a street is found once, and a street of the same name
+/// in another town on its own. Addresses along a street tell it its city and postcode.
+///
+/// The place of a way is its middle node, or a point inside it if it is closed and no highway;
+/// of a relation its `label` node, else a point inside its area, else its first member.
+/// Elements without a place and deleted ones are left out, as are tag values over 1020 bytes
+/// and names after the first 100 of an element. A street takes at most 32 city and postcode
+/// words.
+/// Time and memory grow in line with the document (sorting aside), except that joining trusts
+/// the input not to be made to collide in a hash table.
+pub fn NameIndex.new(doc: Document) -> NameIndex {
+    let index = doc.index()
+    let b = search_Build {
+        ids: std.SecureMap.with_key(search_key()), list: [], entries: [], words: [],
+        label_ids: std.SecureMap.with_key(search_key()), labels: [],
+    }
+    let _empty = b.label("")
+    // Which ways are a line under which name, and which of them a river relation stands for.
+    let have: std.SecureMap<str, u32> = std.SecureMap.with_key(search_key())
+    let rivers: std.SecureMap<str, u32> = std.SecureMap.with_key(search_key())
+    let houses: Vec<search_House> = []
+    let lines: Vec<search_Line> = []
+    let groups: std.SecureMap<str, u32> = std.SecureMap.with_key(search_key())
+    let others: std.SecureMap<str, u32> = std.SecureMap.with_key(search_key())
+    let group_count: u32 = 0
+    let refs: u64 = 0
+    for w in doc.ways {
+        refs += w.refs.len()
+    }
+    let spare: u64 = 32 * refs + 100_000
+    for i in 0..doc.nodes.len() {
+        if doc.nodes[i].deleted || doc.nodes[i].tags.len() == 0 ||
+            !search_valid(doc.nodes[i].lat, doc.nodes[i].lon) || index.node(doc.nodes[i].id) != Option.Some(i) {
+            continue
+        }
+        let at = LatLon { lat: doc.nodes[i].lat, lon: doc.nodes[i].lon }
+        let names = search_names(doc.nodes[i].tags)
+        search_element(mut b, mut houses, doc.nodes[i].tags, names, at, .Node, doc.nodes[i].id)
+    }
+    for i in 0..doc.ways.len() {
+        if doc.ways[i].deleted || doc.ways[i].tags.len() == 0 || index.way(doc.ways[i].id) != Option.Some(i) {
+            continue
+        }
+        let names = search_names(doc.ways[i].tags)
+        if names.len() == 0 && value_of(doc.ways[i].tags, "addr:housenumber").is_none() {
+            continue
+        }
+        let highway = value_of(doc.ways[i].tags, "highway").is_some()
+        let line = names.len() > 0 && (highway || !doc.ways[i].is_closed())
+        let .Some(at) = search_way_place(doc, index, i, !highway) else {
+            continue
+        }
+        if line {
+            // Streets join only streets; a river only ways that are not streets, and so on.
+            let class = if highway {
+                "h"
+            } else if value_of(doc.ways[i].tags, "waterway").is_some() {
+                "w"
+            } else if value_of(doc.ways[i].tags, "railway").is_some() {
+                "r"
+            } else {
+                "o"
+            }
+            let rank = if highway { search_STREET } else { search_OTHER }
+            for n in names {
+                let joined = std.text.join(n.words, " ")
+                if !highway {
+                    joined = "$class $joined"
+                }
+                let group = group_count
+                if highway && groups.get_view_str(joined) is .Some(g) {
+                    group = g.to_owned()
+                } else if !highway && others.get_view_str(joined) is .Some(g) {
+                    group = g.to_owned()
+                } else {
+                    if highway { groups.insert(joined, group) } else { others.insert(joined, group) }
+                    group_count += 1
+                }
+                have.insert(search_member(i, n.words), 1)
+                let what = b.label(search_what(doc.ways[i].tags))
+                lines.push(search_Line {
+                    name: n.text.clone(), words: n.words.clone(), group, way: i, rank: if n.is_ref { search_REF } else { rank },
+                    spellings: n.spellings, what, other: search_german(n.text, n.words),
+                })
+            }
+            search_element(mut b, mut houses, doc.ways[i].tags, [], at, .Way, doc.ways[i].id)
+        } else {
+            search_element(mut b, mut houses, doc.ways[i].tags, names, at, .Way, doc.ways[i].id)
+        }
+    }
+    for i in 0..doc.relations.len() {
+        if doc.relations[i].deleted || index.relation(doc.relations[i].id) != Option.Some(i) {
+            continue
+        }
+        let names = search_names(doc.relations[i].tags)
+        if names.len() == 0 && value_of(doc.relations[i].tags, "addr:housenumber").is_none() {
+            continue
+        }
+        if search_relation_place(doc, index, i, mut spare) is .Some(at) {
+            // A river relation stands for its ways; the ways of a street stand for its relation.
+            let kind = value_of(doc.relations[i].tags, "type") ?? ""
+            let kept: Vec<search_Name> = []
+            for n in move names {
+                let drawn = false
+                if kind == "waterway" || kind == "associatedStreet" || kind == "street" {
+                    for m in doc.relations[i].members {
+                        if m.kind == .Way && index.way(m.id) is .Some(w) {
+                            let key = search_member(w, n.words)
+                            if have.get_view_str(key).is_some() {
+                                if kind == "waterway" {
+                                    rivers.insert(key, 1)
+                                } else {
+                                    drawn = true
+                                    break
+                                }
+                            }
+                        }
+                    }
+                }
+                if !drawn {
+                    kept.push(move n)
+                }
+            }
+            search_element(mut b, mut houses, doc.relations[i].tags, kept, at, .Relation, doc.relations[i].id)
+        }
+    }
+    search_lines(mut b, doc, index, lines, houses, groups, rivers)
+    let around = search_around(mut b, doc, index, mut spare)
+    search_finish(move b, move around)
+}
+
+/// The word ids that a query word stands for.
+priv struct search_Wanted {
+    /// Ascending ranges `from..to` that do not overlap.
+    ranges: Vec<(u32, u32)>
+    /// The ids that are the word itself, not only begun by it.
+    exact: Vec<u32>
+    /// Around the boundaries and towns that have one of the ids in their name: only an entry
+    /// in one of these boxes can have the word there.
+    boxes: Vec<Bounds>
+    /// Long and with a digit: alone it may find a street by its postcode.
+    code: bool
+}
+
+priv fn search_Wanted.has(w: search_Wanted, id: u32) -> bool {
+    // Nearly every word has one range.
+    if w.ranges.len() == 1 {
+        return id >= w.ranges[0].0 && id < w.ranges[0].1
+    }
+    let i = std.slice.partition_point(w.ranges) { r => r.1 <= id }
+    i < w.ranges.len() && w.ranges[i].0 <= id
+}
+
+/// Sorts the ranges and joins those that touch or overlap.
+priv fn search_merged(move ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.sort_by { (a: (u32, u32), b: (u32, u32)) -> Ordering => a.0.cmp(b.0) }
+    let out: Vec<(u32, u32)> = []
+    for r in ranges {
+        let n = out.len()
+        if n > 0 && r.0 <= out[n - 1].1 {
+            out[n - 1] = (out[n - 1].0, std.num.max(out[n - 1].1, r.1))
+        } else {
+            out.push(r)
+        }
+    }
+    out
+}
+
+/// Adds the word, and with `begun` every word that begins with it.
+priv fn NameIndex.want(index: NameIndex, word: str, begun: bool, mut ranges: Vec<(u32, u32)>, mut exact: Vec<u32>) {
+    let from = std.slice.partition_point(index.vocabulary) { v => v.cmp(word) == Ordering.Less }
+    let whole = from < index.vocabulary.len() && index.vocabulary[from] == word
+    if whole {
+        exact.push(from.to_u32())
+    }
+    let to = if begun {
+        std.slice.partition_point(index.vocabulary) { v => v.cmp(word) == Ordering.Less || v.starts_with(word) }
+    } else {
+        if whole { from + 1 } else { from }
+    }
+    if from < to {
+        ranges.push((from.to_u32(), to.to_u32()))
+    }
+}
+
+/// Whether `a[i..]` is `b[j..]`, or with `begun` the start of it.
+priv fn search_tail(a: Vec<u32>, i: u64, b: Vec<u32>, j: u64, begun: bool) -> bool {
+    let left = a.len() - i
+    if j > b.len() || b.len() - j < left || (!begun && b.len() - j != left) {
+        return false
+    }
+    for k in 0..left {
+        if a[i + k] != b[j + k] {
+            return false
+        }
+    }
+    true
+}
+
+/// Whether `q` is `w` with at most one letter wrong, missing, extra or swapped with its
+/// neighbour; with `begun`, whether it is so for the start of `w`.
+priv fn search_close(q: Vec<u32>, w: Vec<u32>, begun: bool) -> bool {
+    let i: u64 = 0
+    while i < q.len() && i < w.len() && q[i] == w[i] {
+        i += 1
+    }
+    if i == q.len() {
+        return begun || w.len() <= q.len() + 1
+    }
+    search_tail(q, i + 1, w, i + 1, begun) || search_tail(q, i, w, i + 1, begun) ||
+        search_tail(q, i + 1, w, i, begun) ||
+        (i + 1 < q.len() && i + 1 < w.len() && q[i] == w[i + 1] && q[i + 1] == w[i] &&
+            search_tail(q, i + 2, w, i + 2, begun))
+}
+
+/// Adds the words one mistake away from `word`, which must have four letters or more and not
+/// be a number. It looks at every word of the index.
+priv fn NameIndex.guess(index: NameIndex, word: str, begun: bool, mut ranges: Vec<(u32, u32)>, mut exact: Vec<u32>) {
+    let q: Vec<u32> = []
+    let letters = false
+    for c in word.chars() {
+        let n: u32 = c
+        q.push(n)
+        letters = letters || n < 48 || n > 57
+    }
+    if q.len() < 4 || !letters {
+        return
+    }
+    let w: Vec<u32> = []
+    for id in 0..index.vocabulary.len() {
+        // A letter takes 1 to 4 bytes.
+        let bytes = index.vocabulary[id].len()
+        if bytes + 1 < q.len() || (!begun && bytes > 4 * (q.len() + 1)) {
+            continue
+        }
+        w.clear()
+        for c in index.vocabulary[id].chars() {
+            let n: u32 = c
+            w.push(n)
+            if w.len() > q.len() + 1 {
+                break
+            }
+        }
+        if search_close(q, w, begun) {
+            ranges.push((id.to_u32(), id.to_u32() + 1))
+            if search_close(q, w, false) {
+                exact.push(id.to_u32())
+            }
+        }
+    }
+}
+
+/// What the words of a question stand for. With `guess`, mistakes are allowed for. Nothing if
+/// a word stands for nothing.
+priv fn NameIndex.wanted(index: NameIndex, text: str, guess: bool) -> Option<Vec<search_Wanted>> {
+    let words = search_words(text)
+    // As many words, as umlauts do not split them.
+    let german = search_spelled(text, true)
+    let out: Vec<search_Wanted> = []
+    for i in 0..words.len() {
+        let last = i + 1 == words.len()
+        let ranges: Vec<(u32, u32)> = []
+        let exact: Vec<u32> = []
+        index.want(words[i], last, mut ranges, mut exact)
+        if german[i] != words[i] {
+            index.want(german[i], last, mut ranges, mut exact)
+        }
+        for v in search_variants(words[i]) {
+            index.want(v, false, mut ranges, mut exact)
+        }
+        if guess && words.len() <= search_MAX_GUESSED {
+            index.guess(words[i], last, mut ranges, mut exact)
+        }
+        if ranges.len() == 0 {
+            return .None
+        }
+        let digit = false
+        let w: [u8] = words[i]
+        for k in 0..w.len {
+            digit = digit || (w[k] >= '0' && w[k] <= '9')
+        }
+        let wanted = search_Wanted { ranges: search_merged(move ranges), exact: move exact, boxes: [], code: digit && w.len >= 4 }
+        wanted.boxes = index.around.boxes(wanted)
+        out.push(move wanted)
+    }
+    .Some(out)
+}
+
+/// Whether one of the ids is wanted, and whether one is the word itself.
+priv fn search_any(w: search_Wanted, ids: Vec<u32>) -> (bool, bool) {
+    let found = false
+    for id in ids {
+        if w.has(id) {
+            found = true
+            if w.exact.contains(id) {
+                return (true, true)
+            }
+        }
+    }
+    (found, false)
+}
+
+/// The boxes around the boundaries and towns whose names have the word.
+priv fn search_Around.boxes(around: search_Around, w: search_Wanted) -> Vec<Bounds> {
+    let out: Vec<Bounds> = []
+    for r in around.regions {
+        if search_any(w, r.words).0 {
+            out.push(r.box)
+        }
+    }
+    // More than `search_TOWN_METRES` either way, up to 78 degrees north and south.
+    let up = 0.05
+    for t in around.towns {
+        if search_any(w, t.words).0 {
+            let across = up / std.f64.max(std.f64.cos(t.at.lat * std.f64.PI / 180.0), 0.2)
+            out.push(Bounds {
+                min_lat: t.at.lat - up, min_lon: t.at.lon - across,
+                max_lat: t.at.lat + up, max_lon: t.at.lon + across,
+            })
+        }
+    }
+    out
+}
+
+priv fn search_boxed(boxes: Vec<Bounds>, p: LatLon) -> bool {
+    for b in boxes {
+        let east = if b.min_lon <= b.max_lon {
+            p.lon >= b.min_lon && p.lon <= b.max_lon
+        } else {
+            p.lon >= b.min_lon || p.lon <= b.max_lon
+        }
+        if east && p.lat >= b.min_lat && p.lat <= b.max_lat {
+            return true
+        }
+    }
+    false
+}
+
+/// Places come first, then streets, addresses and the rest.
+priv fn search_category(rank: u8) -> u8 {
+    std.num.max(rank, search_PLACE)
+}
+
+/// Whether `a` and `b` look the same to a person: the same words close together.
+priv fn NameIndex.same(index: NameIndex, a: u64, b: u64) -> bool {
+    if index.entries[a].kind == index.entries[b].kind && index.entries[a].id == index.entries[b].id {
+        return true
+    }
+    // A river is often mapped as a line and again as the water it covers.
+    let water = index.water(a) && index.water(b)
+    let category = search_category(index.entries[a].rank)
+    if !water && category != search_category(index.entries[b].rank) {
+        return false
+    }
+    let count = if category == search_ADDRESS { index.entries[a].count } else { index.entries[a].named }
+    if count != (if category == search_ADDRESS { index.entries[b].count } else { index.entries[b].named }) {
+        return false
+    }
+    for k in 0..count {
+        if index.words[index.entries[a].from + k] != index.words[index.entries[b].from + k] {
+            return false
+        }
+    }
+    let near = if water { 20000.0 } else { if category == search_PLACE { 3000.0 } else { 200.0 } }
+    apart(index.entries[a].at, index.entries[b].at) <= near
+}
+
+priv fn NameIndex.water(index: NameIndex, entry: u64) -> bool {
+    match index.labels[index.entries[entry].what.to_u64()].clone() {
+        "natural=water" | "waterway=river" | "waterway=stream" | "waterway=canal" | "waterway=riverbank" => true,
+        _ => false,
+    }
+}
+
+/// How well an entry fits, lower is better: the whole name, then whole words, then the last
+/// word only begun, and in each first those that have every word themselves.
+/// Nothing if a word is missing. A word that the entry does not have may be in the name of a
+/// boundary or town around it.
+priv fn NameIndex.quality(index: NameIndex, entry: u64, wanted: Vec<search_Wanted>) -> Option<u64> {
+    let from = index.entries[entry].from
+    let must = false
+    let begun = false
+    let elsewhere: Vec<u64> = []
+    for i in 0..wanted.len() {
+        let found = false
+        let exact = false
+        let in_name = false
+        for k in 0..index.entries[entry].count {
+            let w = index.words[from + k]
+            if wanted[i].has(w) {
+                found = true
+                let same = wanted[i].exact.contains(w)
+                if k < index.entries[entry].must || (same && wanted[i].code && index.entries[entry].rank == search_STREET) {
+                    must = true
+                }
+                // A whole city word does not make up for a name word only begun.
+                if k < index.entries[entry].named {
+                    exact = (in_name && exact) || same
+                    in_name = true
+                } else if !in_name {
+                    exact = exact || same
+                }
+            }
+        }
+        if !found {
+            if !search_boxed(wanted[i].boxes, index.entries[entry].at) {
+                return .None
+            }
+            elsewhere.push(i)
+        } else if !exact {
+            begun = true
+        }
+    }
+    if !must {
+        return .None
+    }
+    if elsewhere.len() > 0 {
+        let (inside, town) = index.around.at(index.entries[entry].at)
+        for i in elsewhere {
+            let found = false
+            let exact = false
+            for r in inside {
+                let hit = search_any(wanted[i], index.around.regions[r].words)
+                found = found || hit.0
+                exact = exact || hit.1
+            }
+            if town is .Some(t) {
+                let hit = search_any(wanted[i], index.around.towns[t].words)
+                found = found || hit.0
+                exact = exact || hit.1
+            }
+            if !found {
+                return .None
+            }
+            begun = begun || !exact
+        }
+    }
+    // Twice the class, one more if the surroundings had to help.
+    let around: u64 = if elsewhere.len() > 0 { 1 } else { 0 }
+    if begun {
+        return .Some(4 + around)
+    }
+    for k in 0..index.entries[entry].named {
+        let w = index.words[from + k]
+        let covered = false
+        for q in wanted {
+            covered = covered || q.has(w)
+        }
+        if !covered {
+            return .Some(2 + around)
+        }
+    }
+    .Some(around)
+}
+
+/// The fitting entries, each as its quality above its number, which carries the order among
+/// equals.
+priv fn NameIndex.keys(index: NameIndex, wanted: Vec<search_Wanted>) -> Vec<u64> {
+    // A word that no boundary can stand for is in every result, so its entries are enough.
+    // Without such a word, those of every word are looked at.
+    let driver: Option<u64> = .None
+    let smallest = std.u64.MAX
+    for i in 0..wanted.len() {
+        if wanted[i].boxes.len() > 0 {
+            continue
+        }
+        let size: u64 = 0
+        for r in wanted[i].ranges {
+            size += index.starts[r.1.to_u64()] - index.starts[r.0.to_u64()]
+        }
+        if size < smallest {
+            smallest = size
+            driver = .Some(i)
+        }
+    }
+    let keys: Vec<u64> = []
+    for i in 0..wanted.len() {
+        if driver is .Some(d) && d != i {
+            continue
+        }
+        for r in wanted[i].ranges {
+            for p in index.starts[r.0.to_u64()]..index.starts[r.1.to_u64()] {
+                let entry = index.postings[p].to_u64()
+                if index.quality(entry, wanted) is .Some(q) {
+                    keys.push((q << 32) | entry)
+                }
+            }
+        }
+    }
+    std.slice.sort_u64(mut keys.items.slice_mut(0, keys.len()))
+    keys
+}
+
+/// The town of an entry, as `NameMatch.town` says.
+priv fn NameIndex.town(index: NameIndex, entry: u64) -> str {
+    // What is wider than a town is in none.
+    match index.labels[index.entries[entry].what.to_u64()].clone() {
+        "place=continent" | "place=country" | "place=state" | "place=county" => return "",
+        _ => {},
+    }
+    let (inside, near) = index.around.at(index.entries[entry].at)
+    let city = index.labels[index.entries[entry].city.to_u64()].clone()
+    let district = ""
+    let wider = ""
+    for r in inside {
+        if index.around.regions[r].level >= 9 {
+            if district == "" {
+                district = index.around.regions[r].name.clone()
+            }
+        } else if wider == "" {
+            wider = index.around.regions[r].name.clone()
+        }
+    }
+    if city == "" {
+        city = wider.clone()
+    }
+    if city == "" && district == "" && near is .Some(t) {
+        city = index.around.towns[t].name.clone()
+    }
+    if district == "" || district == city {
+        return city
+    }
+    if city == "" {
+        return district
+    }
+    "$district, $city"
+}
+
+/// The names and addresses that hold every word of `text`, best first, at most `limit` and
+/// never more than 1000. Upper and lower case do not matter, nor do accents on Latin letters up
+/// to U+017F, ș and ț (ß is ss, æ is ae, ø is o); accents on other letters count unless they are
+/// written as combining characters. `ä`, `ö` and `ü` are also found as `ae`, `oe` and `ue`, if
+/// written so for all of one name or address. Common short forms stand for their words and the
+/// other way round (`str.`, `St`, `Av`, `Bd`, `Rd`, `Pl` and a few more). The last word may be
+/// only the start of a word. Words are runs of letters and digits, so `d'Arlon` is `d` and
+/// `Arlon`. Only if nothing fits, each word of four letters or more, numbers apart, may have
+/// one letter wrong, missing, extra or swapped with its neighbour.
+/// A question of more than 8 words is not guessed at.
+///
+/// An address is found when one of the words is in its house number; its city and postcode
+/// narrow the search. A city or postcode also narrows a street, and so does the name of an
+/// administrative boundary (below country level) around a result, or without one that of the
+/// nearest town. A boundary of level 5 or 6 that is called like a smaller one, as a canton
+/// after its town, does not count. A town alone finds the town, not what is in it; a postcode of four characters
+/// or more with a digit alone finds the streets whose houses have it.
+///
+/// Order: the whole name first, then whole words, then a begun word. Among equals: places by
+/// size, administrative boundaries, streets, addresses, other names, `ref` numbers; then
+/// shorter names, then the name more tags of the element agree on, then by its words. Results of the same words and sort close
+/// together (200 m, places 3 km) are given once. A `text` over 1020 bytes or without a letter
+/// or digit finds nothing.
+pub fn NameIndex.find(index: NameIndex, text: str, limit: u64) -> Vec<NameMatch> {
+    let out: Vec<NameMatch> = []
+    if text.len() > search_MAX_BYTES || limit == 0 {
+        return out
+    }
+    let keys: Vec<u64> = []
+    if index.wanted(text, false) is .Some(wanted) && wanted.len() > 0 {
+        keys = index.keys(wanted)
+    }
+    // Mistakes are allowed for only if nothing fits without.
+    if keys.len() == 0 && index.wanted(text, true) is .Some(wanted) && wanted.len() > 0 {
+        keys = index.keys(wanted)
+    }
+    let taken: Vec<u64> = []
+    let before = std.u64.MAX
+    for key in keys {
+        if taken.len() >= std.num.min(limit, search_MAX_LIMIT) {
+            break
+        }
+        if key == before {
+            continue
+        }
+        before = key
+        let entry = key & 0xFFFF_FFFF
+        let seen = for t in taken {
+            if index.same(t, entry) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !seen {
+            taken.push(entry)
+        }
+    }
+    for e in taken {
+        out.push(NameMatch {
+            kind: index.entries[e].kind, id: index.entries[e].id, name: index.entries[e].name.clone(),
+            at: index.entries[e].at, town: index.town(e),
+            what: index.labels[index.entries[e].what.to_u64()].clone(),
+        })
+    }
+    out
+}

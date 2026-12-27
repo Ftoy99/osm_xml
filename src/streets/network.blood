@@ -71,6 +71,8 @@ pub struct Network {
     pub ignored_restrictions: u64
     /// The other direction of the same piece.
     priv twin: Vec<Option<u64>>
+    /// What directions need to know of each edge.
+    priv marks: Vec<EdgeMark>
     /// Nodes that can be reached and left but not passed: bollards, closed gates.
     priv blocked: Vec<bool>
     /// Edges leaving node `n` are `out[first[n]..first[n + 1]]`.
@@ -83,6 +85,52 @@ pub struct Network {
     priv tree: NetTree
     /// The highest speed of an edge, m/s.
     priv top_speed: f64
+}
+
+/// What only directions read of an edge.
+@derive(Copy)
+priv struct EdgeMark {
+    /// Part of a `junction=roundabout` or `junction=circular` way.
+    round: bool
+    /// For cars, a `highway=service` or `track`: no rival of a street, no exit to count.
+    minor: bool
+    /// A `highway=*_link`.
+    link: bool
+    /// Has a `name` of its own, so the edge's name is not its `ref`.
+    named: bool
+    /// A road that is not a link arrives where the edge starts, other than from where it goes.
+    joined: bool
+    /// Hashes of the first two values of `ref`, 0 for none.
+    ref_a: u32
+    ref_b: u32
+}
+
+priv fn net_mark(way: Way, mode: NetworkMode) -> EdgeMark {
+    let junction = value_of(way.tags, "junction") ?? ""
+    let highway = value_of(way.tags, "highway") ?? ""
+    let hashes: [u32; 2] = [0, 0]
+    let n: u64 = 0
+    for part in std.text.split(value_of(way.tags, "ref") ?? "", ";") {
+        let text = part.trim()
+        if !text.is_empty() && n < 2 {
+            // Never 0, and too small to overflow.
+            let h: u64 = 1
+            for i in 0..text.len() {
+                h = (h * 1000003 + text.byte(i).to_u64()) % 4294967291
+            }
+            hashes[n] = std.num.max(h, 1).to_u32()
+            n += 1
+        }
+    }
+    EdgeMark {
+        round: junction == "roundabout" || junction == "circular",
+        minor: mode == .Car && (highway == "service" || highway == "track"),
+        link: highway.ends_with("_link"),
+        named: value_of(way.tags, "name").is_some(),
+        joined: false,
+        ref_a: hashes[0],
+        ref_b: hashes[1],
+    }
 }
 
 /// What a search reads of an edge.
@@ -317,22 +365,26 @@ priv struct Draft {
     twin: Vec<Option<u64>>
     /// The edge runs along the refs of its way.
     along: Vec<bool>
+    marks: Vec<EdgeMark>
 }
 
-priv fn Draft.add(mut d: Draft, way: Way, from: u64, to: u64, move points: Vec<LatLon>, travel: Travel) {
+priv fn Draft.add(mut d: Draft, way: Way, from: u64, to: u64, move points: Vec<LatLon>, travel: Travel, mode: NetworkMode) {
     let length = length_metres(points)
     let name = value_of(way.tags, "name") ?? (value_of(way.tags, "ref") ?? "")
     let first = d.edges.len()
     let both = travel.forward > 0.0 && travel.backward > 0.0
+    let mark = net_mark(way, mode)
     if travel.forward > 0.0 {
         d.edges.push(NetworkEdge { from, to, metres: length, seconds: length / travel.forward, way: way.id, name: name.clone(), points: points.clone() })
         d.along.push(true)
+        d.marks.push(mark)
         d.twin.push(if both { Option.Some(first + 1) } else { .None })
     }
     if travel.backward > 0.0 {
         points.reverse()
         d.edges.push(NetworkEdge { from: to, to: from, metres: length, seconds: length / travel.backward, way: way.id, name, points })
         d.along.push(false)
+        d.marks.push(mark)
         d.twin.push(if both { Option.Some(first) } else { .None })
     }
 }
@@ -408,7 +460,7 @@ pub fn Document.network(doc: Document, options: NetworkOptions) -> Network {
         nodes.push(NetworkNode { id: n.id, place: LatLon { lat: n.lat, lon: n.lon } })
         blocked.push(net_barrier(n.tags, options))
     }
-    let draft = Draft { edges: [], twin: [], along: [] }
+    let draft = Draft { edges: [], twin: [], along: [], marks: [] }
     for u in used {
         for run in u.runs {
             let from: u64 = 0
@@ -418,7 +470,7 @@ pub fn Document.network(doc: Document, options: NetworkOptions) -> Network {
                 points.push(LatLon { lat: doc.nodes[i].lat, lon: doc.nodes[i].lon })
                 if position[i] != std.u64.MAX {
                     if k > 0 {
-                        Draft.add(mut draft, doc.ways[u.way], from, position[i], std.mem.take(mut points), u.travel)
+                        Draft.add(mut draft, doc.ways[u.way], from, position[i], std.mem.take(mut points), u.travel, options.mode)
                         points.push(LatLon { lat: doc.nodes[i].lat, lon: doc.nodes[i].lon })
                     }
                     from = position[i]
@@ -427,19 +479,31 @@ pub fn Document.network(doc: Document, options: NetworkOptions) -> Network {
         }
     }
     let rules = net_rules(doc, index, relations.found, draft, nodes)
-    let Draft { edges, twin, .. } = move draft
+    let Draft { edges, twin, marks, .. } = move draft
     let ignored = relations.unread + rules.unapplied
-    net_finish(move nodes, move edges, move twin, move blocked, move rules, missing, ignored)
+    net_finish(move nodes, move edges, move twin, move marks, move blocked, move rules, missing, ignored)
 }
 
 /// Indexes the edges for searching.
-priv fn net_finish(move nodes: Vec<NetworkNode>, move edges: Vec<NetworkEdge>, move twin: Vec<Option<u64>>, move blocked: Vec<bool>, move rules: Rules, missing_nodes: u64, ignored_restrictions: u64) -> Network {
+priv fn net_finish(move nodes: Vec<NetworkNode>, move edges: Vec<NetworkEdge>, move twin: Vec<Option<u64>>, move marks: Vec<EdgeMark>, move blocked: Vec<bool>, move rules: Rules, missing_nodes: u64, ignored_restrictions: u64) -> Network {
     let first: Vec<u64> = Vec.filled(nodes.len() + 1, 0)
     for e in edges {
         first[e.from + 1] += 1
     }
     for n in 0..nodes.len() {
         first[n + 1] += first[n]
+    }
+    // Roads that are no link, per node they arrive at.
+    let arriving: Vec<u64> = Vec.filled(nodes.len(), 0)
+    for i in 0..edges.len() {
+        if !marks[i].link {
+            arriving[edges[i].to] += 1
+        }
+    }
+    for i in 0..edges.len() {
+        // The other direction of the same piece does not join it.
+        let own: u64 = if twin[i] is .Some(t) && !marks[t].link { 1 } else { 0 }
+        marks[i].joined = arriving[edges[i].from] > own
     }
     let next = first.clone()
     let out: Vec<Arc> = Vec.filled(edges.len(), Arc { edge: 0, to: 0, length: 0.0, time: 0.0 })
@@ -457,7 +521,7 @@ priv fn net_finish(move nodes: Vec<NetworkNode>, move edges: Vec<NetworkEdge>, m
     for node in nodes {
         space.push(net_point3(node.place))
     }
-    Network { nodes, edges, missing_nodes, ignored_restrictions, twin, blocked, first, out, space, rules, tree, top_speed }
+    Network { nodes, edges, missing_nodes, ignored_restrictions, twin, marks, blocked, first, out, space, rules, tree, top_speed }
 }
 
 /// The largest set of nodes that can all reach each other, ignoring turn restrictions, as a
@@ -547,12 +611,14 @@ pub fn Network.largest_part(net: Network) -> Network {
         }
     }
     let twin: Vec<Option<u64>> = []
+    let marks: Vec<EdgeMark> = []
     for i in 0..net.edges.len() {
         if kept[i] != std.u64.MAX {
             let other: Option<u64> = if net.twin[i] is .Some(t) && kept[t] != std.u64.MAX { .Some(kept[t]) } else { .None }
             twin.push(other)
+            marks.push(net.marks[i])
         }
     }
     let rules = net_keep(net.rules, kept, edges.len())
-    net_finish(move nodes, move edges, move twin, move blocked, move rules, net.missing_nodes, net.ignored_restrictions)
+    net_finish(move nodes, move edges, move twin, move marks, move blocked, move rules, net.missing_nodes, net.ignored_restrictions)
 }

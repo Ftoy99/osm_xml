@@ -1,0 +1,422 @@
+namespace osm_xml
+
+/// A network of `ways` (id, refs, tags) over `nodes` (id, metres east, metres north).
+fn step_map(nodes: Vec<(i64, f64, f64)>, ways: Vec<(i64, Vec<i64>, str)>) -> Network {
+    let doc = Document {}
+    for n in nodes {
+        // `map_node` counts hundredths of a degree, 1111.95 m at the equator.
+        map_node(mut doc, n.0, n.1 / 1111.95, n.2 / 1111.95, "")
+    }
+    for w in ways {
+        map_way(mut doc, w.0, w.1, w.2)
+    }
+    doc.network(.{})
+}
+
+/// The route through these OpenStreetMap node ids, neighbours joined by an edge.
+fn step_route(net: Network, ids: Vec<i64>) -> Route {
+    let edges: Vec<u64> = []
+    for i in 1..ids.len() {
+        for e in 0..net.edges.len() {
+            if net.nodes[net.edges[e].from].id == ids[i - 1] && net.nodes[net.edges[e].to].id == ids[i] {
+                edges.push(e)
+                break
+            }
+        }
+    }
+    assert edges.len() + 1 == ids.len()
+    net_along(net, net.node_of(ids[0]) ?? 0, edges)
+}
+
+/// The maneuvers and names, after checking that the steps add up to the route.
+fn step_told(net: Network, route: Route) -> Vec<(Maneuver, str)> {
+    let .Some(steps) = net.directions(route) else {
+        return []
+    }
+    let metres = 0.0
+    let seconds = 0.0
+    let out: Vec<(Maneuver, str)> = []
+    for s in steps {
+        assert s.metres >= 0.0 && s.seconds >= 0.0
+        metres += s.metres
+        seconds += s.seconds
+        out.push((s.maneuver, s.name.clone()))
+    }
+    assert std.f64.abs(metres - route.metres) < 1.0e-6 && std.f64.abs(seconds - route.seconds) < 1.0e-6
+    out
+}
+
+/// The maneuver at node 1, coming from 100 m south, towards `to`, with other arms `others`;
+/// all of one name. `Depart` where nothing is said.
+fn step_at(to: (f64, f64), others: Vec<(f64, f64)>) -> Maneuver {
+    let nodes: Vec<(i64, f64, f64)> = [(1, 0.0, 0.0), (2, 0.0, -100.0), (3, to.0, to.1)]
+    let ways: Vec<(i64, Vec<i64>, str)> = [(12, [2, 1], "highway=residential name=A"), (13, [1, 3], "highway=residential name=A")]
+    let id: i64 = 4
+    for other in others {
+        nodes.push((id, other.0, other.1))
+        ways.push((10 + id, [1, id], "highway=residential name=A"))
+        id += 1
+    }
+    let net = step_map(nodes, ways)
+    // Without other arms node 1 is where the two ways meet and no more.
+    let told = step_told(net, step_route(net, [2, 1, 3]))
+    if told.len() == 3 { told[1].0 } else { Maneuver.Depart }
+}
+
+test "each angle has its turn" {
+    // (east, north) of the way out, seen coming northwards.
+    let cases: [(f64, f64, Maneuver); 8] = [
+        (-58.0, 82.0, .SlightLeft), (-100.0, 0.0, .Left), (-58.0, -82.0, .SharpLeft),
+        (58.0, 82.0, .SlightRight), (100.0, 0.0, .Right), (58.0, -82.0, .SharpRight),
+        (5.0, -100.0, .UTurn), (-42.0, 91.0, .SlightLeft),
+    ]
+    for c in cases {
+        // With an arm straight ahead there is something to mistake.
+        assert step_at((c.0, c.1), [(0.0, 100.0)]) == c.2
+    }
+    assert step_at((-100.0, 0.0), []) == .Depart
+}
+
+test "straight on needs no word, a fork does" {
+    // A crossroads, and a side road that leaves at an angle.
+    assert step_at((0.0, 100.0), [(100.0, 0.0), (-100.0, 0.0)]) == .Depart
+    assert step_at((0.0, 100.0), [(70.0, 70.0)]) == .Depart
+    // Two arms of the same name, nearly as straight as each other.
+    assert step_at((-17.0, 98.0), [(17.0, 98.0)]) == .SlightLeft
+    assert step_at((17.0, 98.0), [(-17.0, 98.0)]) == .SlightRight
+    assert step_at((0.0, 100.0), [(34.0, 94.0)]) == .SlightLeft
+    // A gentle curve with a side road off at a right angle says nothing.
+    assert step_at((-50.0, 87.0), [(100.0, 0.0)]) == .Depart
+    // A hairpin: the road one came by is no choice, and a road off to the side no rival.
+    assert step_at((64.0, -77.0), [(-50.0, -87.0)]) == .Depart
+    // Sharply back to one side or the other: 150 degrees left and 170 right are close.
+    assert step_at((-50.0, -87.0), [(17.0, -98.0)]) == .SharpLeft
+    // Keeping the name round a corner, where the other road goes straight on or the other way.
+    assert step_at((-100.0, 0.0), [(100.0, 0.0)]) == .Left
+}
+
+test "names, unnamed streets and the shape near the junction" {
+    // Way 12 comes from the south, its last 3 m bent to the east; way 13 leaves westwards
+    // after a first 3 m northwards. Both shapes would mislead at their very ends.
+    let net = step_map(
+        [(1, 0.0, 0.0), (2, -3.0, -100.0), (3, -100.0, 3.0), (4, 0.0, 100.0), (20, -3.0, 0.0), (30, 0.0, 3.0), (5, 0.0, 200.0), (6, 0.0, 300.0)],
+        [
+            (12, [2, 20, 1], "highway=residential name=A"),
+            (13, [1, 30, 3], "highway=residential"),
+            (14, [1, 4], "highway=residential name=A"),
+            (15, [4, 5], "highway=residential ref=B7"),
+            (16, [5, 6], "highway=residential ref=B7"),
+        ],
+    )
+    let route = step_route(net, [2, 1, 3])
+    assert step_told(net, route) == [(.Depart, "A"), (.Left, ""), (.Arrive, "")]
+    // A new name is told even without a junction; the same name on the next way is not.
+    let on = step_route(net, [2, 1, 4, 5, 6])
+    assert step_told(net, on) == [(.Depart, "A"), (.Straight, "B7"), (.Arrive, "B7")]
+    let .Some(s) = net.directions(on) else {
+        assert false
+        return
+    }
+    assert s[1].place == net.nodes[net.node_of(4) ?? 0].place
+    assert std.f64.abs(s[1].metres - 200.0) < 0.1 && s[2].place == on.points[on.points.len() - 1]
+}
+
+/// A roundabout through nodes 1 to 4 (south, east, north, west), driven that way round, with
+/// an arm at each: 11, 12, 13 (one-way in) and 14.
+fn step_ring() -> Network {
+    step_map(
+        [(1, 0.0, -30.0), (2, 30.0, 0.0), (3, 0.0, 30.0), (4, -30.0, 0.0), (11, 0.0, -130.0), (12, 130.0, 0.0), (13, 0.0, 130.0), (14, -130.0, 0.0)],
+        [
+            (50, [1, 2, 3], "highway=residential junction=roundabout name=Ring"),
+            (51, [3, 4, 1], "highway=residential junction=roundabout name=Ring"),
+            (61, [11, 1], "highway=residential name=South"),
+            (62, [2, 12], "highway=residential name=East"),
+            (63, [13, 3], "highway=residential name=North oneway=yes"),
+            (64, [4, 14], "highway=residential name=West"),
+        ],
+    )
+}
+
+test "roundabout exits are counted without the streets that only lead in" {
+    let net = step_ring()
+    let west = step_route(net, [11, 1, 2, 3, 4, 14])
+    assert step_told(net, west) == [(.Depart, "South"), (.Roundabout { exit: .Some(2) }, "West"), (.Arrive, "West")]
+    assert step_told(net, step_route(net, [11, 1, 2, 12]))[1] == (.Roundabout { exit: .Some(1) }, "East")
+    // All the way round and out where we came in.
+    assert step_told(net, step_route(net, [11, 1, 2, 3, 4, 1, 11]))[1] == (.Roundabout { exit: .Some(3) }, "South")
+    // Ending and starting on it.
+    assert step_told(net, step_route(net, [11, 1, 2])) == [(.Depart, "South"), (.Roundabout { exit: .None }, "Ring"), (.Arrive, "Ring")]
+    assert step_told(net, step_route(net, [2, 3, 4, 14])) == [(.Depart, "Ring"), (.Roundabout { exit: .Some(1) }, "West"), (.Arrive, "West")]
+    // The roundabout is still one in a part of the network.
+    let part = net.largest_part()
+    assert step_told(part, step_route(part, [2, 3, 4, 1, 2, 12]))[1] == (.Roundabout { exit: .Some(3) }, "East")
+}
+
+/// The place so many metres east and north of 0, 0.
+fn step_place(east: f64, north: f64) -> LatLon {
+    LatLon { lat: north / 111195.0, lon: east / 111195.0 }
+}
+
+test "routes between coordinates are travelled in part" {
+    let net = step_map(
+        [(1, 0.0, 0.0), (2, -100.0, 0.0), (3, 100.0, 0.0), (4, 0.0, 100.0)],
+        [(12, [2, 1], "highway=residential name=W"), (13, [1, 3], "highway=residential name=E"), (14, [1, 4], "highway=primary name=N")],
+    )
+    let .Some(route) = net.route_between(step_place(-60.0, 1.0), step_place(1.0, 70.0), .Time) else {
+        assert false
+        return
+    }
+    assert step_told(net, route) == [(.Depart, "W"), (.Left, "N"), (.Arrive, "N")]
+    let .Some(steps) = net.directions(route) else {
+        assert false
+        return
+    }
+    assert std.f64.abs(steps[0].metres - 60.0) < 0.1 && std.f64.abs(steps[1].metres - 70.0) < 0.1
+    // 30 km/h on W, 65 on the primary road.
+    let slow = steps[0].metres / steps[0].seconds
+    assert slow < steps[1].metres / steps[1].seconds
+    assert std.f64.abs(slow - net.edges[route.edges[0]].metres / net.edges[route.edges[0]].seconds) < 1.0e-6
+    // Within one edge.
+    let .Some(short) = net.route_between(step_place(-60.0, 0.0), step_place(-20.0, 0.0), .Time) else {
+        assert false
+        return
+    }
+    assert step_told(net, short) == [(.Depart, "W"), (.Arrive, "W")]
+    // Half a metre of E at either end is not worth a turn.
+    let both: [(f64, f64, f64, f64); 2] = [(0.5, 0.0, 0.0, 70.0), (0.0, 70.0, 0.5, 0.0)]
+    for ends in both {
+        let .Some(r) = net.route_between(step_place(ends.0, ends.1), step_place(ends.2, ends.3), .Time) else {
+            assert false
+            return
+        }
+        let told = step_told(net, r)
+        assert told.len() == 2 && told[0].1 == "N" && told[1].1 == "N"
+    }
+}
+
+test "turning back, and routes that do not fit" {
+    let net = step_ring()
+    let there = step_route(net, [12, 2])
+    let back = step_route(net, [2, 12])
+    let both = net_along(net, net.node_of(12) ?? 0, [there.edges[0], back.edges[0]])
+    assert step_told(net, step_route(net, [11, 1])) == [(.Depart, "South"), (.Arrive, "South")]
+    // Node 2 is on the roundabout, so go over the dead end at 12 instead.
+    let again = net_along(net, net.node_of(2) ?? 0, [back.edges[0], there.edges[0]])
+    assert step_told(net, again) == [(.Depart, "East"), (.UTurn, "East"), (.Arrive, "East")]
+    assert both.edges.len() == 2
+    let .Some(none) = net.route(0, 0, .Length) else {
+        assert false
+        return
+    }
+    assert none.edges.is_empty()
+    assert step_told(net, none) == [(.Depart, ""), (.Arrive, "")]
+    let bad = there.clone()
+    bad.edges = [net.edges.len()]
+    assert net.directions(bad).is_none()
+    bad.edges = [there.edges[0], there.edges[0]]
+    assert net.directions(bad).is_none()
+    bad.points = []
+    bad.edges = []
+    assert net.directions(bad).is_none()
+    // Numbers that are not those of the edges must not trap.
+    let odd = step_route(net, [11, 1, 2, 12])
+    odd.metres = -1.0
+    odd.seconds = std.f64.NAN
+    odd.points = [odd.points[0]]
+    assert net.directions(odd).is_some()
+}
+
+/// Checks that each step is as long as the shape up to the next one. Gives the number of steps.
+fn step_lengths(net: Network, route: Route) -> u64 {
+    let _ = step_told(net, route)
+    let steps = net.directions(route) ?? []
+    let at: u64 = 0
+    for i in 1..steps.len() {
+        let piece: Vec<LatLon> = [route.points[at]]
+        while at + 1 < route.points.len() && (i + 1 == steps.len() || net_straight(route.points[at], steps[i].place) > 0.01) {
+            at += 1
+            piece.push(route.points[at])
+        }
+        // A sliver at an end goes with its neighbour.
+        assert std.f64.abs(length_metres(piece) - steps[i - 1].metres) < 1.0
+    }
+    steps.len()
+}
+
+test "each step is as long as the shape between it and the next" (seed: u64) {
+    let net = map_random(seed, 6).network(.{})
+    let rng = std.rand.seeded(seed)
+    let checked: u64 = 0
+    for _ in 0..100 {
+        let from: LatLon = LatLon { lat: rng.unit() * 0.05, lon: rng.unit() * 0.05 }
+        let to: LatLon = LatLon { lat: rng.unit() * 0.05, lon: rng.unit() * 0.05 }
+        let .Some(route) = net.route_between(from, to, .Length) else {
+            continue
+        }
+        checked += step_lengths(net, route)
+    }
+    assert checked > 100
+}
+
+test "trips from and to the very corners have steps of the right length" (seed: u64) {
+    let net = map_random(seed, 5).network(.{})
+    let rng = std.rand.seeded(seed)
+    let checked: u64 = 0
+    for _ in 0..150 {
+        let from = net.nodes[rng.range_u64(0, net.nodes.len())].place
+        let to = net.nodes[rng.range_u64(0, net.nodes.len())].place
+        let .Some(route) = net.route_between(from, to, .Time) else {
+            continue
+        }
+        checked += step_lengths(net, route)
+    }
+    assert checked > 100
+}
+
+test "between two arms is straight on, whatever order they come in" {
+    assert step_at((0.0, 100.0), [(-30.0, 95.0), (30.0, 95.0)]) == .Straight
+    assert step_at((0.0, 100.0), [(30.0, 95.0), (-30.0, 95.0)]) == .Straight
+    // Outermost of three: keep that way.
+    assert step_at((-30.0, 95.0), [(0.0, 100.0), (30.0, 95.0)]) == .SlightLeft
+    assert step_at((30.0, 95.0), [(0.0, 100.0), (-30.0, 95.0)]) == .SlightRight
+}
+
+/// The maneuver at node 1, coming from 100 m south on street A, onto street `name` 175
+/// degrees round.
+fn step_back(name: str) -> (Maneuver, str) {
+    let net = step_map(
+        [(1, 0.0, 0.0), (2, 0.0, -100.0), (3, -9.0, -100.0)],
+        [(12, [2, 1], "highway=residential name=A"), (13, [1, 3], "highway=residential name=$name")],
+    )
+    let told = step_told(net, step_route(net, [2, 1, 3]))
+    if told.len() == 3 { (told[1].0, told[1].1.clone()) } else { (Maneuver.Depart, "") }
+}
+
+test "sharply back onto another street is no U-turn" {
+    assert step_back("A") == (.UTurn, "A")
+    assert step_back("B") == (.SharpLeft, "B")
+}
+
+/// A dual carriageway: eastwards along y = 0 through node 2, westwards `wide` metres north
+/// through node 5, joined by a link with a node half way.
+fn step_dual(wide: f64, name: str) -> Vec<(Maneuver, str)> {
+    let net = step_map(
+        [(1, -100.0, 0.0), (2, 0.0, 0.0), (3, 100.0, 0.0), (4, 100.0, wide), (5, 0.0, wide), (6, -100.0, wide), (7, 0.0, wide / 2.0), (8, 50.0, wide / 2.0)],
+        [
+            (12, [1, 2], "highway=primary oneway=yes name=A"),
+            (23, [2, 3], "highway=primary oneway=yes name=A"),
+            (45, [4, 5], "highway=primary oneway=yes name=$name"),
+            (56, [5, 6], "highway=primary oneway=yes name=$name"),
+            (27, [2, 7], "highway=primary"),
+            (75, [7, 5], "highway=primary"),
+            (78, [7, 8], "highway=residential"),
+        ],
+    )
+    step_told(net, step_route(net, [1, 2, 7, 5, 6]))
+}
+
+test "a U-turn across a median is one step" {
+    assert step_dual(20.0, "A") == [(.Depart, "A"), (.UTurn, "A"), (.Arrive, "A")]
+    // Another street, or too far apart, stays two turns.
+    assert step_dual(20.0, "B") == [(.Depart, "A"), (.Left, ""), (.Left, "B"), (.Arrive, "B")]
+    // Too far apart: the second corner is the only way on, so only the first is told.
+    assert step_dual(60.0, "A") == [(.Depart, "A"), (.Left, ""), (.Arrive, "A")]
+}
+
+test "a circular junction counts exits as a roundabout does" {
+    let net = step_map(
+        [(1, 0.0, -30.0), (2, 30.0, 0.0), (3, 0.0, 30.0), (11, 0.0, -130.0), (12, 130.0, 0.0), (13, 0.0, 130.0)],
+        [
+            (50, [1, 2, 3], "highway=residential junction=circular oneway=yes"),
+            (51, [3, 1], "highway=residential junction=circular oneway=yes"),
+            (61, [11, 1], "highway=residential name=South"),
+            (62, [2, 12], "highway=residential name=East"),
+            (63, [3, 13], "highway=residential name=North"),
+        ],
+    )
+    assert step_told(net, step_route(net, [11, 1, 2, 3, 13]))[1] == (.Roundabout { exit: .Some(2) }, "North")
+}
+
+/// Coming east on `a`, on by `b` turned `north` metres in 100, with `arms` (east, north, tags)
+/// at the junction.
+fn step_junction(a: str, b: str, north: f64, arms: Vec<(f64, f64, str)>) -> Vec<(Maneuver, str)> {
+    let nodes: Vec<(i64, f64, f64)> = [(1, 0.0, 0.0), (2, -100.0, 0.0), (3, 100.0, north)]
+    let ways: Vec<(i64, Vec<i64>, str)> = [(12, [2, 1], a.clone()), (13, [1, 3], b.clone())]
+    let id: i64 = 4
+    for arm in arms {
+        nodes.push((id, arm.0, arm.1))
+        ways.push((10 + id, [1, id], arm.2.clone()))
+        id += 1
+    }
+    let net = step_map(nodes, ways)
+    let told = step_told(net, step_route(net, [2, 1, 3]))
+    told.view_of()[1..told.len() - 1].to_vec()
+}
+
+test "a new name with the same ref is none, nor is a stretch without a name" {
+    assert step_junction("highway=primary name=A ref=N7", "highway=primary ref=N7", 0.0, []) == []
+    assert step_junction("highway=primary ref=N7;E1", "highway=primary name=B ref=E1", 0.0, []) == []
+    // Two names are two names, whatever the number.
+    assert step_junction("highway=primary name=A ref=N7", "highway=primary name=B ref=N7", 0.0, []) == [(.Straight, "B")]
+    assert step_junction("highway=primary name=A ref=N7", "highway=primary name=B ref=N8", 0.0, []) == [(.Straight, "B")]
+    assert step_junction("highway=primary name=A", "highway=primary", 0.0, []) == []
+    let net = step_map(
+        [(1, 0.0, 0.0), (2, 100.0, 0.0), (3, 200.0, 0.0), (4, 300.0, 0.0)],
+        [(12, [1, 2], "highway=residential name=A"), (23, [2, 3], "highway=residential"), (34, [3, 4], "highway=residential name=A")],
+    )
+    assert step_told(net, step_route(net, [1, 2, 3, 4])) == [(.Depart, "A"), (.Arrive, "A")]
+}
+
+test "a track or a link beside the street is no rival" {
+    let road = "highway=secondary name=A"
+    // The street bends 58 degrees; a track goes straight on, or a residential street.
+    assert step_junction(road, road, 160.0, [(100.0, 0.0, "highway=track")]) == []
+    assert step_junction(road, road, 160.0, [(100.0, 0.0, "highway=residential")]) == [(.Left, "A")]
+    assert step_junction(road, road, 0.0, [(95.0, 30.0, "highway=secondary_link name=A")]) == []
+    assert step_junction(road, road, 0.0, [(95.0, 30.0, "highway=secondary name=A")]) == [(.SlightRight, "A")]
+    // Leaving the road by a ramp is told, named or not.
+    assert step_junction("highway=motorway ref=A4", "highway=motorway_link", 30.0, [(100.0, 0.0, "highway=motorway ref=A4")]) == [(.SlightLeft, "")]
+    // On a track, a track is a rival.
+    let track = "highway=track"
+    assert step_junction(track, track, 160.0, [(100.0, 0.0, track.clone())]) == [(.Left, "")]
+}
+
+test "at the end of a road either side is told" {
+    let road = "highway=residential name=A"
+    // Turning 75 degrees left, the other arm goes 90 degrees right.
+    assert step_junction(road, road, 373.0, [(0.0, -100.0, road.clone())]) == [(.Left, "A")]
+    // Turning 58 degrees left, the other arm 100 degrees right.
+    assert step_junction(road, road, 160.0, [(-17.0, -98.0, road.clone())]) == [(.Left, "A")]
+}
+
+test "a service road is no exit of a roundabout unless it is the one taken" {
+    let net = step_map(
+        [(1, 0.0, -30.0), (2, 30.0, 0.0), (3, 0.0, 30.0), (11, 0.0, -130.0), (12, 130.0, 0.0), (13, 0.0, 130.0)],
+        [
+            (50, [1, 2, 3], "highway=residential junction=roundabout"),
+            (51, [3, 1], "highway=residential junction=roundabout"),
+            (61, [11, 1], "highway=residential name=South"),
+            (62, [2, 12], "highway=service name=Yard"),
+            (63, [3, 13], "highway=residential name=North"),
+        ],
+    )
+    assert step_told(net, step_route(net, [11, 1, 2, 3, 13]))[1] == (.Roundabout { exit: .Some(1) }, "North")
+    assert step_told(net, step_route(net, [11, 1, 2, 12]))[1] == (.Roundabout { exit: .Some(1) }, "Yard")
+}
+
+test "a ramp that joins a road is a merge" {
+    let nodes: Vec<(i64, f64, f64)> = [(1, 0.0, 0.0), (2, -100.0, 0.0), (3, 100.0, 0.0), (4, -100.0, -30.0)]
+    let net = step_map(nodes, [(21, [2, 1], "highway=motorway ref=A1"), (13, [1, 3], "highway=motorway ref=A1"), (41, [4, 1], "highway=motorway_link oneway=yes")])
+    assert step_told(net, step_route(net, [4, 1, 3])) == [(.Depart, ""), (.Merge, "A1"), (.Arrive, "A1")]
+    // Staying on the road is nothing to tell.
+    assert step_told(net, step_route(net, [2, 1, 3])) == [(.Depart, "A1"), (.Arrive, "A1")]
+    // A ramp that only turns into the road joins nothing.
+    let alone = step_map(nodes, [(13, [1, 3], "highway=motorway ref=A1"), (41, [4, 1], "highway=motorway_link oneway=yes")])
+    assert step_told(alone, step_route(alone, [4, 1, 3]))[1].0 != .Merge
+    // Nor one that ends at a right angle to the road.
+    let square = step_map([(1, 0.0, 0.0), (2, -100.0, 0.0), (3, 100.0, 0.0), (5, 0.0, -100.0)], [(21, [2, 1], "highway=primary name=B"), (13, [1, 3], "highway=primary name=B"), (51, [5, 1], "highway=primary_link oneway=yes")])
+    assert step_told(square, step_route(square, [5, 1, 3])) == [(.Depart, ""), (.Right, "B"), (.Arrive, "B")]
+    // Nor does the other direction of the same two-way street.
+    let both = step_map(nodes, [(13, [1, 3], "highway=primary name=B"), (41, [4, 1], "highway=primary_link")])
+    assert step_told(both, step_route(both, [4, 1, 3]))[1].0 != .Merge
+}
