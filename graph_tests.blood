@@ -26,6 +26,11 @@ test "figures of a crossroads" {
     let s = cross_map().network(.{}).stats()
     assert s.streets == 4 && s.dead_ends == 4 && s.streets_per_node == 1.6
     assert std.f64.abs(s.street_length - s.length / 4.0) < 1.0e-9 && std.f64.abs(s.circuity - 1.0) < 1.0e-9
+    // A node where two ways meet end to end is no dead end.
+    let two = map_one("highway=residential")
+    map_node(mut two, 3, 2.0, 0.0, "")
+    map_way(mut two, 11, [2, 3], "highway=residential")
+    assert two.network(.{}).stats().dead_ends == 2
     let none = Document {}.network(.{}).stats()
     assert none.circuity == 0.0 && none.streets_per_node == 0.0 && none.street_length == 0.0
 }
