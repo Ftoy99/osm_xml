@@ -321,7 +321,7 @@ priv fn json_bounds(v: std.json.Cursor) -> Option<Bounds> fails { Error } {
 ///
 /// An answer with a `remark` fails with `.Document`, the remark in `what`: Overpass says so when
 /// a query ran out of time or memory, and what it sent until then is not the whole answer. Only
-/// a remark that starts with `runtime remark:` is passed over.
+/// a remark that starts with `runtime remark:` and does not speak of an error is passed over.
 ///
 /// Unknown keys, user names, and entries that are no node, way or relation are passed over. So
 /// are `center`, `geometry` and the `bounds` of one element (`out center`, `out geom`): no nodes
@@ -381,7 +381,8 @@ pub fn parse_json(text: str, options: Options) -> Document fails { Error } {
                 .Ok(words) => words,
                 .Err(_) => "a remark that is not text",
             }
-            if !said.starts_with("runtime remark:") {
+            // Overpass joins all its messages into one, with nothing between them.
+            if !said.starts_with("runtime remark:") || said.contains("error") {
                 remark = .Some(said)
             }
         }

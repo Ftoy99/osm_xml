@@ -70,6 +70,7 @@ test "a cut off answer is not taken for a whole one" {
     assert json_fault("{\"remark\":\"something new\",\"elements\":[]}", Options {}) == "Document 0"
     assert json_fault("{\"remark\":5,\"elements\":[]}", Options {}) == "Document 0"
     assert json_fault("{\"remark\":\"runtime remark: fine\",\"elements\":[]}", Options {}) == "read"
+    assert json_fault("{\"remark\":\"runtime remark: fineruntime error: Query timed out\",\"elements\":[]}", Options {}) == "Document 0"
 }
 
 test "damaged input" {
