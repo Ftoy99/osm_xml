@@ -1,0 +1,224 @@
+/// Every main job on the made-up town. `blood bench benchmark` runs them all.
+///
+/// What stands before `while b.step()` is preparation and is not timed. No job here may
+/// fail; the test in `town_tests.blood` checks the ones that can.
+namespace bench
+
+/// A place in the town that follows from `i`.
+priv fn spot(i: i64) -> osm_xml.LatLon {
+    osm_xml.LatLon { lat: 50.0 + 0.052 * jitter(i), lon: 6.0 + 0.08 * jitter(i + 5000) }
+}
+
+priv fn cars() -> osm_xml.Network {
+    town().network(osm_xml.NetworkOptions { mode: .Car })
+}
+
+fn bench_read_pbf(mut b: std.perf.Bencher) -> u64 {
+    let bytes = osm_xml.write_pbf(town()) catch { osm_xml.Error => [] }
+    let n: u64 = 0
+    while b.step() {
+        n += (osm_xml.parse_pbf(bytes, .{}) catch { osm_xml.Error => osm_xml.Document {} }).nodes.len()
+    }
+    n
+}
+
+fn bench_write_pbf(mut b: std.perf.Bencher) -> u64 {
+    let doc = town()
+    let n: u64 = 0
+    while b.step() {
+        n += (osm_xml.write_pbf(doc) catch { osm_xml.Error => [] }).len()
+    }
+    n
+}
+
+fn bench_read_xml(mut b: std.perf.Bencher) -> u64 {
+    let bytes = osm_xml.write(town()) catch { osm_xml.Error => "failed" }
+    let n: u64 = 0
+    while b.step() {
+        n += (osm_xml.parse(bytes, .{}) catch { osm_xml.Error => osm_xml.Document {} }).nodes.len()
+    }
+    n
+}
+
+fn bench_write_xml(mut b: std.perf.Bencher) -> u64 {
+    let doc = town()
+    let n: u64 = 0
+    while b.step() {
+        n += (osm_xml.write(doc) catch { osm_xml.Error => "failed" }).len()
+    }
+    n
+}
+
+fn bench_read_json(mut b: std.perf.Bencher) -> u64 {
+    let bytes = osm_xml.write_json(town()) catch { osm_xml.Error => "failed" }
+    let n: u64 = 0
+    while b.step() {
+        n += (osm_xml.parse_json(bytes, .{}) catch { osm_xml.Error => osm_xml.Document {} }).nodes.len()
+    }
+    n
+}
+
+fn bench_write_json(mut b: std.perf.Bencher) -> u64 {
+    let doc = town()
+    let n: u64 = 0
+    while b.step() {
+        n += (osm_xml.write_json(doc) catch { osm_xml.Error => "failed" }).len()
+    }
+    n
+}
+
+fn bench_read_opl(mut b: std.perf.Bencher) -> u64 {
+    let bytes = osm_xml.write_opl(town()) catch { osm_xml.Error => "failed" }
+    let n: u64 = 0
+    while b.step() {
+        n += (osm_xml.parse_opl(bytes, .{}) catch { osm_xml.Error => osm_xml.Document {} }).nodes.len()
+    }
+    n
+}
+
+fn bench_write_opl(mut b: std.perf.Bencher) -> u64 {
+    let doc = town()
+    let n: u64 = 0
+    while b.step() {
+        n += (osm_xml.write_opl(doc) catch { osm_xml.Error => "failed" }).len()
+    }
+    n
+}
+
+fn bench_areas(mut b: std.perf.Bencher) -> u64 {
+    let doc = town()
+    let n: u64 = 0
+    while b.step() {
+        n += doc.areas().areas.len()
+    }
+    n
+}
+
+fn bench_area_index(mut b: std.perf.Bencher) -> u64 {
+    let areas = town().areas().areas
+    let n: u64 = 0
+    while b.step() {
+        n += osm_xml.AreaIndex.new(areas).at(spot(7)).len()
+    }
+    n
+}
+
+fn bench_roads(mut b: std.perf.Bencher) -> u64 {
+    let doc = town()
+    let n: u64 = 0
+    while b.step() {
+        n += match try doc.roads(.{}) {
+            .Ok(found) => found.roads.len(),
+            .Err(_) => 0,
+        }
+    }
+    n
+}
+
+fn bench_transit(mut b: std.perf.Bencher) -> u64 {
+    let doc = town()
+    let n: u64 = 0
+    while b.step() {
+        n += doc.transit().len()
+    }
+    n
+}
+
+fn bench_name_index(mut b: std.perf.Bencher) -> u64 {
+    let doc = town()
+    let n: u64 = 0
+    while b.step() {
+        n += osm_xml.NameIndex.new(doc).find("Street 7", 1).len()
+    }
+    n
+}
+
+/// One search as written and one with a typing mistake.
+fn bench_name_find(mut b: std.perf.Bencher) -> u64 {
+    let index = osm_xml.NameIndex.new(town())
+    let n: u64 = 0
+    while b.step() {
+        n += index.find("Avenue 1 12", 10).len() + index.find("plase 77", 10).len()
+    }
+    n
+}
+
+fn bench_filter(mut b: std.perf.Bencher) -> u64 {
+    let doc = town()
+    let n: u64 = 0
+    while b.step() {
+        n += doc.filter({ _, _, tags => osm_xml.value_of(tags, "building") is .Some(_) }, true).nodes.len()
+    }
+    n
+}
+
+fn bench_cut(mut b: std.perf.Bencher) -> u64 {
+    let doc = town()
+    let n: u64 = 0
+    while b.step() {
+        n += doc.cut(osm_xml.Bounds { min_lat: 50.01, min_lon: 6.02, max_lat: 50.03, max_lon: 6.05 }, true).nodes.len()
+    }
+    n
+}
+
+fn bench_network(mut b: std.perf.Bencher) -> u64 {
+    let doc = town()
+    let n: u64 = 0
+    while b.step() {
+        n += doc.network(osm_xml.NetworkOptions { mode: .Car }).edges.len()
+    }
+    n
+}
+
+/// 20 routes across the town.
+fn bench_routes(mut b: std.perf.Bencher) -> u64 {
+    let net = cars()
+    let n: u64 = 0
+    while b.step() {
+        for i in 0..20i64 {
+            if net.route_between(spot(i), spot(i + 50), .Time) is .Some(r) {
+                n += r.edges.len()
+            }
+        }
+    }
+    n
+}
+
+/// All 100 ways between 10 places.
+fn bench_table(mut b: std.perf.Bencher) -> u64 {
+    let net = cars()
+    let ends: Vec<u64> = []
+    for i in 0..10u64 {
+        ends.push(i * 7919 % net.nodes.len())
+    }
+    let n: u64 = 0
+    while b.step() {
+        n += net.table(ends, ends, .Time).len()
+    }
+    n
+}
+
+fn bench_directions(mut b: std.perf.Bencher) -> u64 {
+    let net = cars()
+    let route = net.route_between(spot(1), spot(51), .Time)
+    let n: u64 = 0
+    while b.step() {
+        if route is .Some(r) && net.directions(r) is .Some(steps) {
+            n += steps.len()
+        }
+    }
+    n
+}
+
+fn bench_match_track(mut b: std.perf.Bencher) -> u64 {
+    let net = cars()
+    let track: Vec<osm_xml.LatLon> = []
+    if net.route_between(spot(1), spot(51), .Time) is .Some(r) {
+        track = r.points
+    }
+    let n: u64 = 0
+    while b.step() {
+        n += net.match_track(track, .{}).parts.len()
+    }
+    n
+}

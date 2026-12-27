@@ -1,0 +1,15 @@
+namespace bench
+
+test "the town has something for every benchmark" {
+    let doc = town()
+    let found = doc.areas()
+    assert found.problems.len() == 0
+    assert found.areas.len() == 59 * 59 * 8
+    assert doc.roads(.{})?.roads.len() == 2 * 60 * 10
+    assert doc.transit().len() == 6
+    assert cars().route_between(spot(1), spot(51), .Time) is .Some(_)
+    assert osm_xml.parse_pbf(osm_xml.write_pbf(doc)?, .{})? == doc
+    assert osm_xml.parse(osm_xml.write(doc)?, .{})? == doc
+    assert osm_xml.parse_json(osm_xml.write_json(doc)?, .{})? == doc
+    assert osm_xml.parse_opl(osm_xml.write_opl(doc)?, .{})? == doc
+}
