@@ -1,0 +1,356 @@
+/// Public transport: lines, their routes, stops in order and the way they run.
+namespace osm_xml
+
+/// Where a route stops. `id` and `kind` name the stop position, or the platform where no stop
+/// position is mapped; a platform that follows its stop position is not listed again. `at` is
+/// nothing for a relation or an element not in the document. `area` is the `stop_area`
+/// relation it belongs to, 0 without one.
+@derive(Eq, Show)
+pub struct TransitStop {
+    pub kind: MemberKind
+    pub id: i64
+    pub name: str
+    pub at: Option<LatLon>
+    pub platform: bool
+    pub area: i64
+}
+
+/// One direction or variant of a line. `shape` holds the joined ways: one piece if the route
+/// has no gap. `missing` are member ways not in the document, as at the edge of an extract.
+/// `ref_` is the `ref` tag.
+@derive(Eq, Show)
+pub struct TransitRoute {
+    pub id: i64
+    pub ref_: str
+    pub name: str
+    pub kind: str
+    pub operator: str
+    pub colour: str
+    pub stops: Vec<TransitStop>
+    pub shape: Vec<Vec<LatLon>>
+    pub missing: Vec<i64>
+}
+
+/// The routes of one `route_master`, or a route that has none: then `id` is 0.
+@derive(Eq, Show)
+pub struct TransitLine {
+    pub id: i64
+    pub ref_: str
+    pub name: str
+    pub kind: str
+    pub operator: str
+    pub colour: str
+    pub routes: Vec<TransitRoute>
+}
+
+priv fn public_kind(v: str) -> bool {
+    match v.clone() {
+        "bus" | "trolleybus" | "tram" | "train" | "subway" | "light_rail" | "monorail" | "ferry" |
+        "coach" | "share_taxi" | "funicular" | "aerialway" => true,
+        _ => false,
+    }
+}
+
+priv fn tag(tags: Vec<Tag>, key: str) -> str {
+    value_of(tags, key) ?? ""
+}
+
+/// TransitStop or platform by the role, in the old scheme (`forward:stop`, `backward_stop`) and the
+/// new one (`stop_entry_only`); nothing for a role of a way that is driven.
+priv fn stop_role(role: str) -> Option<bool> {
+    if role.contains("platform") {
+        .Some(true)
+    } else if role.contains("stop") {
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+priv fn kind_number(k: MemberKind) -> u64 {
+    match k {
+        .Node => 0,
+        .Way => 1,
+        .Relation => 2,
+        .Other => 3,
+    }
+}
+
+/// The stop_area of each member of one, sorted for search.
+priv fn stop_areas(doc: Document, index: Index) -> Vec<(u64, i64, u64)> {
+    let out: Vec<(u64, i64, u64)> = []
+    for i in 0..doc.relations.len() {
+        if doc.relations[i].deleted || tag(doc.relations[i].tags, "public_transport") != "stop_area" ||
+            index.relation(doc.relations[i].id) != Option.Some(i) {
+            continue
+        }
+        for m in doc.relations[i].members {
+            out.push((kind_number(m.kind), m.id, i))
+        }
+    }
+    out.sort_by { (a: (u64, i64, u64), b: (u64, i64, u64)) -> Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
+    out
+}
+
+priv fn area_of(areas: Vec<(u64, i64, u64)>, kind: u64, id: i64) -> Option<u64> {
+    let low: u64 = 0
+    let high = areas.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if areas[middle].0 < kind || (areas[middle].0 == kind && areas[middle].1 < id) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low < areas.len() && areas[low].0 == kind && areas[low].1 == id { .Some(areas[low].2) } else { .None }
+}
+
+priv fn place_of(doc: Document, index: Index, id: i64) -> Option<LatLon> {
+    if index.node(id) is .Some(i) && !doc.nodes[i].deleted {
+        return .Some(LatLon { lat: doc.nodes[i].lat, lon: doc.nodes[i].lon })
+    }
+    .None
+}
+
+priv fn stop_of(doc: Document, index: Index, areas: Vec<(u64, i64, u64)>, m: Member, platform: bool) -> TransitStop {
+    let name = ""
+    let at: Option<LatLon> = .None
+    if m.kind == .Node {
+        if index.node(m.id) is .Some(i) {
+            name = tag(doc.nodes[i].tags, "name")
+        }
+        at = place_of(doc, index, m.id)
+    } else if m.kind == .Way {
+        if index.way(m.id) is .Some(i) {
+            name = tag(doc.ways[i].tags, "name")
+            if doc.ways[i].refs.len() > 0 {
+                // The middle node: on the platform, whether it is a line or an outline.
+                at = place_of(doc, index, doc.ways[i].refs[doc.ways[i].refs.len() / 2])
+            }
+        }
+    } else if m.kind == .Relation {
+        if index.relation(m.id) is .Some(i) {
+            name = tag(doc.relations[i].tags, "name")
+        }
+    }
+    let area: i64 = 0
+    if area_of(areas, kind_number(m.kind), m.id) is .Some(a) {
+        area = doc.relations[a].id
+        if name == "" {
+            name = tag(doc.relations[a].tags, "name")
+        }
+    }
+    TransitStop { kind: m.kind, id: m.id, name, at, platform, area }
+}
+
+/// Adds the nodes of one more way to the last piece, turned as it fits, or begins a new one.
+/// `after` is the way that follows, to choose how to go round a roundabout.
+priv fn extend(mut pieces: Vec<Vec<i64>>, mut single: bool, refs: Vec<i64>, after: Vec<i64>) {
+    if refs.len() == 0 {
+        return
+    }
+    if pieces.len() > 0 {
+        let p = pieces.len() - 1
+        let n = pieces[p].len()
+        if n > 0 {
+            let end = pieces[p][n - 1]
+            let ring = refs.len() > 2 && refs[0] == refs[refs.len() - 1]
+            // The first way of a piece may still be turned round.
+            if single && !refs.contains(end) && refs.contains(pieces[p][0]) {
+                pieces[p].reverse()
+                end = pieces[p][n - 1]
+            } else if single && !ring && refs[0] != end && refs[refs.len() - 1] != end &&
+                (refs[0] == pieces[p][0] || refs[refs.len() - 1] == pieces[p][0]) {
+                pieces[p].reverse()
+                end = pieces[p][n - 1]
+            }
+            if ring && refs.contains(end) {
+                // Round the ring in its own direction, up to where the next way leaves it.
+                let count = refs.len() - 1
+                let from: u64 = 0
+                while refs[from] != end {
+                    from += 1
+                }
+                for k in 1..=count {
+                    let node = refs[(from + k) % count]
+                    pieces[p].push(node)
+                    if after.contains(node) {
+                        break
+                    }
+                }
+                single = false
+                return
+            }
+            if refs[0] == end {
+                for k in 1..refs.len() {
+                    pieces[p].push(refs[k])
+                }
+                single = false
+                return
+            }
+            if refs[refs.len() - 1] == end {
+                for k in 1..refs.len() {
+                    pieces[p].push(refs[refs.len() - 1 - k])
+                }
+                single = false
+                return
+            }
+        }
+    }
+    pieces.push(refs.clone())
+    single = true
+}
+
+/// Within 30 m of each other.
+priv fn near(a: Option<LatLon>, b: Option<LatLon>) -> bool {
+    if a is .Some(p) && b is .Some(q) {
+        return length_metres([p, q]) < 30.0
+    }
+    false
+}
+
+priv fn route_of(doc: Document, index: Index, areas: Vec<(u64, i64, u64)>, r: u64, mut spare: u64) -> TransitRoute {
+    let stops: Vec<TransitStop> = []
+    let ways: Vec<u64> = []
+    let missing: Vec<i64> = []
+    // A way not in the document breaks the line: these are the places in `ways` after one.
+    let breaks: Vec<u64> = []
+    for m in doc.relations[r].members {
+        if stop_role(m.role) is .Some(platform) {
+            let stop = stop_of(doc, index, areas, m, platform)
+            if stops.len() > 0 {
+                let last = stops.len() - 1
+                let same = (stop.area != 0 && stop.area == stops[last].area) ||
+                    (stop.name != "" && stop.name == stops[last].name) ||
+                    ((stop.name == "" || stops[last].name == "") && near(stop.at, stops[last].at))
+                // A stop position and its platform are one stop; keep the position.
+                if same && stop.platform != stops[last].platform {
+                    if stop.platform {
+                        if stops[last].name == "" {
+                            stops[last].name = stop.name.clone()
+                        }
+                    } else {
+                        if stop.name == "" {
+                            stop.name = stops[last].name.clone()
+                        }
+                        stops[last] = move stop
+                    }
+                    continue
+                }
+            }
+            stops.push(move stop)
+        } else if m.kind == .Way {
+            if index.way(m.id) is .Some(w) && !doc.ways[w].deleted {
+                ways.push(w)
+            } else {
+                missing.push(m.id)
+                breaks.push(ways.len())
+            }
+        }
+    }
+    let pieces: Vec<Vec<i64>> = []
+    let single = false
+    let none: Vec<i64> = []
+    let next_break: u64 = 0
+    for k in 0..ways.len() {
+        let w = ways[k]
+        let count = doc.ways[w].refs.len()
+        // Bounds the work when many routes name the same long way.
+        if count > spare {
+            spare = 0
+            break
+        }
+        spare -= count
+        while next_break < breaks.len() && breaks[next_break] <= k {
+            if breaks[next_break] == k {
+                pieces.push([])
+            }
+            next_break += 1
+        }
+        if k + 1 < ways.len() {
+            extend(mut pieces, mut single, doc.ways[w].refs, doc.ways[ways[k + 1]].refs)
+        } else {
+            extend(mut pieces, mut single, doc.ways[w].refs, none)
+        }
+    }
+    let shape: Vec<Vec<LatLon>> = []
+    for piece in pieces {
+        let line: Vec<LatLon> = []
+        for id in piece {
+            if place_of(doc, index, id) is .Some(p) {
+                line.push(p)
+            } else if line.len() > 0 {
+                shape.push(std.mem.take(mut line))
+            }
+        }
+        if line.len() > 0 {
+            shape.push(move line)
+        }
+    }
+    let t = doc.relations[r].tags.clone()
+    TransitRoute {
+        id: doc.relations[r].id, ref_: tag(t, "ref"), name: tag(t, "name"), kind: tag(t, "route"),
+        operator: tag(t, "operator"), colour: tag(t, "colour"), stops, shape, missing,
+    }
+}
+
+priv fn either(a: str, b: str) -> str {
+    if a != "" { a.clone() } else { b.clone() }
+}
+
+/// The public transport lines: first one for each `route_master`, then one for each route
+/// without, both in file order. A route is listed under the first master that names it. What
+/// a master does not tag is taken from its first route. Should routes name the same ways so
+/// often that they hold more than 32 times the node references of the document plus 100,000,
+/// the shapes beyond that are left out.
+pub fn Document.transit(doc: Document) -> Vec<TransitLine> {
+    let index = doc.index()
+    let areas = stop_areas(doc, index)
+    let refs: u64 = 0
+    for w in doc.ways {
+        refs += w.refs.len()
+    }
+    let spare: u64 = 32 * refs + 100_000
+    let taken = Vec.filled(doc.relations.len(), false)
+    let wanted = Vec.filled(doc.relations.len(), false)
+    for i in 0..doc.relations.len() {
+        wanted[i] = !doc.relations[i].deleted && tag(doc.relations[i].tags, "type") == "route" &&
+            public_kind(tag(doc.relations[i].tags, "route")) && index.relation(doc.relations[i].id) == Option.Some(i)
+    }
+    let out: Vec<TransitLine> = []
+    for i in 0..doc.relations.len() {
+        if doc.relations[i].deleted || tag(doc.relations[i].tags, "type") != "route_master" ||
+            !public_kind(tag(doc.relations[i].tags, "route_master")) {
+            continue
+        }
+        let routes: Vec<TransitRoute> = []
+        for m in doc.relations[i].members {
+            if m.kind == .Relation && index.relation(m.id) is .Some(r) && wanted[r] && !taken[r] {
+                taken[r] = true
+                routes.push(route_of(doc, index, areas, r, mut spare))
+            }
+        }
+        let t = doc.relations[i].tags.clone()
+        let first = if routes.len() > 0 { routes[0].clone() } else {
+            TransitRoute { id: 0, ref_: "", name: "", kind: "", operator: "", colour: "", stops: [], shape: [], missing: [] }
+        }
+        out.push(TransitLine {
+            id: doc.relations[i].id, ref_: either(tag(t, "ref"), first.ref_), name: either(tag(t, "name"), first.name),
+            kind: tag(t, "route_master"), operator: either(tag(t, "operator"), first.operator),
+            colour: either(tag(t, "colour"), first.colour), routes,
+        })
+    }
+    for i in 0..doc.relations.len() {
+        if wanted[i] && !taken[i] {
+            let route = route_of(doc, index, areas, i, mut spare)
+            out.push(TransitLine {
+                id: 0, ref_: route.ref_.clone(), name: route.name.clone(), kind: route.kind.clone(),
+                operator: route.operator.clone(), colour: route.colour.clone(), routes: [route],
+            })
+        }
+    }
+    out
+}

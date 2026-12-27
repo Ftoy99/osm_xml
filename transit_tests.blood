@@ -1,0 +1,90 @@
+namespace osm_xml
+
+priv fn way_member(id: i64) -> Member {
+    Member { role: "", kind: .Way, id }
+}
+
+priv fn node_member(id: i64, role: str) -> Member {
+    Member { role: role.clone(), kind: .Node, id }
+}
+
+/// Nodes 1 to 9 along the equator, ways given by node numbers from 100, and one bus route.
+priv fn bus_doc(ways: Vec<Vec<i64>>, move members: Vec<Member>) -> Document {
+    let doc = Document {}
+    for i in 1..10 {
+        doc.nodes.push(Node { id: i.cast_signed(), lat: 0.0, lon: i.to_f64() * 0.001 })
+    }
+    for i in 0..ways.len() {
+        doc.ways.push(Way { id: i.cast_signed() + 100, refs: ways[i].clone() })
+    }
+    doc.relations.push(Relation {
+        id: 1, members,
+        tags: [Tag { key: "type", value: "route" }, Tag { key: "route", value: "bus" }, Tag { key: "ref", value: "7" }],
+    })
+    doc
+}
+
+priv fn longitudes(line: Vec<LatLon>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for p in line {
+        out.push((p.lon * 1000.0 + 0.5).to_i64())
+    }
+    out
+}
+
+test "ways are joined whichever way they are drawn, and a gap makes two pieces" {
+    let doc = bus_doc([[2, 1], [2, 3], [4, 3], [6, 7]], [way_member(100), way_member(101), way_member(102), way_member(103)])
+    let r = doc.transit()[0].routes[0].clone()
+    assert r.shape.len() == 2 && r.missing.len() == 0
+    assert longitudes(r.shape[0]) == [1, 2, 3, 4] && longitudes(r.shape[1]) == [6, 7]
+    let cut = bus_doc([[1, 2], [3, 4]], [way_member(100), way_member(555), way_member(101)])
+    let c = cut.transit()[0].routes[0].clone()
+    assert c.shape.len() == 2 && c.missing == [555]
+}
+
+test "a roundabout is gone round in its own direction" {
+    let doc = bus_doc([[1, 2], [2, 3, 4, 5, 2], [6, 4]], [way_member(100), way_member(101), way_member(102)])
+    let r = doc.transit()[0].routes[0].clone()
+    assert r.shape.len() == 1 && longitudes(r.shape[0]) == [1, 2, 3, 4, 6]
+}
+
+test "stops of both schemes, stop areas and route masters" {
+    let doc = bus_doc([], [
+        node_member(1, "forward_stop"), node_member(3, "stop_entry_only"), node_member(4, "platform"),
+        node_member(5, "platform_exit_only"), node_member(77, "stop"),
+    ])
+    doc.nodes[0].tags.push(Tag { key: "name", value: "Quay" })
+    doc.relations.push(Relation {
+        id: 2, members: [node_member(3, "stop"), node_member(4, "platform")],
+        tags: [Tag { key: "public_transport", value: "stop_area" }, Tag { key: "name", value: "Mill" }],
+    })
+    doc.relations.push(Relation {
+        id: 3, members: [Member { role: "", kind: .Relation, id: 1 }, Member { role: "", kind: .Relation, id: 1 }],
+        tags: [Tag { key: "type", value: "route_master" }, Tag { key: "route_master", value: "bus" }, Tag { key: "colour", value: "#f00" }],
+    })
+    let lines = doc.transit()
+    assert lines.len() == 1 && lines[0].id == 3 && lines[0].ref_ == "7" && lines[0].colour == "#f00"
+    let stops = lines[0].routes[0].stops.clone()
+    assert stops.len() == 4
+    assert stops[0].id == 1 && stops[0].name == "Quay"
+    assert stops[1].id == 3 && stops[1].name == "Mill" && stops[1].area == 2
+    assert stops[2].id == 5 && stops[2].platform
+    assert stops[3].id == 77 && stops[3].at.is_none()
+}
+
+test "an unnamed platform beside its stop is the same stop" {
+    let doc = bus_doc([], [node_member(1, "stop"), node_member(2, "platform"), node_member(3, "stop"), node_member(8, "platform")])
+    doc.nodes[0].tags.push(Tag { key: "name", value: "Quay" })
+    doc.nodes[1].lon = 0.0011
+    let stops = doc.transit()[0].routes[0].stops.clone()
+    assert stops.len() == 3 && stops[0].id == 1 && stops[0].name == "Quay"
+}
+
+test "other routes and deleted ones are no lines" {
+    let doc = bus_doc([], [])
+    doc.relations[0].tags[1].value = "hiking"
+    assert doc.transit().len() == 0
+    doc.relations[0].tags[1].value = "tram"
+    doc.relations[0].deleted = true
+    assert doc.transit().len() == 0
+}

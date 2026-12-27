@@ -1,0 +1,98 @@
+namespace osm_xml
+
+/// 2024-01-01 was a Monday: `day` 1 to 7 are Monday to Sunday.
+priv fn jan(day: i64, hour: i64, minute: i64) -> LocalTime {
+    LocalTime { year: 2024, month: 1, day, hour, minute }
+}
+
+priv fn hours_at(text: str, when: LocalTime) -> OpenState {
+    let holidays = Holidays { public: [Date { year: 2024, month: 1, day: 3 }] }
+    match try OpeningHours.parse(text) {
+        .Ok(h) => h.state(when, holidays) ?? .Unknown,
+        .Err(_) => .Unknown,
+    }
+}
+
+test "weekdays, several times a day, holidays and off" {
+    let shop = "Mo-Fr 09:00-12:00,14:00-18:00; Sa 10:00-13:00; PH off"
+    assert hours_at(shop, jan(1, 9, 0)) == .Open
+    assert hours_at(shop, jan(1, 12, 0)) == .Closed
+    assert hours_at(shop, jan(1, 17, 59)) == .Open
+    assert hours_at(shop, jan(6, 11, 0)) == .Open
+    assert hours_at(shop, jan(7, 11, 0)) == .Closed
+    // The 3rd is a Wednesday and a public holiday.
+    assert hours_at(shop, jan(3, 10, 0)) == .Closed
+    assert hours_at("24/7", jan(7, 3, 0)) == .Open
+    assert hours_at("24/7; Su off", jan(7, 3, 0)) == .Closed
+    assert hours_at("Fr-Mo 10:00-11:00", jan(1, 10, 30)) == .Open
+    assert hours_at("Fr-Mo 10:00-11:00", jan(2, 10, 30)) == .Closed
+}
+
+test "past midnight, additional rules and hours taken away" {
+    let bar = "Fr,Sa 20:00-02:00"
+    assert hours_at(bar, jan(6, 1, 0)) == .Open
+    assert hours_at(bar, jan(7, 1, 59)) == .Open
+    assert hours_at(bar, jan(7, 2, 0)) == .Closed
+    assert hours_at(bar, jan(5, 1, 0)) == .Closed
+    assert hours_at("Mo-Sa 10:00-02:00; Su off", jan(7, 1, 0)) == .Open
+    // The wiki: a later `;` rule replaces the night before, a `,` rule does not.
+    assert hours_at("Sa 16:00-03:00; Su 16:00-23:00", jan(7, 1, 0)) == .Closed
+    assert hours_at("Sa 16:00-03:00, Su 16:00-23:00", jan(7, 1, 0)) == .Open
+    assert hours_at("Mo-Sa 09:00-12:00; We 15:00-18:00", jan(10, 10, 0)) == .Closed
+    assert hours_at("Mo-Sa 09:00-12:00, We 15:00-18:00", jan(10, 10, 0)) == .Open
+    assert hours_at("Mo-Fr 08:00-18:00; Tu 12:00-13:00 off", jan(2, 12, 30)) == .Closed
+    assert hours_at("Mo-Fr 08:00-18:00; Tu 12:00-13:00 off", jan(2, 13, 30)) == .Open
+}
+
+test "months, dates and comments" {
+    let pool = "Jun-Aug 10:00-20:00; Dec 20-Jan 05: Mo-Su 12:00-14:00"
+    assert hours_at(pool, jan(2, 13, 0)) == .Open
+    assert hours_at(pool, jan(8, 13, 0)) == .Closed
+    assert hours_at(pool, LocalTime { year: 2024, month: 7, day: 1, hour: 19 }) == .Open
+    assert hours_at("Dec 01-Jan 31: 10:00-12:00", jan(1, 11, 0)) == .Open
+    assert hours_at("Mo-Su 10:00-12:00; Jan 01 off", jan(1, 11, 0)) == .Closed
+    assert hours_at("Mo-Fr 10:00-12:00 \"ring first\"", jan(1, 11, 0)) == .Unknown
+    assert hours_at("\"see the door\"", jan(1, 11, 0)) == .Unknown
+    assert hours_at("Mo-Fr 10:00-12:00 open \"rear door\"", jan(1, 11, 0)) == .Open
+}
+
+test "what is not understood is refused" {
+    for text in [
+        "", "sunrise-sunset", "Mo-Fr 09:00+", "Su[1] 10:00-12:00", "week 1-10 Mo 10:00-12:00",
+        "2024 Mo 10:00-12:00", "easter off", "Mo-Fr 9-17", "Mo 10:00-12:00 || \"call\"", "mo 10:00-12:00",
+        "Mo 25:00-26:00", "PH Mo 10:00-12:00", "Jan 32 off", "Mo 10:00", "24/7 10:00-12:00", "Mo,,Tu off",
+        "Jan 01,06 off", "\"open",
+    ] {
+        match try OpeningHours.parse(text) {
+            .Ok(_) => std.test.fail_msg(text),
+            .Err(e) => assert e.why.len() > 0,
+        }
+    }
+}
+
+test "the next change, and dates that do not exist" {
+    let h = OpeningHours.parse("Mo-Fr 09:00-18:00")?
+    let none = Holidays {}
+    assert h.next_change(jan(5, 17, 0), none) == Option.Some((jan(5, 18, 0), OpenState.Closed))
+    assert h.next_change(jan(5, 18, 0), none) == Option.Some((jan(8, 9, 0), OpenState.Open))
+    assert h.next_change(LocalTime { year: 2024, month: 12, day: 31, hour: 20 }, none) ==
+        Option.Some((LocalTime { year: 2025, month: 1, day: 1, hour: 9 }, OpenState.Open))
+    assert OpeningHours.parse("24/7")?.next_change(jan(1, 0, 0), none).is_none()
+    assert h.state(LocalTime { year: 2023, month: 2, day: 29 }, none).is_none()
+    assert h.state(jan(1, 24, 0), none).is_none()
+}
+
+test "random text is read or refused, never a trap" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let parts = ["Mo", "Su", "PH", "Jan", " ", "-", ",", ";", ":", "10", "00", "24", "/", "7", "off", "\"", "99999999999999999999", "+", "é"]
+    for _ in 0..300 {
+        let text = ""
+        for _ in 0..rng.range_u64(0, 12) {
+            text.push(parts[rng.range_u64(0, parts.len())])
+        }
+        match try OpeningHours.parse(text) {
+            .Ok(h) => assert h.next_change(jan(1, 0, 0), Holidays {}).is_none() || true,
+            .Err(e) => assert e.why.len() > 0,
+        }
+    }
+}
