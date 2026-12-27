@@ -9,9 +9,13 @@ fn load(path: str) -> osm_xml.Document needs { std.sys.Fs } fails { std.sys.IoEr
     }
 }
 
+fn walking(doc: osm_xml.Document) -> osm_xml.Network {
+    doc.network(osm_xml.NetworkOptions { mode: .Foot }).largest_part()
+}
+
 /// 200 routes between nodes spread over the largest connected part.
 fn routes(doc: osm_xml.Document) -> str {
-    let net = doc.network(osm_xml.NetworkOptions { mode: .Foot }).largest_part()
+    let net = walking(doc)
     let n = net.nodes.len()
     let metres = 0.0
     for i in 0..200 {
@@ -22,17 +26,108 @@ fn routes(doc: osm_xml.Document) -> str {
     "$metres m"
 }
 
+/// All distances between 50 nodes.
+fn table(doc: osm_xml.Document) -> str {
+    let net = walking(doc)
+    let ends: Vec<u64> = []
+    for i in 0..50u64 {
+        ends.push((i * 7919) % net.nodes.len())
+    }
+    let metres = 0.0
+    for row in net.table(ends, ends, .Length) {
+        for cell in row {
+            metres += cell ?? 0.0
+        }
+    }
+    "$metres m"
+}
+
+/// The state and the next change of every value of `opening_hours` on a Wednesday morning.
+fn hours(doc: osm_xml.Document) -> str {
+    let when = osm_xml.LocalTime { year: 2025, month: 1, day: 8, hour: 10 }
+    let open: u64 = 0
+    let changes: u64 = 0
+    for node in doc.nodes {
+        if osm_xml.value_of(node.tags, "opening_hours") is .Some(text) {
+            match try osm_xml.OpeningHours.parse(text) {
+                .Ok(h) => {
+                    open += if h.state(when, .{}) == .Some(.Open) { 1 } else { 0 }
+                    changes += if h.next_change(when, .{}) is .Some(_) { 1 } else { 0 }
+                },
+                .Err(_) => {},
+            }
+        }
+    }
+    "$open open, $changes change"
+}
+
+/// The corners of one long walk, one in each line.
+fn track(doc: osm_xml.Document) -> str {
+    let net = walking(doc)
+    let out = ""
+    for p in walk(net) {
+        out.push("${p.lat} ${p.lon}\n")
+    }
+    out
+}
+
+fn walk(net: osm_xml.Network) -> Vec<osm_xml.LatLon> {
+    let n = net.nodes.len()
+    match net.route(n / 7, n - n / 5, .Length) {
+        .Some(way) => way.points,
+        .None => [],
+    }
+}
+
+fn matched(doc: osm_xml.Document) -> str {
+    let net = walking(doc)
+    let found = net.match_track(walk(net), .{})
+    "${found.parts.len()} parts"
+}
+
+fn search(doc: osm_xml.Document) -> str {
+    let index = osm_xml.NameIndex.new(doc)
+    let found: u64 = 0
+    for i in 0..250u64 {
+        for text in ["casino", "avenue de la costa 5", "bulevard albert", "plage"] {
+            found += index.find(text, 10).len()
+        }
+    }
+    "$found places"
+}
+
+fn json(doc: osm_xml.Document) -> str fails { osm_xml.Error } {
+    "${osm_xml.parse_json(osm_xml.write_json(doc)?, .{})?.nodes.len()} nodes"
+}
+
 pub fn main() needs { std.sys.Stdio, std.sys.Fs, std.sys.Env } fails { std.sys.IoError, std.Malformed, osm_xml.Error } {
     let args = std.os.args()
-    if args.len() != 2 {
-        std.sys.Stdio.write_out("usage: read|areas|network|routes FILE\n")?
+    if args.len() < 2 {
+        std.sys.Stdio.write_out("usage: JOB FILE [OUT], see compare.py for the jobs\n")?
         return
     }
     let doc = load(args[1])?
     let what = match args[0] {
+        "write" | "filter" => {
+            let kept = if args[0] == "write" {
+                doc
+            } else {
+                doc.filter({ _, _, tags => osm_xml.value_of(tags, "building") is .Some(_) }, true)
+            }
+            std.sys.Fs.write(args[2], osm_xml.write_pbf(kept)?)?
+            "${kept.nodes.len()} nodes, ${kept.ways.len()} ways, ${kept.relations.len()} relations"
+        },
         "areas" => "${doc.areas().areas.len()} areas",
         "network" => "${doc.network(osm_xml.NetworkOptions { mode: .Foot }).stats().nodes} junctions",
         "routes" => routes(doc),
+        "table" => table(doc),
+        "track" => track(doc),
+        "match" => matched(doc),
+        "hours" => hours(doc),
+        "roads" => "${doc.roads(.{})?.roads.len()} roads",
+        "search" => search(doc),
+        "transit" => "${doc.transit().len()} lines",
+        "json" => json(doc)?,
         _ => "${doc.nodes.len()} nodes, ${doc.ways.len()} ways, ${doc.relations.len()} relations",
     }
     std.sys.Stdio.write_out("$what\n")?

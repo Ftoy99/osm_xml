@@ -67,3 +67,36 @@ test "coordinates, closed ways, length and box" {
     assert doc.bounding_box() == .Some(Bounds { min_lat: 0.0, min_lon: 0.0, max_lat: 1.0, max_lon: 1.0 })
     assert Document {}.bounding_box() == .None
 }
+
+test "ids are found in lists of every length, in order or not, repeated or not" (seed: u64) {
+    let r = std.rand.seeded(seed)
+    for size in [0u64, 1, 2, 63, 64, 65, 127, 128, 129, 700] {
+        for spread in [3u64, 100, 5000] {
+            let list: Vec<i64> = []
+            for i in 0..size {
+                list.push(r.below(spread).to_i64() - 2)
+            }
+            if r.below(2) == 0 {
+                list.sort()
+            }
+            let ids = ids_of(list.clone())
+            for id in -3i64..60 {
+                let want: Vec<u64> = []
+                for i in 0..list.len() {
+                    if list[i] == id {
+                        want.push(i)
+                    }
+                }
+                let got: Vec<u64> = []
+                let (from, to) = ids_range(ids, id)
+                for k in from..to {
+                    got.push(ids_place(ids, k))
+                }
+                assert got == want
+                assert ids_find(ids, id) == (if want.len() == 0 { Option.None } else { Option.Some(want[0]) })
+            }
+        }
+    }
+    let ends = ids_of([std.i64.MIN, std.i64.MAX, std.i64.MAX])
+    assert ids_range(ends, std.i64.MAX) == (1, 3) && ids_range(ends, std.i64.MIN) == (0, 1)
+}

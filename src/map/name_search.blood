@@ -481,8 +481,7 @@ priv fn search_relation_place(doc: Document, index: Index, at: u64, mut spare: u
         }
     }
     if kind == "multipolygon" || kind == "boundary" {
-        if search_assemble(doc, index, at, mut spare) is .Some(polygons) {
-            let area = Area { kind: .Relation, id: 0, tags: [], polygons: polygons.clone() }
+        if area_from(doc, index, relation_job(doc, index, at, mut spare)) is .Ok(area) {
             return .Some(area.center())
         }
     }
@@ -749,8 +748,7 @@ priv fn search_around(mut b: search_Build, doc: Document, index: Index, mut spar
         if names.len() == 0 || names[0].is_ref {
             continue
         }
-        if search_assemble(doc, index, i, mut spare) is .Some(polygons) {
-            let area = Area { kind: .Relation, id: doc.relations[i].id, tags: [], polygons: polygons.clone() }
+        if area_from(doc, index, relation_job(doc, index, i, mut spare)) is .Ok(area) {
             let own = b.ids_for(names[0].words)
             regions.push(search_Region { name: names[0].text.clone(), level, words: b.names_of(names), own: move own, box: area.bounds() })
             areas.push(move area)
@@ -790,32 +788,6 @@ priv fn search_around(mut b: search_Build, doc: Document, index: Index, mut spar
 priv fn search_level(tags: Vec<Tag>) -> u64 {
     let level: Option<u64> = try std.num.parse_u64(value_of(tags, "admin_level") ?? "")
     level ?? 0
-}
-
-/// The polygons of an area relation; nothing if a way is missing or the rings do not close.
-priv fn search_assemble(doc: Document, index: Index, at: u64, mut spare: u64) -> Option<Vec<Polygon>> {
-    let ways: Vec<u64> = []
-    let inner: Vec<bool> = []
-    for m in doc.relations[at].members {
-        if m.kind != .Way || (m.role != "outer" && m.role != "inner" && m.role != "") {
-            continue
-        }
-        let .Some(w) = index.way(m.id) else {
-            return .None
-        }
-        if doc.ways[w].deleted {
-            return .None
-        }
-        ways.push(w)
-        inner.push(m.role == "inner")
-    }
-    if ways.len() == 0 {
-        return .None
-    }
-    match try assemble(doc, index, ways, inner, mut spare) {
-        .Ok(polygons) => if polygons.len() > 0 { .Some(polygons.clone()) } else { .None },
-        .Err(_) => .None,
-    }
 }
 
 /// The boundaries that hold `p`, smallest first, and if none does the nearest town.

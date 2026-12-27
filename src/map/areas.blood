@@ -91,63 +91,124 @@ pub fn tags_mean_area(tags: Vec<Tag>) -> bool {
 /// share an edge become one hole.
 pub fn Document.areas(doc: Document) -> Areas {
     let index = doc.index()
-    let out = Areas {}
-    let refs: u64 = 0
-    for w in doc.ways {
-        refs += w.refs.len()
+    let made: Vec<std.Result<Area, Problem>> = []
+    for job in area_jobs(doc, index) {
+        made.push(area_from(doc, index, job))
     }
+    areas_sorted(move made)
+}
+
+/// `areas` on as many cores as the caller provides, with the same result:
+/// `provide { std.tasks.PoolTasks } { doc.areas_parallel() }`.
+pub fn Document.areas_parallel(doc: Document) -> Areas needs { std.tasks.Tasks } {
+    let index = doc.index()
+    let jobs = area_jobs(doc, index)
+    areas_sorted(std.tasks.par_map_dynamic(jobs, 256, { job => area_from(doc, index, job) }))
+}
+
+/// Everything that should be an area.
+priv fn area_jobs(doc: Document, index: Index) -> Vec<AreaJob> {
     // Bounds the work when many relations name the same long way.
-    let spare: u64 = 32 * refs + 100_000
+    let spare: u64 = 100_000
+    for w in doc.ways {
+        spare += 32 * w.refs.len()
+    }
+    let jobs: Vec<AreaJob> = []
     for i in 0..doc.ways.len() {
-        if doc.ways[i].deleted || !doc.ways[i].is_closed() || !tags_mean_area(doc.ways[i].tags) ||
-            index.way(doc.ways[i].id) != Option.Some(i) {
-            continue
-        }
-        let id = doc.ways[i].id
-        match try assemble(doc, index, [i], [false], mut spare) {
-            .Ok(polygons) => out.areas.push(Area { kind: .Way, id, tags: doc.ways[i].tags.clone(), polygons }),
-            .Err(f) => out.problems.push(Problem { kind: .Way, id, what: f.what, node: f.node }),
+        if !doc.ways[i].deleted && doc.ways[i].is_closed() && tags_mean_area(doc.ways[i].tags) &&
+            index.way(doc.ways[i].id) == Option.Some(i) {
+            spare -= doc.ways[i].refs.len()
+            jobs.push(AreaJob { kind: .Way, at: i, ways: [], inner: [] })
         }
     }
     for i in 0..doc.relations.len() {
-        if doc.relations[i].deleted || index.relation(doc.relations[i].id) != Option.Some(i) {
-            continue
-        }
         let kind = value_of(doc.relations[i].tags, "type") ?? ""
-        if kind != "multipolygon" && kind != "boundary" {
+        if (kind != "multipolygon" && kind != "boundary") || doc.relations[i].deleted ||
+            index.relation(doc.relations[i].id) != Option.Some(i) {
             continue
         }
-        let id = doc.relations[i].id
-        let ways: Vec<u64> = []
-        let inner: Vec<bool> = []
-        let lost: Option<i64> = .None
-        for m in doc.relations[i].members {
-            if m.kind != .Way || (m.role != "outer" && m.role != "inner" && m.role != "") {
-                continue
-            }
-            if index.way(m.id) is .Some(w) && !doc.ways[w].deleted {
-                ways.push(w)
-                inner.push(m.role == "inner")
-            } else {
-                lost = .Some(m.id)
-            }
-        }
-        if lost is .Some(way) {
-            out.problems.push(Problem { kind: .Relation, id, what: .Missing, node: way })
-            continue
-        }
-        match try assemble(doc, index, ways, inner, mut spare) {
-            .Ok(polygons) => out.areas.push(Area { kind: .Relation, id, tags: doc.relations[i].tags.clone(), polygons }),
-            .Err(f) => out.problems.push(Problem { kind: .Relation, id, what: f.what, node: f.node }),
+        jobs.push(relation_job(doc, index, i, mut spare))
+    }
+    jobs
+}
+
+priv fn areas_sorted(move made: Vec<std.Result<Area, Problem>>) -> Areas {
+    let out = Areas {}
+    for one in move made {
+        match one {
+            .Ok(area) => out.areas.push(area),
+            .Err(problem) => out.problems.push(problem),
         }
     }
     out
+}
+
+/// One area to make: from the way, or the relation with these ways, at place `at`.
+priv struct AreaJob {
+    kind: MemberKind
+    at: u64
+    ways: Vec<u64>
+    inner: Vec<bool>
+    fault: Option<Fault> = .None
+}
+
+/// The job for the area relation at place `at`. `spare` is how many node references jobs may
+/// still name.
+priv fn relation_job(doc: Document, index: Index, at: u64, mut spare: u64) -> AreaJob {
+    let job = AreaJob { kind: .Relation, at, ways: [], inner: [] }
+    for m in doc.relations[at].members {
+        if m.kind != .Way || (m.role != "outer" && m.role != "inner" && m.role != "") {
+            continue
+        }
+        if index.way(m.id) is .Some(w) && !doc.ways[w].deleted {
+            job.ways.push(w)
+            job.inner.push(m.role == "inner")
+        } else {
+            job.fault = .Some(Fault { what: .Missing, node: m.id })
+        }
+    }
+    if job.fault is .Some(_) {
+        return job
+    }
+    for w in job.ways {
+        if doc.ways[w].refs.len() > spare {
+            job.fault = .Some(Fault { what: .TooComplex, node: 0 })
+            break
+        }
+        spare -= doc.ways[w].refs.len()
+    }
+    job
+}
+
+priv fn area_from(doc: Document, index: Index, job: AreaJob) -> std.Result<Area, Problem> {
+    let way = job.kind is .Way
+    let id = if way { doc.ways[job.at].id } else { doc.relations[job.at].id }
+    if job.fault is .Some(f) {
+        return .Err(Problem { kind: job.kind, id, what: f.what, node: f.node })
+    }
+    let tags = if way { doc.ways[job.at].tags.clone() } else { doc.relations[job.at].tags.clone() }
+    if way && simple_ring(doc, index, doc.ways[job.at].refs) is .Some(outer) {
+        let polygons: Vec<Polygon> = [Polygon { outer, holes: [] }]
+        return .Ok(Area { kind: .Way, id, tags, polygons })
+    }
+    let one: Vec<u64> = [job.at]
+    let outside: Vec<bool> = [false]
+    match try assemble(doc, index, if way { one } else { job.ways }, if way { outside } else { job.inner }) {
+        .Ok(polygons) => .Ok(Area { kind: job.kind, id, tags, polygons }),
+        .Err(f) => .Err(Problem { kind: job.kind, id, what: f.what, node: f.node }),
+    }
 }
 
 @derive(Copy)
 priv struct Fault { what: ProblemKind, node: i64 }
 
 priv const NONE: u64 = 18446744073709551615
+
+/// Equal for two places that are one and the same.
+priv fn spot_of(p: LatLon) -> (u64, u64) {
+    // Adding 0 makes -0 a plain 0.
+    ((p.lat + 0.0).to_bits(), (turn(p.lon) + 0.0).to_bits())
+}
 
 priv fn turn(lon: f64) -> f64 {
     lon - 360.0 * std.f64.floor((lon + 180.0) / 360.0)
@@ -173,47 +234,119 @@ priv fn unwrapped(points: Vec<LatLon>) -> Vec<f64> {
     x
 }
 
-/// `inner[i]`: way `ways[i]` has the role of a hole.
-priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut spare: u64) -> Vec<Polygon> fails { Fault } {
-    // Edges between node ids, smaller first: member order and way direction are gone here.
-    let found: Vec<(i64, i64, bool)> = []
-    let ids: Vec<i64> = []
-    let passes: Vec<(i64, i64, i64)> = []
-    for i in 0..ways.len {
-        let w = ways[i]
-        let count = doc.ways[w].refs.len()
-        if count > spare {
-            fail Fault { what: .TooComplex, node: 0 }
+/// The most corners `simple_ring` takes, as it compares every edge with every other.
+priv const SIMPLE: u64 = 100
+
+/// The short way for nearly every area, such as a house: a ring of few edges that keep clear of
+/// each other. None where there is any doubt; `assemble` then finds out, and names the fault.
+priv fn simple_ring(doc: Document, index: Index, refs: Vec<i64>) -> Option<Ring> {
+    let count = refs.len()
+    if count < 4 || count > SIMPLE + 1 {
+        return .None
+    }
+    let points: Vec<LatLon> = []
+    points.reserve(count)
+    let west = 180.0
+    let east = -180.0
+    for id in refs {
+        let .Some(n) = index.node(id) else {
+            return .None
         }
-        spare -= count
-        let line = doc.ways[w].refs.clone()
-        line.dedup()
-        for k in 1..line.len() {
-            if k + 1 < line.len() {
-                passes.push((line[k - 1], line[k], line[k + 1]))
-            } else if line.len() > 2 && line[k] == line[0] {
-                passes.push((line[k - 1], line[k], line[1]))
-            }
+        let p = LatLon { lat: doc.nodes[n].lat, lon: doc.nodes[n].lon }
+        if doc.nodes[n].deleted || !(std.f64.abs(p.lat) <= 90.0 && std.f64.abs(p.lon) <= 180.0) {
+            return .None
         }
-        for k in 0..count {
-            let a = doc.ways[w].refs[k]
-            ids.push(a)
-            if k + 1 < count {
-                let b = doc.ways[w].refs[k + 1]
-                if a != b {
-                    found.push(if a < b { (a, b, inner[i]) } else { (b, a, inner[i]) })
-                }
+        west = std.f64.min(west, p.lon)
+        east = std.f64.max(east, p.lon)
+        points.push(p)
+    }
+    if east - west > 180.0 {
+        return .None
+    }
+    for i in 1..count {
+        // The edge before this one: the two may not fold back or go straight on.
+        let back = if i == 1 { points[count - 2] } else { points[i - 2] }
+        if side_of(back, points[i - 1], points[i]) == 0 {
+            return .None
+        }
+        for k in i + 2..count {
+            if (i > 1 || k + 1 < count) && !clear_of(points[i - 1], points[i], points[k - 1], points[k]) {
+                return .None
             }
         }
     }
-    ids.sort()
-    ids.dedup()
-    found.sort_by { (a: (i64, i64, bool), b: (i64, i64, bool)) -> Ordering =>
+    .Some(turned(Ring { nodes: refs.clone(), points }, true))
+}
+
+/// The side of the line from a to b that c is on, 0 for on it.
+priv fn side_of(a: LatLon, b: LatLon, c: LatLon) -> i64 {
+    // Always from the west, as in `Side`, so that rounding cannot make the two disagree.
+    if a.lon < b.lon || (a.lon == b.lon && a.lat < b.lat) {
+        orient(a.lon, a.lat, b.lon, b.lat, c.lon, c.lat)
+    } else {
+        orient(b.lon, b.lat, a.lon, a.lat, c.lon, c.lat)
+    }
+}
+
+/// Whether two edges surely do not touch: one lies wholly on one side of the other.
+priv fn clear_of(a: LatLon, b: LatLon, c: LatLon, d: LatLon) -> bool {
+    side_of(a, b, c) * side_of(a, b, d) > 0 || side_of(c, d, a) * side_of(c, d, b) > 0
+}
+
+/// `inner[i]`: way `ways[i]` has the role of a hole.
+priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool]) -> Vec<Polygon> fails { Fault } {
+    assemble_as(doc, index, ways, inner, Map.new())?
+}
+
+/// `same` has a node to use in place of another one.
+priv fn assemble_as(doc: Document, index: Index, ways: [u64], inner: [bool], same: Map<i64, i64>) -> Vec<Polygon> fails { Fault } {
+    // Every node named, with its place: sorting them gives each node a number, in order of the
+    // ids, so member order and way direction are gone from here on.
+    let named: Vec<(i64, u64)> = []
+    for w in ways {
+        for id in doc.ways[w].refs {
+            named.push((if same.len() > 0 { same.lookup(id) ?? id } else { id }, named.len()))
+        }
+    }
+    named.sort_by { (a: (i64, u64), b: (i64, u64)) -> Ordering => a.0.cmp(b.0) }
+    let ids: Vec<i64> = []
+    let number = Vec.filled(named.len(), NONE)
+    for n in named {
+        if ids.len() == 0 || ids[ids.len() - 1] != n.0 {
+            ids.push(n.0)
+        }
+        number[n.1] = ids.len() - 1
+    }
+    // Edges between nodes, smaller first.
+    let found: Vec<(u64, u64, bool)> = []
+    let passes: Vec<(u64, u64, u64)> = []
+    let start: u64 = 0
+    let line: Vec<u64> = []
+    for i in 0..ways.len {
+        line.clear()
+        for k in start..start + doc.ways[ways[i]].refs.len() {
+            if line.len() == 0 || line[line.len() - 1] != number[k] {
+                line.push(number[k])
+            }
+        }
+        start += doc.ways[ways[i]].refs.len()
+        for k in 1..line.len() {
+            let a = line[k - 1]
+            let b = line[k]
+            found.push(if a < b { (a, b, inner[i]) } else { (b, a, inner[i]) })
+            if k + 1 < line.len() {
+                passes.push((a, b, line[k + 1]))
+            } else if line.len() > 2 && b == line[0] {
+                passes.push((a, b, line[1]))
+            }
+        }
+    }
+    found.sort_by { (a: (u64, u64, bool), b: (u64, u64, bool)) -> Ordering =>
         if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
     }
     // An edge that two holes share goes, which makes them one hole. Mappers draw this, and the
     // OpenStreetMap wiki allows it. Any other repeated edge is a fault.
-    let pairs: Vec<(i64, i64)> = []
+    let pairs: Vec<(u64, u64)> = []
     let k: u64 = 0
     while k < found.len() {
         let f = found[k]
@@ -224,7 +357,7 @@ priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut sp
         if end == k + 1 {
             pairs.push((f.0, f.1))
         } else if end > k + 2 || !f.2 || !found[k + 1].2 {
-            fail Fault { what: .Crossing, node: f.0 }
+            fail Fault { what: .Crossing, node: ids[f.0] }
         }
         k = end
     }
@@ -244,11 +377,23 @@ priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut sp
         fail Fault { what: .Open, node: 0 }
     }
     let ends: Vec<(u64, u64, u64)> = []
+    // An edge between two nodes at one spot has no length: both count as one node, and it starts
+    // again from there.
+    let twins: Map<i64, i64> = Map.new()
+    let spots: Map<(u64, u64), i64> = Map.new()
     for e in 0..pairs.len() {
-        let a = ids.binary_search(pairs[e].0) catch { std.NotFound => 0 }
-        let b = ids.binary_search(pairs[e].1) catch { std.NotFound => 0 }
+        let (a, b) = pairs[e]
         ends.push((a, b, e))
         ends.push((b, a, e))
+        if same.len() == 0 && spot_of(at[a]) == spot_of(at[b]) {
+            let one = spots.lookup(spot_of(at[a])) ?? ids[a]
+            spots.insert(spot_of(at[a]), one)
+            twins.insert(ids[a], one)
+            twins.insert(ids[b], one)
+        }
+    }
+    if twins.len() > 0 {
+        return assemble_as(doc, index, ways, inner, twins)?
     }
     ends.sort_by { (a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering =>
         if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
@@ -277,10 +422,7 @@ priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut sp
     }
     let mate = Vec.filled(ends.len(), NONE)
     for pass in passes {
-        let a = ids.binary_search(pass.0) catch { std.NotFound => 0 }
-        let node = ids.binary_search(pass.1) catch { std.NotFound => 0 }
-        let b = ids.binary_search(pass.2) catch { std.NotFound => 0 }
-        if find_end(first, ends, node, a) is .Some(j) && find_end(first, ends, node, b) is .Some(k) {
+        if find_end(first, ends, pass.1, pass.0) is .Some(j) && find_end(first, ends, pass.1, pass.2) is .Some(k) {
             if j != k && mate[j] == NONE && mate[k] == NONE {
                 mate[j] = k
                 mate[k] = j
@@ -288,6 +430,12 @@ priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut sp
         }
     }
     for i in 0..ids.len() {
+        // Two ends can only belong together.
+        if first[i + 1] - first[i] == 2 {
+            mate[first[i]] = first[i] + 1
+            mate[first[i] + 1] = first[i]
+            continue
+        }
         let around: Vec<(f64, u64)> = []
         for k in first[i]..first[i + 1] {
             let to = ends[k].1
@@ -303,7 +451,7 @@ priv fn assemble(doc: Document, index: Index, ways: [u64], inner: [bool], mut sp
 
 /// The longitude of each node in a plane: as tagged, or, if an edge goes across the 180th
 /// meridian, counted on from a longitude that no edge passes.
-priv fn flat(at: Vec<LatLon>, pairs: Vec<(i64, i64)>, ids: Vec<i64>) -> Vec<f64> fails { Fault } {
+priv fn flat(at: Vec<LatLon>, pairs: Vec<(u64, u64)>, ids: Vec<i64>) -> Vec<f64> fails { Fault } {
     let lons: Vec<f64> = []
     for p in at {
         lons.push(p.lon)
@@ -312,8 +460,8 @@ priv fn flat(at: Vec<LatLon>, pairs: Vec<(i64, i64)>, ids: Vec<i64>) -> Vec<f64>
     let across = false
     let end = -1000.0
     for pair in pairs {
-        let a = ids.binary_search(pair.0) catch { std.NotFound => 0 }
-        let b = ids.binary_search(pair.1) catch { std.NotFound => 0 }
+        let a = pair.0
+        let b = pair.1
         let way = turn(at[b].lon - at[a].lon)
         across = across || std.f64.abs(at[b].lon - at[a].lon) > 180.0
         let west = turn(if way >= 0.0 { at[a].lon } else { at[b].lon })
@@ -663,6 +811,10 @@ priv fn nest(
             let east = lons[p] < lons[q] || (lons[p] == lons[q] && at[p].lat < at[q].lat)
             let a = if east { p } else { q }
             let b = if east { q } else { p }
+            // So close together that nothing is left of the edge.
+            if lons[a] == lons[b] && at[a].lat == at[b].lat {
+                fail Fault { what: .Crossing, node: ids[a] }
+            }
             sides.push(Side {
                 x1: lons[a], y1: at[a].lat, x2: lons[b], y2: at[b].lat, a, b, ring: r,
                 inside_above: east == (size > 0.0),
@@ -730,7 +882,11 @@ priv fn nest(
             }
             c = status.after(c)
         }
-        // Nothing may cross here: not two lines through nodes, nor one through an edge.
+        // Nothing may cross here: not two lines through nodes, nor one through an edge. One line
+        // alone cannot.
+        if nodes.len() == 1 && through.len() == 0 && first[nodes[0] + 1] - first[nodes[0]] == 2 {
+            nodes.clear()
+        }
         let around: Vec<(f64, u64)> = []
         let joined: Vec<u64> = []
         for n in nodes {

@@ -247,10 +247,18 @@ test "refuses what it cannot read, and keeps failing" {
 }
 
 test "writes times as in XML" {
-    assert pbf_time(1_580_472_000, 1000) == "2020-01-31T12:00:00Z"
-    assert pbf_time(-1, 1000) == "1969-12-31T23:59:59Z"
-    assert pbf_time(951_827_696, 1000) == "2000-02-29T12:34:56Z"
-    assert pbf_time(0, 1000) == "" && pbf_time(std.i64.MAX, 1000) == ""
+    let clock = PbfClock {}
+    assert pbf_time(mut clock, 1_580_472_000, 1000) == "2020-01-31T12:00:00Z"
+    assert pbf_time(mut clock, -1, 1000) == "1969-12-31T23:59:59Z"
+    assert pbf_time(mut clock, 951_827_696, 1000) == "2000-02-29T12:34:56Z"
+    assert pbf_time(mut clock, 0, 1000) == "" && pbf_time(mut clock, std.i64.MAX, 1000) == ""
+    // The same second, the same day, and the first and last that fit.
+    assert pbf_time(mut clock, 951_827_696, 1000) == "2000-02-29T12:34:56Z"
+    assert pbf_time(mut clock, 951_827_696, 1000) == "2000-02-29T12:34:56Z"
+    assert pbf_time(mut clock, 951_782_400, 1000) == "2000-02-29T00:00:00Z"
+    assert pbf_time(mut clock, 951_782_399, 1000) == "2000-02-28T23:59:59Z"
+    assert pbf_time(mut clock, -62_167_219_200, 1000) == "0000-01-01T00:00:00Z"
+    assert pbf_time(mut clock, 253_402_300_799, 1000) == "9999-12-31T23:59:59Z"
 }
 
 test "damaged files give an error, never a trap" {
@@ -328,4 +336,48 @@ test "reads more dense nodes than one batch" {
     dense.packed_sint64(9, [1i64; 200])
     let doc = parse_pbf(pbf_test_one(2, dense.view_of()), Options {})?
     assert doc.nodes.len() == 200 && doc.nodes[199].id == 200
+}
+
+/// Whether both readers give the same document or the same error.
+priv fn pbf_test_same(bytes: [u8], options: Options) -> bool needs { std.tasks.Tasks } {
+    let one = try parse_pbf(bytes, options)
+    let many = try parse_pbf_parallel(bytes, options)
+    one == many
+}
+
+test "reads the same on many cores, damaged files and limits included" {
+    let whole = pbf_test_file(false, 100, 0)
+    let zipped = pbf_test_file(true, 100, 0)
+    let small = Document { bounds: .Some(Bounds { min_lat: 1.0, min_lon: 2.0, max_lat: 3.0, max_lon: 4.0 }) }
+    for i in 0..20_000i64 {
+        small.nodes.push(Node { id: i, lat: 1.0, lon: 2.0, tags: [Tag { key: "name", value: "node $i" }] })
+        small.ways.push(Way { id: i, refs: [i, i + 1] })
+        small.relations.push(Relation { id: i, members: [Member { role: "a", kind: .Way, id: i }] })
+    }
+    let large = write_pbf(small)?
+    provide { std.tasks.PoolTasks } {
+        assert parse_pbf_parallel(large, .{})? == small
+        assert write_pbf_parallel(small)? == large
+        // 20,000 elements of each kind, as many tags and members, and twice as many references.
+        assert pbf_test_same(large, Options { max_elements: 140_000 })
+        assert parse_pbf_parallel(large, Options { max_elements: 140_000 })? == small
+        let over = try parse_pbf_parallel(large, Options { max_elements: 139_999 })
+        assert over is .Err(_)
+        assert pbf_test_same(large, Options { max_elements: 139_999 })
+        assert pbf_test_same(large, Options { max_bytes: large.len() - 1 })
+        assert pbf_test_same(large, Options { max_bytes: large.len() })
+        assert pbf_test_same([], .{})
+        verify.property(seed: 11, trials: 1500) { mut t =>
+            let bytes = if t.pick(4) == 0 { zipped.clone() } else { whole.clone() }
+            if t.pick(3) == 0 {
+                bytes.append_copy(whole)
+            }
+            for _ in 0..t.pick(4) {
+                let at = t.pick(bytes.len())
+                bytes[at] = t.pick(256).to_u8()
+            }
+            let keep = if t.pick(4) == 0 { t.pick(bytes.len() + 1) } else { bytes.len() }
+            pbf_test_same(bytes.view_of()[0..keep], .{})
+        }
+    }
 }

@@ -28,6 +28,7 @@ pub struct PbfReader {
     priv unpacked: u64
     priv failed: Option<Error>
     priv bounds: Option<Bounds>
+    priv clock: PbfClock
     priv ready: std.VecDeque<Step>
     /// The block being read: none or one.
     priv block: std.VecDeque<PbfBlock>
@@ -47,6 +48,7 @@ pub fn PbfReader.new(options: Options) -> PbfReader {
         unpacked: 0,
         failed: .None,
         bounds: .None,
+        clock: PbfClock {},
         ready: std.VecDeque.new(),
         block: std.VecDeque.new(),
     }
@@ -88,13 +90,89 @@ pub fn PbfReader.next(mut r: PbfReader) -> Step fails { Error } {
 /// Reads the bytes of a `.osm.pbf` file.
 pub fn parse_pbf(bytes: [u8], options: Options) -> Document fails { Error } {
     let r = PbfReader.new(options)
+    pbf_read_all(mut r, bytes)?
+}
+
+/// `parse_pbf` on as many cores as the caller provides, with the same result and errors:
+/// `provide { std.tasks.PoolTasks } { parse_pbf_parallel(bytes, .{})? }`.
+pub fn parse_pbf_parallel(bytes: [u8], options: Options) -> Document needs { std.tasks.Tasks } fails { Error } {
+    let doc = Document {}
+    let used = PbfPiece {}
+    let blobs = pbf_blobs(bytes)
+    let at: u64 = 0
+    while at < blobs.len() {
+        // Not all at once: a file made to unpack to very much is given up on early.
+        let to = std.num.min(at + 4 * std.tasks.Tasks.width(), blobs.len())
+        let pieces = std.tasks.par_map_dynamic(blobs.view_of()[at..to], 1, { blob =>
+            try pbf_piece(bytes[blob.0..blob.1], options, blob.0 > 0)
+        })
+        for piece in move pieces {
+            match piece {
+                .Ok(p) => {
+                    used.elements += p.elements
+                    used.text += p.text
+                    used.unpacked += p.unpacked
+                    if p.doc.bounds is .Some(b) {
+                        doc.bounds = .Some(b)
+                    }
+                    doc.nodes.append_move(p.doc.nodes)
+                    doc.ways.append_move(p.doc.ways)
+                    doc.relations.append_move(p.doc.relations)
+                },
+                // The reader for one core knows which fault comes first, and where.
+                .Err(_) => return parse_pbf(bytes, options)?,
+            }
+        }
+        if used.elements > options.max_elements || used.text / 4 > options.max_bytes || used.unpacked / 4 > options.max_bytes {
+            return parse_pbf(bytes, options)?
+        }
+        at = to
+    }
+    if blobs.len() == 0 || bytes.len > options.max_bytes {
+        return parse_pbf(bytes, options)?
+    }
+    doc
+}
+
+/// What one blob holds, and what it counts towards the limits.
+priv struct PbfPiece {
+    doc: Document = Document {}
+    elements: u64 = 0
+    text: u64 = 0
+    unpacked: u64 = 0
+}
+
+/// `header`: the file's header has been read before.
+priv fn pbf_piece(bytes: [u8], options: Options, header: bool) -> PbfPiece fails { Error } {
+    let r = PbfReader.new(options)
+    r.header = header
+    let doc = pbf_read_all(mut r, bytes)?
+    PbfPiece { doc, elements: r.elements, text: r.text, unpacked: r.unpacked }
+}
+
+/// Where each blob begins and ends, its header included. What is left over at the end, or
+/// cannot be read, is one more.
+priv fn pbf_blobs(bytes: [u8]) -> Vec<(u64, u64)> {
+    let blobs: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < bytes.len {
+        let head: Option<Option<PbfHead>> = try pbf_blob_head(bytes[at..bytes.len])
+        let end = if head is .Some(.Some(h)) { std.num.min(at + h.end, bytes.len) } else { bytes.len }
+        blobs.push((at, end))
+        at = end
+    }
+    blobs
+}
+
+/// Reads all of the bytes.
+priv fn pbf_read_all(mut r: PbfReader, bytes: [u8]) -> Document fails { Error } {
     let doc = Document {}
     let sent: u64 = 0
     while true {
         match r.next()? {
-            .Node(n) => doc.nodes.push(n.clone()),
-            .Way(w) => doc.ways.push(w.clone()),
-            .Relation(x) => doc.relations.push(x.clone()),
+            .Node(n) => doc.nodes.push(n),
+            .Way(w) => doc.ways.push(w),
+            .Relation(x) => doc.relations.push(x),
             .Bounds(b) => doc.bounds = .Some(b),
             .NeedMore => {
                 if sent == bytes.len {
@@ -151,24 +229,25 @@ priv fn pbf_options() -> proto.Options {
     proto.Options { max_message_bytes: PBF_BLOB_MAX }
 }
 
-/// Reads the next blob. False if it is not all here yet.
-priv fn PbfReader.blob(mut r: PbfReader) -> bool fails { Error, proto.Error } {
-    let data = r.input.view_of()
-    let have = data.len - r.at
-    if have < 4 {
-        return false
+/// The header of a blob: its kind, and where in `data` its content begins and ends.
+priv struct PbfHead { kind: str, start: u64, end: u64 }
+
+/// Nothing if the header is not all here.
+priv fn pbf_blob_head(data: [u8]) -> Option<PbfHead> fails { Error, proto.Error } {
+    if data.len < 4 {
+        return .None
     }
     let header_len: u64 = 0
     for i in 0..4 {
-        header_len = header_len * 256 + data[r.at + i].to_u64()
+        header_len = header_len * 256 + data[i].to_u64()
     }
     if header_len > PBF_HEADER_MAX {
         fail pbf_bad(.Limit, 0, "blob header larger than 64 KiB")
     }
-    if have < 4 + header_len {
-        return false
+    if data.len < 4 + header_len {
+        return .None
     }
-    let head = data[r.at + 4..r.at + 4 + header_len]
+    let head = data[4..4 + header_len]
     let fields = proto.Reader.new(head, pbf_options())?
     let kind = ""
     let size: Option<u64> = .None
@@ -186,16 +265,27 @@ priv fn PbfReader.blob(mut r: PbfReader) -> bool fails { Error, proto.Error } {
     if n > PBF_BLOB_MAX {
         fail pbf_bad(.Limit, 0, "blob larger than 32 MiB")
     }
-    if have - 4 - header_len < n {
+    .Some(PbfHead { kind, start: 4 + header_len, end: 4 + header_len + n })
+}
+
+/// Reads the next blob. False if it is not all here yet.
+priv fn PbfReader.blob(mut r: PbfReader) -> bool fails { Error, proto.Error } {
+    let data = r.input.view_of()
+    let .Some(head) = pbf_blob_head(data[r.at..data.len])? else {
         return false
     }
-    let start = r.at + 4 + header_len
-    r.at = start + n
+    if data.len - r.at < head.end {
+        return false
+    }
+    let kind = head.kind
+    let start = r.at + head.start
+    let end = r.at + head.end
+    r.at = end
     if kind != "OSMHeader" && kind != "OSMData" {
         return true
     }
     let unpacked: Vec<u8> = []
-    pbf_unpack(r.input.view_range(start, start + n), mut unpacked)?
+    pbf_unpack(r.input.view_range(start, end), mut unpacked)?
     r.unpacked += unpacked.len()
     if r.unpacked / 4 > r.opts.max_bytes {
         fail pbf_bad(.Limit, 0, "blocks unpack to more than four times max_bytes")
@@ -428,8 +518,25 @@ priv fn PbfReader.tags(mut r: PbfReader, block: PbfBlock, keys: [u32], values: [
     out
 }
 
+/// The last time written out. Elements next to each other were often edited in the same second,
+/// or at least on the same day.
+priv struct PbfClock {
+    secs: i64 = 0
+    text: str = ""
+    day: i64 = -1_000_000
+    date: str = ""
+}
+
+/// The numbers from 0 to 99 in two digits each.
+priv const PBF_DIGITS: str = "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
+
+priv fn pbf_two(mut out: str, n: i64) {
+    let at = 2 * n.cast_unsigned()
+    out.push(PBF_DIGITS[at..at + 2])
+}
+
 /// ISO 8601 in UTC, or empty outside the years 0 to 9999.
-priv fn pbf_time(stamp: i64, granularity: i64) -> str {
+priv fn pbf_time(mut c: PbfClock, stamp: i64, granularity: i64) -> str {
     let ms = try { std.i64.checked_mul(stamp, granularity)? } catch {
         std.Overflow { .. } => return ""
     }
@@ -437,49 +544,51 @@ priv fn pbf_time(stamp: i64, granularity: i64) -> str {
     if secs == 0 || secs < -62_167_219_200 || secs > 253_402_300_799 {
         return ""
     }
-    let days = secs / 86400
-    let rest = secs % 86400
-    if rest < 0 {
-        days -= 1
-        rest += 86400
+    if secs == c.secs {
+        return c.text.clone()
     }
-    // Days since 1970 to a date: http://howardhinnant.github.io/date_algorithms.html
+    let day = (if secs >= 0 { secs } else { secs - 86399 }) / 86400
+    let rest = secs - day * 86400
+    if day != c.day {
+        c.day = day
+        c.date = pbf_date(day)
+    }
+    let out = c.date.clone()
+    pbf_two(mut out, rest / 3600)
+    out.push(":")
+    pbf_two(mut out, rest / 60 % 60)
+    out.push(":")
+    pbf_two(mut out, rest % 60)
+    out.push("Z")
+    c.secs = secs
+    c.text = out.clone()
+    out
+}
+
+/// `2020-01-31T` for a number of days since 1970.
+priv fn pbf_date(days: i64) -> str {
+    // http://howardhinnant.github.io/date_algorithms.html
     let z = days + 719468
     let era = (if z >= 0 { z } else { z - 146096 }) / 146097
     let doe = z - era * 146097
     let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
     let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
     let mp = (5 * doy + 2) / 153
-    let day = doy - (153 * mp + 2) / 5 + 1
     let month = if mp < 10 { mp + 3 } else { mp - 9 }
     let year = yoe + era * 400 + (if month <= 2 { 1 } else { 0 })
     let out = ""
-    pbf_pad(mut out, year, 1000)
+    pbf_two(mut out, year / 100)
+    pbf_two(mut out, year % 100)
     out.push("-")
-    pbf_pad(mut out, month, 10)
+    pbf_two(mut out, month)
     out.push("-")
-    pbf_pad(mut out, day, 10)
+    pbf_two(mut out, doy - (153 * mp + 2) / 5 + 1)
     out.push("T")
-    pbf_pad(mut out, rest / 3600, 10)
-    out.push(":")
-    pbf_pad(mut out, rest / 60 % 60, 10)
-    out.push(":")
-    pbf_pad(mut out, rest % 60, 10)
-    out.push("Z")
     out
 }
 
-priv fn pbf_pad(mut out: str, n: i64, width: i64) {
-    let w = width
-    while w > 1 && n < w {
-        out.push("0")
-        w /= 10
-    }
-    out.push("$n")
-}
-
 /// The info of one element and whether it is visible.
-priv fn pbf_info(block: PbfBlock, message: proto.Reader) -> (Info, bool) fails { proto.Error } {
+priv fn PbfReader.info(mut r: PbfReader, block: PbfBlock, message: proto.Reader) -> (Info, bool) fails { proto.Error } {
     let data = block.data.view_of()
     let fields = message
     let info = Info {}
@@ -488,7 +597,7 @@ priv fn pbf_info(block: PbfBlock, message: proto.Reader) -> (Info, bool) fails {
         match f.number() {
             // The format's default is -1, for "not given".
             1 => info.version = std.num.max(fields.int64(data, f)?, 0),
-            2 => info.timestamp = pbf_time(fields.int64(data, f)?, block.date_granularity),
+            2 => info.timestamp = pbf_time(mut r.clock, fields.int64(data, f)?, block.date_granularity),
             3 => info.changeset = fields.int64(data, f)?,
             6 => visible = fields.uint64(data, f)? != 0,
             _ => {},
@@ -529,8 +638,8 @@ priv fn PbfReader.node(mut r: PbfReader, block: PbfBlock, message: proto.Reader)
                 fields.read_repeated_uint32(data, f, mut values)?
             },
             4 => {
-                let (i, v) = pbf_info(block, fields.child(data, f)?)?
-                info = i.clone()
+                let (i, v) = r.info(block, fields.child(data, f)?)?
+                info = i
                 visible = v
             },
             8 => lat = .Some(fields.sint64(data, f)?),
@@ -702,7 +811,7 @@ priv fn PbfReader.dense_node(mut r: PbfReader, block: PbfBlock, mut d: Dense) ->
     }
     if d.has_timestamp {
         d.time = d.time.wrapping_add(d.timestamp.delta(data)?)
-        info.timestamp = pbf_time(d.time, block.date_granularity)
+        info.timestamp = pbf_time(mut r.clock, d.time, block.date_granularity)
     }
     if d.has_changeset {
         d.set = d.set.wrapping_add(d.changeset.delta(data)?)
@@ -793,8 +902,8 @@ priv fn PbfReader.way(mut r: PbfReader, block: PbfBlock, message: proto.Reader) 
                 fields.read_repeated_uint32(data, f, mut values)?
             },
             4 => {
-                let (i, v) = pbf_info(block, fields.child(data, f)?)?
-                info = i.clone()
+                let (i, v) = r.info(block, fields.child(data, f)?)?
+                info = i
                 visible = v
             },
             8 => {
@@ -841,8 +950,8 @@ priv fn PbfReader.relation(mut r: PbfReader, block: PbfBlock, message: proto.Rea
                 fields.read_repeated_uint32(data, f, mut values)?
             },
             4 => {
-                let (i, v) = pbf_info(block, fields.child(data, f)?)?
-                info = i.clone()
+                let (i, v) = r.info(block, fields.child(data, f)?)?
+                info = i
                 visible = v
             },
             8 => {
