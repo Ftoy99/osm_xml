@@ -1,0 +1,504 @@
+/// Street networks for cars, bikes and people on foot: directed edges between junctions, by
+/// the tag rules of the OpenStreetMap wiki.
+namespace osm_xml
+
+/// Turn restrictions that can be under way at one junction; more are ignored.
+const MAX_JUNCTION_RULES: u64 = 64
+
+/// Who the network is for.
+@derive(Copy, Eq, Show)
+pub enum NetworkMode { Car, Bicycle, Foot }
+
+/// The speed of one `highway` value in km/h, instead of the built-in one.
+@derive(Eq, Show)
+pub struct ClassSpeed {
+    pub class: str
+    pub kmh: f64
+}
+
+pub struct NetworkOptions {
+    pub mode: NetworkMode = .Car
+    /// Also use ways and gates tagged `private`, `customers` or `permit`.
+    pub private: bool = false
+    /// For cars a readable `maxspeed` still comes first; bikes and people on foot use these,
+    /// bikes no faster than `maxspeed`.
+    pub speeds: Vec<ClassSpeed> = []
+}
+
+/// A junction or the end of a way.
+@derive(Copy, Eq, Show)
+pub struct NetworkNode {
+    /// The id of the OpenStreetMap node.
+    pub id: i64
+    pub place: LatLon
+}
+
+/// One direction of the piece of a way between two nodes of the network.
+@derive(Eq, Show)
+pub struct NetworkEdge {
+    /// Positions in `Network.nodes`.
+    pub from: u64
+    pub to: u64
+    /// Metres.
+    pub length: f64
+    /// Seconds.
+    pub time: f64
+    pub way: i64
+    /// The `name` tag, or `ref`, or empty.
+    pub name: str
+    /// The shape, both ends included, in the direction of travel.
+    pub points: Vec<LatLon>
+}
+
+/// Made by `Document.network`.
+pub struct Network {
+    /// Ascending by OpenStreetMap id.
+    pub nodes: Vec<NetworkNode>
+    pub edges: Vec<NetworkEdge>
+    /// References of used ways to nodes that are deleted, not there or not on the Earth. The
+    /// way is cut there.
+    pub missing_nodes: u64
+    /// Turn restrictions of this mode that could not be applied.
+    pub ignored_restrictions: u64
+    /// The other direction of the same piece.
+    priv twin: Vec<Option<u64>>
+    /// Nodes that can be reached and left but not passed: bollards, closed gates.
+    priv blocked: Vec<bool>
+    /// Edges leaving node `n` are `out[first[n]..first[n + 1]]`.
+    priv first: Vec<u64>
+    priv out: Vec<u64>
+    priv rules: Rules
+    priv tree: Tree
+    /// The highest speed of an edge, m/s.
+    priv top_speed: f64
+}
+
+/// What `Network.stats` counts.
+@derive(Copy, Eq, Show)
+pub struct NetworkStats {
+    pub nodes: u64
+    /// Directed.
+    pub edges: u64
+    /// Metres of street, a two-way piece counted once.
+    pub length: f64
+}
+
+pub fn Network.stats(net: Network) -> NetworkStats {
+    let length = 0.0
+    for i in 0..net.edges.len() {
+        if i < (net.twin[i] ?? std.u64.MAX) {
+            length += net.edges[i].length
+        }
+    }
+    NetworkStats { nodes: net.nodes.len(), edges: net.edges.len(), length }
+}
+
+/// The position in `nodes` of the node with this OpenStreetMap id.
+pub fn Network.node_of(net: Network, id: i64) -> Option<u64> {
+    net_node(net.nodes, id)
+}
+
+priv fn net_node(nodes: Vec<NetworkNode>, id: i64) -> Option<u64> {
+    let low: u64 = 0
+    let high = nodes.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        if nodes[middle].id < id {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    if low < nodes.len() && nodes[low].id == id { .Some(low) } else { .None }
+}
+
+/// Whether the class of a way lets `mode` on it where no access tag says anything. Nothing for
+/// a `highway` value that is no way to travel on.
+priv fn net_default_access(mode: NetworkMode, highway: str) -> Option<bool> {
+    let fast = highway == "motorway" || highway == "motorway_link"
+    let street = highway == "trunk" || highway == "trunk_link" || highway == "primary" || highway == "primary_link" || highway == "secondary" || highway == "secondary_link" || highway == "tertiary" || highway == "tertiary_link" || highway == "unclassified" || highway == "residential" || highway == "road" || highway == "living_street" || highway == "service" || highway == "track"
+    let other = highway == "pedestrian" || highway == "footway" || highway == "path" || highway == "cycleway" || highway == "bridleway" || highway == "steps" || highway == "corridor" || highway == "platform"
+    if !(fast || street || other) {
+        return .None
+    }
+    .Some(match mode {
+        .Car => fast || street,
+        .Bicycle => street || highway == "path" || highway == "cycleway",
+        .Foot => !fast && highway != "cycleway",
+    })
+}
+
+/// What the most specific access tag says, `fallback` where none does. `suffix` is
+/// `:forward`, `:backward` or empty. A bare `access=yes` opens nothing the class has closed.
+priv fn net_access(tags: Vec<Tag>, options: NetworkOptions, suffix: str, fallback: bool) -> bool {
+    let keys: [str; 4] = match options.mode {
+        .Car => ["motorcar", "motor_vehicle", "vehicle", "access"],
+        .Bicycle => ["bicycle", "vehicle", "access", ""],
+        .Foot => ["foot", "access", "", ""],
+    }
+    for key in keys {
+        if key.is_empty() {
+            continue
+        }
+        let v = value_of(tags, "$key$suffix") ?? (value_of(tags, key) ?? "")
+        if v == "no" || v == "agricultural" || v == "forestry" || v == "emergency" || v == "military" || v == "delivery" || v == "use_sidepath" || v == "dismount" {
+            return false
+        }
+        if v == "private" || v == "customers" || v == "permit" {
+            return options.private
+        }
+        if v == "yes" || v == "permissive" || v == "designated" || v == "destination" || v == "official" || v == "discouraged" {
+            return key != "access" || fallback
+        }
+    }
+    fallback
+}
+
+/// Whether a node stops `mode` from passing.
+priv fn net_barrier(tags: Vec<Tag>, options: NetworkOptions) -> bool {
+    let .Some(kind) = value_of(tags, "barrier") else {
+        return false
+    }
+    let stile = kind == "turnstile" || kind == "stile" || kind == "kissing_gate"
+    let open = match options.mode {
+        .Car => !(stile || kind == "bollard" || kind == "block" || kind == "jersey_barrier" || kind == "bus_trap" || kind == "sump_buster" || kind == "cycle_barrier"),
+        .Bicycle => !stile,
+        .Foot => true,
+    }
+    // Here `access=yes` does open the barrier.
+    let said_yes = value_of(tags, "access") == .Some("yes")
+    !net_access(tags, options, "", open || said_yes)
+}
+
+priv fn net_oneway(value: str) -> (bool, bool) {
+    if value == "yes" || value == "true" || value == "1" {
+        (true, false)
+    } else if value == "-1" || value == "reverse" {
+        (false, true)
+    } else if value == "reversible" {
+        (false, false)
+    } else {
+        (true, true)
+    }
+}
+
+/// Which directions of a way `mode` may take and how fast, along its refs and against them.
+/// `forward` and `backward` are speeds in m/s, 0 where the direction is closed.
+@derive(Copy)
+priv struct Travel { forward: f64, backward: f64 }
+
+priv fn net_travel(way: Way, options: NetworkOptions, classes: Vec<RoadClass>) -> Option<Travel> {
+    let highway = value_of(way.tags, "highway") ?? ""
+    let .Some(class_open) = net_default_access(options.mode, highway) else {
+        return .None
+    }
+    let motorroad = options.mode != .Car && value_of(way.tags, "motorroad") == .Some("yes")
+    let open = class_open && !motorroad
+
+    let kmh: f64 = match options.mode {
+        .Car => net_class_speed(classes, highway),
+        .Bicycle => if highway == "path" || highway == "track" { 12.0 } else { 15.0 },
+        .Foot => if highway == "steps" { 3.0 } else { 5.0 },
+    }
+    for s in options.speeds {
+        if s.class == highway && s.kmh > 0.0 && std.f64.is_finite(s.kmh) {
+            kmh = s.kmh
+        }
+    }
+    let speed = kmh / 3.6
+    let along = speed
+    let against = speed
+    let ways = (true, true)
+    if options.mode == .Foot {
+        ways = net_oneway(value_of(way.tags, "oneway:foot") ?? "")
+    } else {
+        // The roads reader reads `oneway` and `maxspeed`, so both agree.
+        let row = RoadClass { name: highway.clone(), rank: 0, lanes: 1, width: 3.0, speed: kmh }
+        let ignored: Vec<Skipped> = []
+        let road = read_road(way, 0, row, false, mut ignored)
+        along = if road.reversed { road.speed_backward } else { road.speed_forward }
+        against = if road.reversed { road.speed_forward } else { road.speed_backward }
+        if options.mode == .Bicycle {
+            along = std.f64.min(along, speed)
+            against = std.f64.min(against, speed)
+        }
+        ways = if value_of(way.tags, "oneway") == .Some("reversible") { (false, false) } else if road.oneway { (!road.reversed, road.reversed) } else { (true, true) }
+        let own = if options.mode == .Car {
+            value_of(way.tags, "oneway:motorcar") ?? (value_of(way.tags, "oneway:motor_vehicle") ?? (value_of(way.tags, "oneway:vehicle") ?? ""))
+        } else {
+            value_of(way.tags, "oneway:bicycle") ?? (value_of(way.tags, "oneway:vehicle") ?? "")
+        }
+        if !own.is_empty() {
+            ways = net_oneway(own)
+        } else if options.mode == .Bicycle {
+            let lanes: [str; 4] = ["cycleway", "cycleway:left", "cycleway:right", "cycleway:both"]
+            for key in lanes {
+                if (value_of(way.tags, key) ?? "").starts_with("opposite") {
+                    ways = (true, true)
+                }
+            }
+        }
+    }
+    let forward = if ways.0 && net_access(way.tags, options, ":forward", open) { along } else { 0.0 }
+    let backward = if ways.1 && net_access(way.tags, options, ":backward", open) { against } else { 0.0 }
+    if forward > 0.0 || backward > 0.0 { .Some(Travel { forward, backward }) } else { .None }
+}
+
+priv fn net_class_speed(classes: Vec<RoadClass>, highway: str) -> f64 {
+    for c in classes {
+        if c.name == highway {
+            return c.speed
+        }
+    }
+    if highway == "track" { 15.0 } else { 10.0 }
+}
+
+/// A used way: where it is in the document and its runs of present nodes, as positions in the
+/// document's nodes.
+priv struct Used {
+    way: u64
+    travel: Travel
+    runs: Vec<Vec<u64>>
+}
+
+/// The pieces of a network before it is indexed.
+priv struct Draft {
+    edges: Vec<NetworkEdge>
+    twin: Vec<Option<u64>>
+    /// The edge runs along the refs of its way.
+    along: Vec<bool>
+}
+
+priv fn Draft.add(mut d: Draft, way: Way, from: u64, to: u64, move points: Vec<LatLon>, travel: Travel) {
+    let length = length_metres(points)
+    let name = value_of(way.tags, "name") ?? (value_of(way.tags, "ref") ?? "")
+    let first = d.edges.len()
+    let both = travel.forward > 0.0 && travel.backward > 0.0
+    if travel.forward > 0.0 {
+        d.edges.push(NetworkEdge { from, to, length, time: length / travel.forward, way: way.id, name: name.clone(), points: points.clone() })
+        d.along.push(true)
+        d.twin.push(if both { Option.Some(first + 1) } else { .None })
+    }
+    if travel.backward > 0.0 {
+        points.reverse()
+        d.edges.push(NetworkEdge { from: to, to: from, length, time: length / travel.backward, way: way.id, name, points })
+        d.along.push(false)
+        d.twin.push(if both { Option.Some(first) } else { .None })
+    }
+}
+
+/// The network of the ways `options.mode` may use. Ids that repeat count once, as in
+/// `Document.index`. Turn restrictions apply to cars and bikes.
+pub fn Document.network(doc: Document, options: NetworkOptions) -> Network {
+    let index = doc.index()
+    let classes = default_road_classes()
+    let missing: u64 = 0
+    // 2 or more makes a node of the network.
+    let uses: Vec<u64> = Vec.filled(doc.nodes.len(), 0)
+    let used: Vec<Used> = []
+    for w in 0..doc.ways.len() {
+        if doc.ways[w].deleted || index.way(doc.ways[w].id) != .Some(w) {
+            continue
+        }
+        let .Some(travel) = net_travel(doc.ways[w], options, classes) else {
+            continue
+        }
+        let runs: Vec<Vec<u64>> = []
+        let run: Vec<u64> = []
+        for r in doc.ways[w].refs {
+            let found: Option<u64> = if index.node(r) is .Some(i) {
+                let n = doc.nodes[i]
+                if !n.deleted && std.f64.abs(n.lat) <= 90.0 && std.f64.abs(n.lon) <= 180.0 { .Some(i) } else { .None }
+            } else {
+                .None
+            }
+            if found is .Some(i) {
+                if run.is_empty() || run[run.len() - 1] != i {
+                    run.push(i)
+                }
+            } else {
+                missing += 1
+                if run.len() > 1 {
+                    runs.push(run.clone())
+                }
+                run.clear()
+            }
+        }
+        if run.len() > 1 {
+            runs.push(run.clone())
+        }
+        for part in runs {
+            for i in part {
+                uses[i] += 1
+            }
+            uses[part[0]] += 1
+            uses[part[part.len() - 1]] += 1
+        }
+        used.push(Used { way: w, travel, runs })
+    }
+    let relations = net_restrictions(doc, options)
+    for r in relations.found {
+        if r.via_node is .Some(id) && index.node(id) is .Some(i) && uses[i] > 0 {
+            uses[i] += 2
+        }
+    }
+    let junctions: Vec<u64> = []
+    for i in 0..doc.nodes.len() {
+        if uses[i] > 0 && (uses[i] >= 2 || net_barrier(doc.nodes[i].tags, options)) {
+            junctions.push(i)
+        }
+    }
+    junctions.sort_by { (a: u64, b: u64) -> Ordering => doc.nodes[a].id.cmp(doc.nodes[b].id) }
+    let position: Vec<u64> = Vec.filled(doc.nodes.len(), std.u64.MAX)
+    let nodes: Vec<NetworkNode> = []
+    let blocked: Vec<bool> = []
+    for i in junctions {
+        position[i] = nodes.len()
+        let n = doc.nodes[i]
+        nodes.push(NetworkNode { id: n.id, place: LatLon { lat: n.lat, lon: n.lon } })
+        blocked.push(net_barrier(n.tags, options))
+    }
+    let draft = Draft { edges: [], twin: [], along: [] }
+    for u in used {
+        for run in u.runs {
+            let from: u64 = 0
+            let points: Vec<LatLon> = []
+            for k in 0..run.len() {
+                let i = run[k]
+                points.push(LatLon { lat: doc.nodes[i].lat, lon: doc.nodes[i].lon })
+                if position[i] != std.u64.MAX {
+                    if k > 0 {
+                        Draft.add(mut draft, doc.ways[u.way], from, position[i], std.mem.take(mut points), u.travel)
+                        points.push(LatLon { lat: doc.nodes[i].lat, lon: doc.nodes[i].lon })
+                    }
+                    from = position[i]
+                }
+            }
+        }
+    }
+    let rules = net_rules(doc, index, relations.found, draft, nodes)
+    let Draft { edges, twin, .. } = move draft
+    let ignored = relations.unread + rules.unapplied
+    net_finish(move nodes, move edges, move twin, move blocked, move rules, missing, ignored)
+}
+
+/// Indexes the edges for searching.
+priv fn net_finish(move nodes: Vec<NetworkNode>, move edges: Vec<NetworkEdge>, move twin: Vec<Option<u64>>, move blocked: Vec<bool>, move rules: Rules, missing_nodes: u64, ignored_restrictions: u64) -> Network {
+    let first: Vec<u64> = Vec.filled(nodes.len() + 1, 0)
+    for e in edges {
+        first[e.from + 1] += 1
+    }
+    for n in 0..nodes.len() {
+        first[n + 1] += first[n]
+    }
+    let next = first.clone()
+    let out: Vec<u64> = Vec.filled(edges.len(), 0)
+    let top_speed = 1.0
+    for i in 0..edges.len() {
+        let from = edges[i].from
+        out[next[from]] = i
+        next[from] += 1
+        if edges[i].time > 0.0 {
+            top_speed = std.f64.max(top_speed, edges[i].length / edges[i].time)
+        }
+    }
+    let tree = net_tree(edges, twin)
+    Network { nodes, edges, missing_nodes, ignored_restrictions, twin, blocked, first, out, rules, tree, top_speed }
+}
+
+/// The largest set of nodes that can all reach each other, ignoring turn restrictions, as a
+/// network of its own. Of equal sets the one found first.
+pub fn Network.largest_part(net: Network) -> Network {
+    let n = net.nodes.len()
+    // Kosaraju without recursion: order by finish time, then walk the edges backwards.
+    let into: Vec<Vec<u64>> = Vec.filled(n, [])
+    for e in net.edges {
+        if !net.blocked[e.from] && !net.blocked[e.to] {
+            into[e.to].push(e.from)
+        }
+    }
+    let seen: Vec<bool> = Vec.filled(n, false)
+    let order: Vec<u64> = []
+    let stack: Vec<(u64, u64)> = []
+    for start in 0..n {
+        if seen[start] {
+            continue
+        }
+        seen[start] = true
+        stack.push((start, net.first[start]))
+        while !stack.is_empty() {
+            let top = stack.len() - 1
+            let (v, k) = stack[top]
+            if k < net.first[v + 1] {
+                stack[top] = (v, k + 1)
+                let w = net.edges[net.out[k]].to
+                if !seen[w] && !net.blocked[v] && !net.blocked[w] {
+                    seen[w] = true
+                    stack.push((w, net.first[w]))
+                }
+            } else {
+                order.push(v)
+                stack.truncate(top)
+            }
+        }
+    }
+    let part: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let best: u64 = 0
+    let size: u64 = 0
+    let todo: Vec<u64> = []
+    for back in 0..n {
+        let root = order[n - 1 - back]
+        if part[root] != std.u64.MAX {
+            continue
+        }
+        part[root] = root
+        todo.push(root)
+        let count: u64 = 0
+        while !todo.is_empty() {
+            let v = todo[todo.len() - 1]
+            todo.truncate(todo.len() - 1)
+            count += 1
+            for u in into[v] {
+                if part[u] == std.u64.MAX {
+                    part[u] = root
+                    todo.push(u)
+                }
+            }
+        }
+        if count > size {
+            size = count
+            best = root
+        }
+    }
+    let position: Vec<u64> = Vec.filled(n, std.u64.MAX)
+    let nodes: Vec<NetworkNode> = []
+    let blocked: Vec<bool> = []
+    for v in 0..n {
+        if part[v] == best {
+            position[v] = nodes.len()
+            nodes.push(net.nodes[v])
+            blocked.push(net.blocked[v])
+        }
+    }
+    let kept: Vec<u64> = Vec.filled(net.edges.len(), std.u64.MAX)
+    let edges: Vec<NetworkEdge> = []
+    for i in 0..net.edges.len() {
+        let e = net.edges[i]
+        if position[e.from] != std.u64.MAX && position[e.to] != std.u64.MAX {
+            kept[i] = edges.len()
+            let copy = e.clone()
+            copy.from = position[e.from]
+            copy.to = position[e.to]
+            edges.push(move copy)
+        }
+    }
+    let twin: Vec<Option<u64>> = []
+    for i in 0..net.edges.len() {
+        if kept[i] != std.u64.MAX {
+            let other: Option<u64> = if net.twin[i] is .Some(t) && kept[t] != std.u64.MAX { .Some(kept[t]) } else { .None }
+            twin.push(other)
+        }
+    }
+    let rules = net_keep(net.rules, kept, edges.len())
+    net_finish(move nodes, move edges, move twin, move blocked, move rules, net.missing_nodes, net.ignored_restrictions)
+}

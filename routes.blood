@@ -1,0 +1,817 @@
+/// Turn restrictions, routes, reachable nodes and the nearest edge of a `Network`.
+namespace osm_xml
+
+/// Edges of one via way, and edges of one way at one junction, that a restriction may have.
+const MAX_VIA_EDGES: u64 = 32
+const MAX_TURN_EDGES: u64 = 8
+
+/// What a route has the least of.
+@derive(Copy, Eq, Show)
+pub enum RouteBy { Length, Time }
+
+/// A way through the network.
+@derive(Eq, Show)
+pub struct Route {
+    /// Metres.
+    pub length: f64
+    /// Seconds.
+    pub time: f64
+    /// Positions in `Network.edges`. Between two coordinates the first and last are travelled
+    /// in part.
+    pub edges: Vec<u64>
+    pub points: Vec<LatLon>
+    /// Street names in order, without empty ones and immediate repeats.
+    pub names: Vec<str>
+}
+
+/// A node within the limit of `Network.reachable`, by its best way there.
+@derive(Copy, Eq, Show)
+pub struct Reach {
+    pub node: u64
+    pub length: f64
+    pub time: f64
+}
+
+/// The point of the network nearest to a coordinate.
+@derive(Copy, Eq, Show)
+pub struct Snap {
+    pub edge: u64
+    /// Of the edge's length, from its `from`.
+    pub fraction: f64
+    pub place: LatLon
+    /// Metres from the coordinate asked about.
+    pub distance: f64
+}
+
+// Turn restrictions. A search is at a node, or at the start of one or more restrictions: the
+// edges of it travelled so far. Only the second kind needs states of its own.
+
+priv struct Read { found: Vec<Restriction>, unread: u64 }
+
+priv fn net_restrictions(doc: Document, options: NetworkOptions) -> Read {
+    let out = Roads { nodes: [], roads: [], marks: [], turning_circles: [], restrictions: [], buildings: [], skipped: [] }
+    if options.mode != .Foot {
+        for x in doc.relations {
+            if x.deleted {
+                continue
+            }
+            if options.mode == .Car {
+                read_restriction(x.id, x.tags, x.members, mut out)
+            } else if !(value_of(x.tags, "except") ?? "").contains("bicycle") {
+                // The roads reader reads for cars: hand it what holds for bikes.
+                let kind = value_of(x.tags, "restriction:bicycle") ?? (value_of(x.tags, "restriction") ?? "")
+                let type_name = value_of(x.tags, "type") ?? ""
+                let tags: Vec<Tag> = [Tag { key: "type", value: type_name }, Tag { key: "restriction", value: kind }]
+                read_restriction(x.id, tags, x.members, mut out)
+            }
+        }
+    }
+    let unread: u64 = 0
+    for s in out.skipped {
+        unread += s.count
+    }
+    Read { found: out.restrictions.clone(), unread }
+}
+
+priv struct Rules {
+    /// The edges travelled, sorted. State `p` is number `nodes + p` in a search.
+    paths: Vec<Vec<u64>>
+    /// Only the edges in `must` may follow.
+    only: Vec<bool>
+    /// (state, edge), sorted.
+    must: Vec<(u64, u64)>
+    banned: Vec<(u64, u64)>
+    /// Per edge, the state of the path of just that edge, `std.u64.MAX` without one.
+    start: Vec<u64>
+    unapplied: u64
+}
+
+priv fn net_pair_less(a: (u64, u64), b: (u64, u64)) -> Ordering {
+    if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) }
+}
+
+priv fn net_has(list: Vec<(u64, u64)>, x: (u64, u64)) -> bool {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let order = net_pair_less(list[middle], x)
+        if order == .Equal {
+            return true
+        }
+        if order == .Less {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    false
+}
+
+priv fn net_path_order(a: Vec<u64>, b: Vec<u64>) -> Ordering {
+    for i in 0..std.num.min(a.len(), b.len()) {
+        if a[i] != b[i] {
+            return a[i].cmp(b[i])
+        }
+    }
+    a.len().cmp(b.len())
+}
+
+priv fn net_path(paths: Vec<Vec<u64>>, x: Vec<u64>) -> Option<u64> {
+    let low: u64 = 0
+    let high = paths.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let order = net_path_order(paths[middle], x)
+        if order == .Equal {
+            return .Some(middle)
+        }
+        if order == .Less {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    .None
+}
+
+/// One restriction applied to one edge it comes from: the paths and what may follow each.
+priv struct Turn { path: Vec<u64>, next: Vec<u64>, only: bool }
+
+/// The values of `list`, sorted by `(key, value)`, under `key`; nothing if there are more than
+/// `limit`.
+priv fn net_under(list: Vec<(i64, u64, u64)>, a: i64, b: u64, limit: u64) -> Vec<u64> {
+    let low: u64 = 0
+    let high = list.len()
+    while low < high {
+        let middle = low + (high - low) / 2
+        let x = list[middle]
+        if x.0 < a || (x.0 == a && x.1 < b) {
+            low = middle + 1
+        } else {
+            high = middle
+        }
+    }
+    let out: Vec<u64> = []
+    while low < list.len() && list[low].0 == a && list[low].1 == b {
+        if out.len() == limit {
+            return []
+        }
+        out.push(list[low].2)
+        low += 1
+    }
+    out
+}
+
+priv fn net_sort_triples(mut list: Vec<(i64, u64, u64)>) {
+    list.sort_by { (a: (i64, u64, u64), b: (i64, u64, u64)) -> Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
+}
+
+priv fn net_rules(doc: Document, index: Index, found: Vec<Restriction>, draft: Draft, nodes: Vec<NetworkNode>) -> Rules {
+    // (way, node, edge) for the edges into and out of each node, and (way, 0, edge).
+    let into: Vec<(i64, u64, u64)> = []
+    let from: Vec<(i64, u64, u64)> = []
+    let of_way: Vec<(i64, u64, u64)> = []
+    if !found.is_empty() {
+        for i in 0..draft.edges.len() {
+            into.push((draft.edges[i].way, draft.edges[i].to, i))
+            from.push((draft.edges[i].way, draft.edges[i].from, i))
+            of_way.push((draft.edges[i].way, 0, i))
+        }
+    }
+    net_sort_triples(mut into)
+    net_sort_triples(mut from)
+    net_sort_triples(mut of_way)
+    let turns: Vec<Turn> = []
+    let load: Vec<u64> = Vec.filled(nodes.len(), 0)
+    let unapplied: u64 = 0
+    for r in found {
+        // The node where `from` is left, the edges of the via way, and the node `to` leaves.
+        let start: u64 = std.u64.MAX
+        let end: u64 = std.u64.MAX
+        let via: Vec<u64> = []
+        if r.via_node is .Some(id) {
+            if net_node(nodes, id) is .Some(n) {
+                start = n
+                end = n
+            }
+        } else if r.via_way is .Some(id) && index.way(id) is .Some(w) && doc.ways[w].refs.len() > 1 {
+            let refs = doc.ways[w].refs.view_of()
+            if net_node(nodes, refs[0]) is .Some(a) && net_node(nodes, refs[refs.len() - 1]) is .Some(b) && a != b {
+                let along = !net_under(into, r.from, a, MAX_TURN_EDGES).is_empty()
+                start = if along { a } else { b }
+                end = if along { b } else { a }
+                for e in net_under(of_way, id, 0, MAX_VIA_EDGES) {
+                    if draft.along[e] == along {
+                        via.push(e)
+                    }
+                }
+                if !along {
+                    via.reverse()
+                }
+                // The via way must be there from one end to the other.
+                let at = start
+                for e in via {
+                    if draft.edges[e].from != at {
+                        break
+                    }
+                    at = draft.edges[e].to
+                }
+                if at != end || via.is_empty() {
+                    start = std.u64.MAX
+                }
+            }
+        }
+        let applied = false
+        if start != std.u64.MAX {
+            let targets = net_under(from, r.to, end, MAX_TURN_EDGES)
+            for e in net_under(into, r.from, start, MAX_TURN_EDGES) {
+                let path: Vec<u64> = [e]
+                for v in via {
+                    path.push(v)
+                }
+                let next = targets.clone()
+                // From a way back onto itself at a node only the turn back is meant.
+                if r.from == r.to && via.is_empty() {
+                    next.retain { t => draft.twin[e] == .Some(t) }
+                }
+                let room = for k in path {
+                    if load[draft.edges[k].to] >= MAX_JUNCTION_RULES {
+                        break false
+                    }
+                } else {
+                    true
+                }
+                if next.is_empty() || !room {
+                    continue
+                }
+                for k in path {
+                    load[draft.edges[k].to] += 1
+                }
+                applied = true
+                turns.push(Turn { path, next, only: r.only })
+            }
+        }
+        if !applied {
+            unapplied += 1
+        }
+    }
+    let paths: Vec<Vec<u64>> = []
+    for t in turns {
+        for k in 1..=t.path.len() {
+            paths.push(t.path.view_of()[0..k].to_vec())
+        }
+    }
+    paths.sort_by { (a: Vec<u64>, b: Vec<u64>) -> Ordering => net_path_order(a, b) }
+    paths.dedup_by { (a: Vec<u64>, b: Vec<u64>) -> bool => net_path_order(a, b) == .Equal }
+    let only: Vec<bool> = Vec.filled(paths.len(), false)
+    let must: Vec<(u64, u64)> = []
+    let banned: Vec<(u64, u64)> = []
+    for t in turns {
+        for k in 1..=t.path.len() {
+            let .Some(p) = net_path(paths, t.path.view_of()[0..k].to_vec()) else {
+                continue
+            }
+            let last = k == t.path.len()
+            if t.only {
+                only[p] = true
+                if last {
+                    for e in t.next {
+                        must.push((p, e))
+                    }
+                } else {
+                    must.push((p, t.path[k]))
+                }
+            } else if last {
+                for e in t.next {
+                    banned.push((p, e))
+                }
+            }
+        }
+    }
+    must.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => net_pair_less(a, b) }
+    banned.sort_by { (a: (u64, u64), b: (u64, u64)) -> Ordering => net_pair_less(a, b) }
+    let start: Vec<u64> = Vec.filled(draft.edges.len(), std.u64.MAX)
+    for p in 0..paths.len() {
+        if paths[p].len() == 1 {
+            start[paths[p][0]] = p
+        }
+    }
+    Rules { paths, only, must, banned, start, unapplied }
+}
+
+/// The rules for the edges that stay; `kept` gives each old edge its new number.
+priv fn net_keep(r: Rules, kept: Vec<u64>, edges: u64) -> Rules {
+    let paths: Vec<Vec<u64>> = []
+    let only: Vec<bool> = []
+    let state: Vec<u64> = Vec.filled(r.paths.len(), std.u64.MAX)
+    for p in 0..r.paths.len() {
+        let path: Vec<u64> = []
+        for e in r.paths[p] {
+            if kept[e] != std.u64.MAX {
+                path.push(kept[e])
+            }
+        }
+        if path.len() == r.paths[p].len() {
+            state[p] = paths.len()
+            paths.push(path)
+            only.push(r.only[p])
+        }
+    }
+    // Numbers keep their order, so the lists stay sorted.
+    let must: Vec<(u64, u64)> = []
+    for x in r.must {
+        if state[x.0] != std.u64.MAX && kept[x.1] != std.u64.MAX {
+            must.push((state[x.0], kept[x.1]))
+        }
+    }
+    let banned: Vec<(u64, u64)> = []
+    for x in r.banned {
+        if state[x.0] != std.u64.MAX && kept[x.1] != std.u64.MAX {
+            banned.push((state[x.0], kept[x.1]))
+        }
+    }
+    let start: Vec<u64> = Vec.filled(edges, std.u64.MAX)
+    for p in 0..paths.len() {
+        if paths[p].len() == 1 {
+            start[paths[p][0]] = p
+        }
+    }
+    Rules { paths, only, must, banned, start, unapplied: r.unapplied }
+}
+
+/// The state after taking `edge` from `state`, or nothing where a restriction forbids it.
+priv fn Network.turn(net: Network, state: u64, edge: u64) -> Option<u64> {
+    let nodes = net.nodes.len()
+    if state >= nodes {
+        let path = net.rules.paths[state - nodes].view_of()
+        // Every restriction whose start is a tail of what was travelled holds.
+        for k in 0..path.len() {
+            if net_path(net.rules.paths, path[k..path.len()].to_vec()) is .Some(p) {
+                if net_has(net.rules.banned, (p, edge)) || (net.rules.only[p] && !net_has(net.rules.must, (p, edge))) {
+                    return .None
+                }
+            }
+        }
+        let longer = path.to_vec()
+        longer.push(edge)
+        for k in 0..path.len() {
+            if net_path(net.rules.paths, longer.view_of()[k..longer.len()].to_vec()) is .Some(p) {
+                return .Some(nodes + p)
+            }
+        }
+    }
+    let p = net.rules.start[edge]
+    .Some(if p == std.u64.MAX { net.edges[edge].to } else { nodes + p })
+}
+
+priv fn Network.node_at(net: Network, state: u64) -> u64 {
+    if state < net.nodes.len() {
+        return state
+    }
+    let path = net.rules.paths[state - net.nodes.len()].view_of()
+    net.edges[path[path.len() - 1]].to
+}
+
+// The search: Dijkstra, led towards the goal by the straight line to it (A*).
+
+@derive(Copy, Eq, Ord)
+priv struct Queued { key: u64, state: u64 }
+
+priv struct Frontier {
+    queue: std.BinaryHeap<std.Reverse<Queued>>
+    cost: Vec<f64>
+    length: Vec<f64>
+    time: Vec<f64>
+    /// The state before and the edge taken; `std.u64.MAX` for no state before.
+    before: Vec<(u64, u64)>
+}
+
+priv fn Network.frontier(net: Network) -> Frontier {
+    let states = net.nodes.len() + net.rules.paths.len()
+    Frontier {
+        queue: std.BinaryHeap.new(),
+        cost: Vec.filled(states, std.f64.INFINITY),
+        length: Vec.filled(states, 0.0),
+        time: Vec.filled(states, 0.0),
+        before: Vec.filled(states, (std.u64.MAX, std.u64.MAX)),
+    }
+}
+
+priv fn Frontier.offer(mut f: Frontier, state: u64, before: (u64, u64), length: f64, time: f64, by: RouteBy, ahead: f64) {
+    let cost = if by == .Length { length } else { time }
+    if cost < f.cost[state] {
+        f.cost[state] = cost
+        f.length[state] = length
+        f.time[state] = time
+        f.before[state] = before
+        // The bits of a number that is not negative are in its order.
+        f.queue.push(std.Reverse.new(Queued { key: (cost + ahead).to_bits(), state }))
+    }
+}
+
+priv fn net_straight(a: LatLon, b: LatLon) -> f64 {
+    let line: Vec<LatLon> = [a, b]
+    length_metres(line)
+}
+
+/// A lower bound of the cost from `node` to `goal`.
+priv fn Network.ahead(net: Network, node: u64, goal: LatLon, by: RouteBy) -> f64 {
+    let metres = 0.999 * net_straight(net.nodes[node].place, goal)
+    if by == .Length { metres } else { metres / net.top_speed }
+}
+
+priv fn net_route_of(net: Network, mut edges: Vec<u64>, move points: Vec<LatLon>, length: f64, time: f64) -> Route {
+    let names: Vec<str> = []
+    for e in edges {
+        let name = net.edges[e].name.clone()
+        if !name.is_empty() && (names.is_empty() || names[names.len() - 1] != name) {
+            names.push(name)
+        }
+    }
+    Route { length, time, edges: edges.clone(), points, names }
+}
+
+/// The edges from the start to `state`.
+priv fn Frontier.trail(f: Frontier, state: u64) -> Vec<u64> {
+    let edges: Vec<u64> = []
+    let at = state
+    while at != std.u64.MAX {
+        let (before, edge) = f.before[at]
+        if edge != std.u64.MAX {
+            edges.push(edge)
+        }
+        at = before
+    }
+    edges.reverse()
+    edges
+}
+
+/// The best route between two nodes of the network, nothing where there is no way. Both must
+/// be positions in `nodes`, else there is no route either.
+pub fn Network.route(net: Network, from: u64, to: u64, by: RouteBy) -> Option<Route> {
+    if from >= net.nodes.len() || to >= net.nodes.len() {
+        return .None
+    }
+    let goal = net.nodes[to].place
+    let f = net.frontier()
+    Frontier.offer(mut f, from, (std.u64.MAX, std.u64.MAX), 0.0, 0.0, by, 0.0)
+    while f.queue.pop() is .Some(top) {
+        let q = top.into_inner()
+        let at = net.node_at(q.state)
+        if q.key > (f.cost[q.state] + net.ahead(at, goal, by)).to_bits() && q.state != from {
+            continue
+        }
+        if at == to {
+            let edges = f.trail(q.state)
+            let points: Vec<LatLon> = [net.nodes[from].place]
+            for e in edges {
+                for i in 1..net.edges[e].points.len() {
+                    points.push(net.edges[e].points[i])
+                }
+            }
+            return .Some(net_route_of(net, mut edges, move points, f.length[q.state], f.time[q.state]))
+        }
+        if net.blocked[at] && q.state != from {
+            continue
+        }
+        for k in net.first[at]..net.first[at + 1] {
+            let e = net.out[k]
+            if net.turn(q.state, e) is .Some(next) {
+                let ahead = net.ahead(net.edges[e].to, goal, by)
+                Frontier.offer(mut f, next, (q.state, e), f.length[q.state] + net.edges[e].length, f.time[q.state] + net.edges[e].time, by, ahead)
+            }
+        }
+    }
+    .None
+}
+
+/// Every node that can be reached from `from` within `limit` metres or seconds, the nearest
+/// first, `from` included.
+pub fn Network.reachable(net: Network, from: u64, by: RouteBy, limit: f64) -> Vec<Reach> {
+    let out: Vec<Reach> = []
+    if from >= net.nodes.len() || !(limit >= 0.0) {
+        return out
+    }
+    let done: Vec<bool> = Vec.filled(net.nodes.len(), false)
+    let f = net.frontier()
+    Frontier.offer(mut f, from, (std.u64.MAX, std.u64.MAX), 0.0, 0.0, by, 0.0)
+    while f.queue.pop() is .Some(top) {
+        let q = top.into_inner()
+        if q.key > f.cost[q.state].to_bits() {
+            continue
+        }
+        if f.cost[q.state] > limit {
+            break
+        }
+        let at = net.node_at(q.state)
+        if !done[at] {
+            done[at] = true
+            out.push(Reach { node: at, length: f.length[q.state], time: f.time[q.state] })
+        }
+        if net.blocked[at] && q.state != from {
+            continue
+        }
+        for k in net.first[at]..net.first[at + 1] {
+            let e = net.out[k]
+            if net.turn(q.state, e) is .Some(next) {
+                Frontier.offer(mut f, next, (q.state, e), f.length[q.state] + net.edges[e].length, f.time[q.state] + net.edges[e].time, by, 0.0)
+            }
+        }
+    }
+    out
+}
+
+/// The edges to travel from a snapped point, with the share of each still ahead of it, or
+/// behind it for `arriving`.
+priv fn Network.both_ways(net: Network, snap: Snap, arriving: bool) -> Vec<(u64, f64)> {
+    let out: Vec<(u64, f64)> = [(snap.edge, if arriving { snap.fraction } else { 1.0 - snap.fraction })]
+    if net.twin[snap.edge] is .Some(t) {
+        out.push((t, if arriving { 1.0 - snap.fraction } else { snap.fraction }))
+    }
+    out
+}
+
+/// The points of an edge between two shares of its length.
+priv fn net_cut(e: NetworkEdge, from: f64, to: f64, mut out: Vec<LatLon>) {
+    let along = 0.0
+    for i in 1..e.points.len() {
+        let a = e.points[i - 1]
+        let b = e.points[i]
+        let step = net_straight(a, b)
+        let next = along + step
+        let low = from * e.length
+        let high = to * e.length
+        if out.is_empty() && next >= low {
+            out.push(net_between(a, b, if step > 0.0 { (low - along) / step } else { 0.0 }))
+        }
+        if next >= high {
+            out.push(net_between(a, b, if step > 0.0 { (high - along) / step } else { 0.0 }))
+            return
+        }
+        if next > low {
+            out.push(b)
+        }
+        along = next
+    }
+}
+
+priv fn net_between(a: LatLon, b: LatLon, t: f64) -> LatLon {
+    let s = std.f64.clamp(t, 0.0, 1.0)
+    LatLon { lat: a.lat + (b.lat - a.lat) * s, lon: a.lon + (b.lon - a.lon) * s }
+}
+
+/// The best route between the points of the network nearest to two coordinates. It may leave
+/// and arrive in either direction the street allows. Nothing where there is no way, or for a
+/// network without edges.
+pub fn Network.route_between(net: Network, from: LatLon, to: LatLon, by: RouteBy) -> Option<Route> {
+    let .Some(a) = net.nearest(from) else {
+        return .None
+    }
+    let .Some(b) = net.nearest(to) else {
+        return .None
+    }
+    let starts = net.both_ways(a, false)
+    let goals = net.both_ways(b, true)
+    // The best arrival found: cost, state before the last edge, the edge, length, time.
+    let best = std.f64.INFINITY
+    let end: (u64, u64) = (std.u64.MAX, std.u64.MAX)
+    let length = 0.0
+    let time = 0.0
+    // Both points on one edge, the goal ahead.
+    let direct: Option<(u64, f64, f64)> = .None
+    for s in starts {
+        for g in goals {
+            let share = g.1 - (1.0 - s.1)
+            if s.0 == g.0 && share >= 0.0 {
+                let e = net.edges[s.0]
+                let cost = share * if by == .Length { e.length } else { e.time }
+                if cost < best {
+                    best = cost
+                    direct = .Some((s.0, 1.0 - s.1, g.1))
+                    length = share * e.length
+                    time = share * e.time
+                }
+            }
+        }
+    }
+    let f = net.frontier()
+    for s in starts {
+        let e = net.edges[s.0]
+        let p = net.rules.start[s.0]
+        let state = if p == std.u64.MAX { e.to } else { net.nodes.len() + p }
+        let ahead = net.ahead(e.to, b.place, by)
+        Frontier.offer(mut f, state, (std.u64.MAX, s.0), s.1 * e.length, s.1 * e.time, by, ahead)
+    }
+    while f.queue.pop() is .Some(top) {
+        let q = top.into_inner()
+        if q.key >= best.to_bits() {
+            break
+        }
+        let at = net.node_at(q.state)
+        if q.key > (f.cost[q.state] + net.ahead(at, b.place, by)).to_bits() || net.blocked[at] {
+            continue
+        }
+        for k in net.first[at]..net.first[at + 1] {
+            let e = net.out[k]
+            if net.turn(q.state, e) is .Some(next) {
+                let edge = net.edges[e]
+                for g in goals {
+                    if g.0 == e {
+                        let l = f.length[q.state] + g.1 * edge.length
+                        let t = f.time[q.state] + g.1 * edge.time
+                        let cost = if by == .Length { l } else { t }
+                        if cost < best {
+                            best = cost
+                            end = (q.state, e)
+                            direct = .None
+                            length = l
+                            time = t
+                        }
+                    }
+                }
+                let ahead = net.ahead(edge.to, b.place, by)
+                Frontier.offer(mut f, next, (q.state, e), f.length[q.state] + edge.length, f.time[q.state] + edge.time, by, ahead)
+            }
+        }
+    }
+    let edges: Vec<u64> = []
+    let points: Vec<LatLon> = []
+    if direct is .Some(d) {
+        edges.push(d.0)
+        net_cut(net.edges[d.0], d.1, d.2, mut points)
+    } else if end.0 != std.u64.MAX {
+        edges = f.trail(end.0)
+        edges.push(end.1)
+        let first = edges[0]
+        for s in starts {
+            if s.0 == first {
+                net_cut(net.edges[first], 1.0 - s.1, 1.0, mut points)
+            }
+        }
+        for i in 1..edges.len() {
+            let e = net.edges[edges[i]]
+            if i + 1 < edges.len() {
+                for k in 1..e.points.len() {
+                    points.push(e.points[k])
+                }
+            } else {
+                for g in goals {
+                    if g.0 == edges[i] {
+                        let tail: Vec<LatLon> = []
+                        net_cut(e, 0.0, g.1, mut tail)
+                        for k in 1..tail.len() {
+                            points.push(tail[k])
+                        }
+                        break
+                    }
+                }
+            }
+        }
+    } else {
+        return .None
+    }
+    .Some(net_route_of(net, mut edges, move points, length, time))
+}
+
+// The nearest edge: a tree of boxes over the straight pieces of the edges, ordered so that
+// neighbours in the list are neighbours on the map.
+
+const LEAF: u64 = 16
+
+priv struct Tree {
+    /// (edge, index of the piece's second point).
+    pieces: Vec<(u64, u64)>
+    /// `levels[0][i]` holds pieces `16 i` to `16 i + 15`, each level above 16 boxes of the one
+    /// below. The last level has one box, or there is none.
+    levels: Vec<Vec<Bounds>>
+}
+
+priv fn net_spread(v: u64) -> u64 {
+    let x = v
+    x = (x | (x << 8)) & 0x00ff00ff
+    x = (x | (x << 4)) & 0x0f0f0f0f
+    x = (x | (x << 2)) & 0x33333333
+    (x | (x << 1)) & 0x55555555
+}
+
+priv fn net_grow(a: Bounds, b: Bounds) -> Bounds {
+    Bounds {
+        min_lat: std.f64.min(a.min_lat, b.min_lat), min_lon: std.f64.min(a.min_lon, b.min_lon),
+        max_lat: std.f64.max(a.max_lat, b.max_lat), max_lon: std.f64.max(a.max_lon, b.max_lon),
+    }
+}
+
+priv fn net_box(a: LatLon, b: LatLon) -> Bounds {
+    Bounds {
+        min_lat: std.f64.min(a.lat, b.lat), min_lon: std.f64.min(a.lon, b.lon),
+        max_lat: std.f64.max(a.lat, b.lat), max_lon: std.f64.max(a.lon, b.lon),
+    }
+}
+
+priv fn net_tree(edges: Vec<NetworkEdge>, twin: Vec<Option<u64>>) -> Tree {
+    let keyed: Vec<(u64, u64, u64)> = []
+    for i in 0..edges.len() {
+        // Of a two-way piece one direction is enough.
+        if i < (twin[i] ?? std.u64.MAX) {
+            for k in 1..edges[i].points.len() {
+                let a = edges[i].points[k - 1]
+                let b = edges[i].points[k]
+                let x = (((a.lon + b.lon) / 2.0 + 180.0) / 360.0 * 65535.0).to_u64()
+                let y = (((a.lat + b.lat) / 2.0 + 90.0) / 180.0 * 65535.0).to_u64()
+                keyed.push((net_spread(x) | (net_spread(y) << 1), i, k))
+            }
+        }
+    }
+    keyed.sort_by { (a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering =>
+        if a.0 != b.0 { a.0.cmp(b.0) } else if a.1 != b.1 { a.1.cmp(b.1) } else { a.2.cmp(b.2) }
+    }
+    let pieces: Vec<(u64, u64)> = []
+    let below: Vec<Bounds> = []
+    for p in keyed {
+        pieces.push((p.1, p.2))
+        below.push(net_box(edges[p.1].points[p.2 - 1], edges[p.1].points[p.2]))
+    }
+    let levels: Vec<Vec<Bounds>> = []
+    while !below.is_empty() {
+        let level: Vec<Bounds> = []
+        for i in 0..below.len() {
+            if i % LEAF == 0 {
+                level.push(below[i])
+            } else {
+                level[level.len() - 1] = net_grow(level[level.len() - 1], below[i])
+            }
+        }
+        levels.push(level.clone())
+        if level.len() == 1 {
+            break
+        }
+        below = level
+    }
+    Tree { pieces, levels }
+}
+
+/// The point of an edge nearest to `at`, on a flat map around `at`: right for distances of
+/// some kilometres. Of equal ones the lower edge. Nothing for a network without edges or a
+/// coordinate that is no number.
+pub fn Network.nearest(net: Network, at: LatLon) -> Option<Snap> {
+    if net.tree.levels.is_empty() || !std.f64.is_finite(at.lat) || !std.f64.is_finite(at.lon) {
+        return .None
+    }
+    let degree = 6371008.8 * std.f64.PI / 180.0
+    let wide = degree * std.f64.cos(at.lat * std.f64.PI / 180.0)
+    // Squared metres, edge, piece, share of the piece.
+    let best = std.f64.INFINITY
+    let found: (u64, u64, f64) = (std.u64.MAX, 0, 0.0)
+    let stack: Vec<(u64, u64)> = [(net.tree.levels.len() - 1, 0)]
+    while !stack.is_empty() {
+        let (level, i) = stack[stack.len() - 1]
+        stack.truncate(stack.len() - 1)
+        let b = net.tree.levels[level][i]
+        let dx = std.f64.max(std.f64.max(b.min_lon - at.lon, at.lon - b.max_lon), 0.0) * wide
+        let dy = std.f64.max(std.f64.max(b.min_lat - at.lat, at.lat - b.max_lat), 0.0) * degree
+        if dx * dx + dy * dy > best {
+            continue
+        }
+        if level > 0 {
+            let end = std.num.min((i + 1) * LEAF, net.tree.levels[level - 1].len())
+            for child in i * LEAF..end {
+                stack.push((level - 1, child))
+            }
+            continue
+        }
+        for p in i * LEAF..std.num.min((i + 1) * LEAF, net.tree.pieces.len()) {
+            let (edge, k) = net.tree.pieces[p]
+            let a = net.edges[edge].points[k - 1]
+            let c = net.edges[edge].points[k]
+            let ax = (a.lon - at.lon) * wide
+            let ay = (a.lat - at.lat) * degree
+            let vx = (c.lon - a.lon) * wide
+            let vy = (c.lat - a.lat) * degree
+            let length = vx * vx + vy * vy
+            let t = if length > 0.0 { std.f64.clamp(-(ax * vx + ay * vy) / length, 0.0, 1.0) } else { 0.0 }
+            let x = ax + t * vx
+            let y = ay + t * vy
+            let d = x * x + y * y
+            if d < best || (d == best && edge < found.0) {
+                best = d
+                found = (edge, k, t)
+            }
+        }
+    }
+    if found.0 == std.u64.MAX {
+        return .None
+    }
+    let (edge, k, t) = found
+    let e = net.edges[edge]
+    let place = net_between(e.points[k - 1], e.points[k], t)
+    let along = 0.0
+    for i in 1..k {
+        along += net_straight(e.points[i - 1], e.points[i])
+    }
+    along += net_straight(e.points[k - 1], place)
+    let fraction = if e.length > 0.0 { std.f64.clamp(along / e.length, 0.0, 1.0) } else { 0.0 }
+    .Some(Snap { edge, fraction, place, distance: std.f64.sqrt(best) })
+}
