@@ -346,8 +346,8 @@ priv struct search_Build {
 }
 
 priv fn search_Build.id(mut b: search_Build, word: str) -> u32 {
-    if b.ids.get_view_str(word) is .Some(i) {
-        return i.to_owned()
+    if b.ids.get_cloned_str(word) is .Some(i) {
+        return i
     }
     let i = b.list.len().to_u32()
     b.ids.insert(word.clone(), i)
@@ -356,8 +356,8 @@ priv fn search_Build.id(mut b: search_Build, word: str) -> u32 {
 }
 
 priv fn search_Build.label(mut b: search_Build, text: str) -> u32 {
-    if b.label_ids.get_view_str(text) is .Some(i) {
-        return i.to_owned()
+    if b.label_ids.get_cloned_str(text) is .Some(i) {
+        return i
     }
     let i = b.labels.len().to_u32()
     b.label_ids.insert(text.clone(), i)
@@ -996,10 +996,10 @@ pub fn NameIndex.new(doc: Document) -> NameIndex {
                     joined = "$class $joined"
                 }
                 let group = group_count
-                if highway && groups.get_view_str(joined) is .Some(g) {
-                    group = g.to_owned()
-                } else if !highway && others.get_view_str(joined) is .Some(g) {
-                    group = g.to_owned()
+                if highway && groups.get_cloned_str(joined) is .Some(g) {
+                    group = g
+                } else if !highway && others.get_cloned_str(joined) is .Some(g) {
+                    group = g
                 } else {
                     if highway { groups.insert(joined, group) } else { others.insert(joined, group) }
                     group_count += 1
