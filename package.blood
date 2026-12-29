@@ -2,7 +2,7 @@
 /// routes, and get roads with lanes, speeds and signs. No access to files or network. MIT license.
 Package {
     name: "osm_xml"
-    version: "0.2.0"
+    version: "0.2.1"
     caps: []
     deps: [Dep { name: "xml", source: .Blood }, Dep { name: "proto", source: .Blood }]
     test_deps: [Dep { name: "verify", source: .Blood }]

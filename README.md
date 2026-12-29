@@ -14,7 +14,7 @@ Read and write map files, search by name, find places, measure areas, plan route
 ## Start
 
 ```sh
-blood pkg add github:Ftoy99/osm_xml@v0.2.0
+blood pkg add github:Ftoy99/osm_xml@v0.2.1
 ```
 
 It needs Blood 0.0.24 or newer. Get a map, for example [Monaco from Geofabrik](https://download.geofabrik.de/europe/monaco.html), and put this into `main.blood` of a project named `app`:
