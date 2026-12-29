@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        blood: ["0.0.24", "0.0.25"] # Keep in step with the table in README.md.
+        blood: ["0.0.24", "0.0.25", "0.0.26"] # Keep in step with the table in README.md.
     uses: ./.github/workflows/check.yml
     with:
       blood: ${{ matrix.blood }}

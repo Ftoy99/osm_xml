@@ -189,7 +189,7 @@ uv run --no-project --python 3.12 --with osmium --with osmnx --with pyrosm \
 
 | osm_xml | Tested with Blood |
 |---|---|
-| 0.2 | 0.0.24, 0.0.25 |
+| 0.2 | 0.0.24, 0.0.25, 0.0.26 (from 0.2.1) |
 | 0.1 | 0.0.24, 0.0.25 |
 
 Before its own 1.0, a new Blood may break older code. So a new Blood can need a new osm_xml, and osm_xml stays at `0.x` until then. Your project's Blood counts, not the one this repository uses. Every change is tested on all versions in the table, and every night on the newest Blood.
