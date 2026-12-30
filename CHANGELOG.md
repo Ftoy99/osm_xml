@@ -2,6 +2,10 @@
 
 What changed for people who use the package, newest first. How versions work: [README](README.md#versions).
 
+## Unreleased
+
+- Works on Blood 0.0.27 too. The package itself is unchanged: 0.2.1 installs there as it is.
+
 ## 0.2.1, 2026-12-29
 
 For Blood 0.0.24, 0.0.25 and 0.0.26. Code written for 0.2.0 works as it is.
