@@ -4,7 +4,7 @@ What changed for people who use the package, newest first. How versions work: [R
 
 ## Unreleased
 
-- Works on Blood 0.0.27 too. The package itself is unchanged: 0.2.1 installs there as it is.
+- Works on Blood 0.0.27 and 0.0.28 too. The package itself is unchanged: 0.2.1 installs there as it is.
 
 ## 0.2.1, 2026-12-29
 
