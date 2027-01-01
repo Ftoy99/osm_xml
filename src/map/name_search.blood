@@ -337,16 +337,16 @@ priv fn search_what(tags: Vec<Tag>) -> str {
 
 /// What is collected before the words are sorted.
 priv struct search_Build {
-    ids: std.SecureMap<str, u32>
+    ids: std.BTreeMap<str, u32>
     list: Vec<str>
     entries: Vec<search_Entry>
     words: Vec<u32>
-    label_ids: std.SecureMap<str, u32>
+    label_ids: std.BTreeMap<str, u32>
     labels: Vec<str>
 }
 
 priv fn search_Build.id(mut b: search_Build, word: str) -> u32 {
-    if b.ids.get_cloned_str(word) is .Some(i) {
+    if b.ids.get_cloned(word) is .Some(i) {
         return i
     }
     let i = b.list.len().to_u32()
@@ -356,7 +356,7 @@ priv fn search_Build.id(mut b: search_Build, word: str) -> u32 {
 }
 
 priv fn search_Build.label(mut b: search_Build, text: str) -> u32 {
-    if b.label_ids.get_cloned_str(text) is .Some(i) {
+    if b.label_ids.get_cloned(text) is .Some(i) {
         return i
     }
     let i = b.labels.len().to_u32()
@@ -584,10 +584,10 @@ priv fn search_element(mut b: search_Build, mut houses: Vec<search_House>, tags:
 
 /// Joins the ways of each name that have nodes in the same or a neighbouring grid cell, and
 /// adds one entry for each joined line, on its way nearest to the middle of it.
-priv fn search_lines(mut b: search_Build, doc: Document, index: Index, lines: Vec<search_Line>, houses: Vec<search_House>, groups: std.SecureMap<str, u32>, rivers: std.SecureMap<str, u32>) {
+priv fn search_lines(mut b: search_Build, doc: Document, index: Index, lines: Vec<search_Line>, houses: Vec<search_House>, groups: std.BTreeMap<str, u32>, rivers: std.BTreeMap<str, u32>) {
     let up: Vec<u32> = []
     let middles: Vec<LatLon> = []
-    let cells: std.SecureMap<u64, u32> = std.SecureMap.with_key(search_key())
+    let cells: std.BTreeMap<u64, u32> = std.BTreeMap.new()
     let boxes: Vec<Bounds> = []
     for i in 0..lines.len() {
         let me = i.to_u32()
@@ -648,13 +648,13 @@ priv fn search_lines(mut b: search_Build, doc: Document, index: Index, lines: Ve
     let shown = Vec.filled(lines.len(), false)
     for i in 0..lines.len() {
         context.push([])
-        if rivers.get_view_str(search_member(lines[i].way, lines[i].words)).is_some() {
+        if rivers.get_view(search_member(lines[i].way, lines[i].words)).is_some() {
             let r = search_root(mut up, i.to_u32()).to_u64()
             shown[r] = true
         }
     }
     for h in houses {
-        let .Some(group) = groups.get_view_str(h.street) else {
+        let .Some(group) = groups.get_view(h.street) else {
             continue
         }
         let cell = search_cell_of(h.at)
@@ -842,12 +842,6 @@ priv fn search_grow(a: Bounds, b: Bounds) -> Bounds {
     }
 }
 
-// A fixed key: the package has no access to randomness. It keeps results the same from run to
-// run; input made to collide under it would slow the build.
-priv fn search_key() -> std.crypto.SipKey {
-    std.crypto.SipKey.from_bytes([7, 1, 9, 3, 8, 2, 6, 4, 5, 0, 11, 13, 17, 19, 23, 29])
-}
-
 /// Sorts the words and the entries and lists the entries of each word.
 priv fn search_finish(move b: search_Build, move around: search_Around) -> NameIndex {
     let order: Vec<u32> = []
@@ -939,17 +933,17 @@ priv fn search_kind_order(kind: MemberKind) -> u8 {
 pub fn NameIndex.new(doc: Document) -> NameIndex {
     let index = doc.index()
     let b = search_Build {
-        ids: std.SecureMap.with_key(search_key()), list: [], entries: [], words: [],
-        label_ids: std.SecureMap.with_key(search_key()), labels: [],
+        ids: std.BTreeMap.new(), list: [], entries: [], words: [],
+        label_ids: std.BTreeMap.new(), labels: [],
     }
     let _empty = b.label("")
     // Which ways are a line under which name, and which of them a river relation stands for.
-    let have: std.SecureMap<str, u32> = std.SecureMap.with_key(search_key())
-    let rivers: std.SecureMap<str, u32> = std.SecureMap.with_key(search_key())
+    let have: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    let rivers: std.BTreeMap<str, u32> = std.BTreeMap.new()
     let houses: Vec<search_House> = []
     let lines: Vec<search_Line> = []
-    let groups: std.SecureMap<str, u32> = std.SecureMap.with_key(search_key())
-    let others: std.SecureMap<str, u32> = std.SecureMap.with_key(search_key())
+    let groups: std.BTreeMap<str, u32> = std.BTreeMap.new()
+    let others: std.BTreeMap<str, u32> = std.BTreeMap.new()
     let group_count: u32 = 0
     let refs: u64 = 0
     for w in doc.ways {
@@ -996,9 +990,9 @@ pub fn NameIndex.new(doc: Document) -> NameIndex {
                     joined = "$class $joined"
                 }
                 let group = group_count
-                if highway && groups.get_cloned_str(joined) is .Some(g) {
+                if highway && groups.get_cloned(joined) is .Some(g) {
                     group = g
-                } else if !highway && others.get_cloned_str(joined) is .Some(g) {
+                } else if !highway && others.get_cloned(joined) is .Some(g) {
                     group = g
                 } else {
                     if highway { groups.insert(joined, group) } else { others.insert(joined, group) }
@@ -1034,7 +1028,7 @@ pub fn NameIndex.new(doc: Document) -> NameIndex {
                     for m in doc.relations[i].members {
                         if m.kind == .Way && index.way(m.id) is .Some(w) {
                             let key = search_member(w, n.words)
-                            if have.get_view_str(key).is_some() {
+                            if have.get_view(key).is_some() {
                                 if kind == "waterway" {
                                     rivers.insert(key, 1)
                                 } else {
