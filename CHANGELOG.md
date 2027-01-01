@@ -2,10 +2,12 @@
 
 What changed for people who use the package, newest first. How versions work: [README](README.md#versions).
 
-## Unreleased
+## 0.2.2, 2027-01-01
 
-- Works on Blood 0.0.27, 0.0.28, 0.0.29 and 0.0.30 too, as 0.2.1 already does.
-- The name search no longer uses `std.crypto`, which nobody has audited. The answers are the same.
+For Blood 0.0.24 to 0.0.30. Code written for 0.2.1 works as it is.
+
+- The name search no longer uses `std.crypto`, which nobody has audited. The answers are the same. Building a `NameIndex` takes about 9 % longer.
+- Tested on Blood 0.0.27, 0.0.28, 0.0.29 and 0.0.30 too. 0.2.1 also works there.
 
 ## 0.2.1, 2026-12-29
 
