@@ -18,6 +18,6 @@ body:
     id: versions
     attributes:
       label: Versions of osm_xml and Blood
-      placeholder: osm_xml 0.2.1, Blood 0.0.28
+      placeholder: osm_xml 0.2.1, Blood 0.0.30
     validations:
       required: true
