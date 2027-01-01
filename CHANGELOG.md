@@ -4,7 +4,8 @@ What changed for people who use the package, newest first. How versions work: [R
 
 ## Unreleased
 
-- Works on Blood 0.0.27 and 0.0.28 too. The package itself is unchanged: 0.2.1 installs there as it is.
+- Works on Blood 0.0.27, 0.0.28, 0.0.29 and 0.0.30 too, as 0.2.1 already does.
+- The name search no longer uses `std.crypto`, which nobody has audited. The answers are the same.
 
 ## 0.2.1, 2026-12-29
 
